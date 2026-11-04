@@ -36,6 +36,10 @@ contextBridge.exposeInMainWorld('dock', {
   closeWindow: (hwnd) => ipcRenderer.invoke('dock:close-window', hwnd),
   setPopover: (open, focus) => ipcRenderer.send('dock:popover', open, !!focus),
   trayPopup: () => ipcRenderer.invoke('dock:tray-popup'),
+  // 原生托盘：主进程把真任务栏临时请回屏幕底部，再用真实鼠标点击打开系统自己的弹层。
+  // 失败时返回 {ok:false, fallback:true}，渲染层据此回退到自绘面板。
+  trayNative: () => ipcRenderer.invoke('dock:tray-native'),
+  onAttention: (cb) => subscribe('dock:attention', cb),
   systemControl: () => ipcRenderer.send('dock:system-control'),
   quickState: () => ipcRenderer.invoke('dock:quick-state'),
   quickSet: (kind, value) => ipcRenderer.invoke('dock:quick-set', kind, value),

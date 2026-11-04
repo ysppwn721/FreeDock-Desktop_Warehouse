@@ -60,7 +60,23 @@ Measured on a real machine (2560×1600 @150 %, Dock visible):
 - tray panel: 882 ms cold first paint / 1.1 s stable (bounded by the system flyout, not the
   renderer); 1 ms from cache afterwards
 
-## How the tray panel works
+## The tray button opens the real thing
+
+`"trayPanel"` in `data/settings.json` has two values:
+
+- `native` (default): clicking the Dock's tray button **opens the actual Windows flyout**. Right-click
+  menus, jump-to-settings, everything is there — not because we imitated it, but because we call the
+  system's own UI.
+- `custom`: our own painted panel (described below). It is the fallback for `native` — if the system
+  ever changes enough that the native flyout cannot be summoned, the Dock drops back to this instead
+  of showing nothing.
+
+There is one trade-off that cannot be engineered away: **Windows only composites that flyout while the
+real taskbar is on screen**. So for the few seconds the flyout is open, the real taskbar comes back to
+the bottom of the screen, and it is put away again when the flyout closes (or after two minutes,
+whichever comes first).
+
+## How the painted tray panel works (`trayPanel: "custom"`)
 
 Windows 11 has no public "enumerate tray icons" API — those icons only exist inside the taskbar's
 hidden-icons flyout, which is not rendered until it is opened. So the app:
@@ -92,7 +108,22 @@ clicks coordinates — that is exactly what used to open the wrong thing. A cold
 long-lived mode: the main process writes one command per line to stdin, saving the ~80 ms process
 spawn per command.
 
+## Red dot when a message arrives
+
+When QQ or WeChat wants attention, its taskbar button starts flashing, and that state is an ordinary
+string in UI Automation: the button's `HelpText` becomes `Requested attention`. **Only taskbar buttons
+expose it — the app's own window does not.**
+
+So the Dock shows the taskbar with `SW_SHOWNA` plus a DWM cloak, reads the taskbar buttons, and puts
+it away again, which the user never sees. It polls every 4 s while the Dock is visible (and once right
+as the Dock appears) and hangs a pulsing red dot on the matching icon.
+
+One honest limitation: when a **full-screen window is in the foreground**, Windows refuses to composite
+the taskbar at all and the read comes back empty. In that case the previous dots are kept and polling
+backs off only after three consecutive failures — a single unreadable round never clears a dot.
+
 ## Build
+
 
 ```bat
 :: DesktopIcons.exe (C# helpers: windows, taskbar, tray, volume, dock anchoring)
@@ -143,16 +174,22 @@ panel grow and shrink it in place).
 
 - Windows 10/11 x64 only; the taskbar hiding relies on undocumented window behaviour and may
   break after a feature update.
-- Tray icons come from the system flyout. Some apps register an icon without tooltip text; those
-  are shown as "icon N". When the same app runs twice (two QQ accounts, for instance) the second
-  entry is usually one of these unnamed cells — it is labelled "QQ 2" by reusing the first entry's
-  name, and clicking it still hits the right cell (by index).
+- The native tray flyout (default mode) only composites while the real taskbar is on screen, so the
+  taskbar comes back to the bottom for the few seconds the flyout is open. That is a Windows
+  composition rule; an app cannot opt out of it.
+- The unread red dot reads `HelpText` ("Requested attention") from taskbar buttons. When a
+  full-screen window has the foreground Windows does not composite the taskbar at all, so that round
+  reads nothing; the previous dots are kept rather than cleared.
+- The painted panel (`trayPanel: "custom"`) gets its icons from the system flyout. Some apps register
+  an icon without tooltip text; those are shown as "icon N". When the same app runs twice (two QQ
+  accounts, for instance) the second entry is usually one of these unnamed cells — it is labelled
+  "QQ 2" by reusing the first entry's name, and clicking it still hits the right cell (by index).
 - Some apps promote a tray icon into the visible taskbar area; that area is one opaque UIA block
-  and cannot be clicked per icon (rows inside the flyout are fine).
-- The tray list is cached and refreshed in the background: the panel always shows the previous list
-  immediately, a cache older than 15 s is re-read behind the scenes and patched in place, and
-  launching an app from the Dock schedules a refresh, so new tray apps show up without pressing
-  refresh.
+  and cannot be clicked per icon (rows inside the flyout are fine; the native flyout handles them).
+- The painted panel's list is cached and refreshed in the background: the panel always shows the
+  previous list immediately, a cache older than 15 s is re-read behind the scenes and patched in
+  place, and launching an app from the Dock schedules a refresh, so new tray apps show up without
+  pressing refresh.
 - Indexes are only valid right after a read; if icons moved while the cache was stale a click may
   land on a neighbour — press refresh in the panel to re-read.
 

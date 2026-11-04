@@ -131,6 +131,30 @@ body.hidden #dock {
 .dock-item.is-active .dock-icon { background: rgba(180, 220, 255, 0.85); border-color: #6ca8df; }
 .dock-count { position: absolute; top: 0; right: 0; color: white; background: #4878c0; border-radius: 9px; padding: 1px 4px; font-size: 10px; pointer-events: none; }
 .dock-count:empty { display: none; }
+/* 来消息提醒：应用在“请求注意”时（任务栏按钮 HelpText 变成「已请求注意」）右上角挂个红点。
+   用 transform/opacity 做呼吸，不触发重排；默认不可见也不占位。 */
+.dock-alert {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 32%, #ff8080, #e02d2d 65%);
+  box-shadow: 0 0 6px rgba(224, 45, 45, 0.75);
+  opacity: 0;
+  transform: scale(0.4);
+  transition: opacity 120ms linear, transform 120ms ease-out;
+  pointer-events: none;
+}
+.dock-item.has-alert .dock-alert { opacity: 1; transform: scale(1); animation: dock-alert-pulse 1.6s ease-in-out infinite; }
+@keyframes dock-alert-pulse {
+  0%, 100% { box-shadow: 0 0 6px rgba(224, 45, 45, 0.75); }
+  50% { box-shadow: 0 0 12px rgba(255, 90, 90, 0.95); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dock-item.has-alert .dock-alert { animation: none; }
+}
 .dock-item.is-pinned { cursor: grab; }
 .dock-item.is-pinned:active { cursor: grabbing; }
 

@@ -277,6 +277,14 @@ let dockBlurBound = false;
 let trayFlyoutRect = null;
 let trayFlyoutOpen = false;
 let trayStateTimer = null;
+let nativeTraySession = null;
+// open 正在跑（还没拿到会话）时也要挡住别的弹层操作，否则排队执行会把刚开好的弹层顶掉。
+let nativeTrayOpening = false;
+let attentionState = { at: 0, offUntil: 0, paths: [], failures: 0 };
+const ATTENTION_POLL_MS = 4000;
+// 原生托盘/读未读这两件事都会让真任务栏短暂露出来；这段时间里“任务栏又出现了就重新藏起来”
+// 的自动纠错必须让路，否则我们刚请回来的任务栏会被自己一脚踹回去。
+let taskbarProbeBusy = false;
 let blurGuardUntil = 0;
 let hasShownOnce = false;
 
@@ -955,7 +963,7 @@ async function pollTaskWindows() {
     const list = JSON.parse(result.out);
     if (!Array.isArray(list)) return;
     taskWindows = list;
-    if (!SAFE_MODE && settings.dockReplaceTaskbar && !trayFlyoutOpen && Date.now() - lastTaskbarCheckAt > 10000) {
+    if (!SAFE_MODE && settings.dockReplaceTaskbar && !trayFlyoutOpen && !taskbarProbeBusy && Date.now() - lastTaskbarCheckAt > 10000) {
       lastTaskbarCheckAt = Date.now();
       const taskbar = await runDesktopIconsExe('taskbar-query', [], 2000);
       if (taskbar.ok && taskbar.out === 'SHOWN') await setTaskbarHidden(true, true);
@@ -988,6 +996,9 @@ function scheduleTaskPoll(delay) {
     taskPollTimer = null;
     if (quitting) return;
     await pollTaskWindows();
+    // 「来消息变红」的读法要走一次任务栏 UIA（约 0.3 秒），所以只跟着这个循环低频率跑；
+    // 自己还有 4 秒节流，失败一次会退避 5 分钟（老版本 C# 没有 attention 命令时不该反复刷日志）。
+    if (dockVisible || dockPopoverOpen) pollAttention();
     const busy = dockVisible || dockPopoverOpen || dockMenuOpen || trayFlyoutOpen;
     scheduleTaskPoll(busy ? 1000 : 2600);
   }, delay == null ? 1200 : delay);
@@ -1048,6 +1059,8 @@ function createDockWindow() {
     if (dockWin && !dockWin.isDestroyed()) {
       try { dockWin.webContents.send('dock:visibility', true); } catch (_) { /* ignore */ }
     }
+    // 用户正看着 Dock：顺手把“有没有新消息”刷一次，红点不用等下一轮轮询才出现。
+    pollAttention(true);
   });
   dockWin.on('hide', () => {
     dockVisible = false;
@@ -1166,6 +1179,212 @@ function resizeDockForPopover(open) {
   positionDock();
 }
 
+// 原生托盘会话：用户点 Dock 的托盘按钮时，把真任务栏临时请回屏幕底部，
+// 再用真实鼠标点击「显示隐藏的图标」，让系统自己的弹层弹出来。
+//
+// 为什么要绕这一圈（2026-11-04 实测，四组实验）：
+//   任务栏被我们隐藏之后，弹层窗口 IsWindowVisible 可以是 true、GetWindowRect 也报在
+//   屏内 (1962,1237,351x291)，但 explorer 不把它合成到桌面 —— 屏幕上什么都看不到，
+//   而我们裁剪取图标又能成功（说明它确实在自己的离屏合成层里画）。
+//   cloak 任务栏 / layered+alpha=0 / SW_SHOWNA / UIA Invoke / 真实鼠标点击，全部一样看不见。
+//   唯一有效做法是让 Shell_TrayWnd 真正显示在屏幕上，并且让它成为前台窗口
+//   （不前台化的话 shell 会在几百毫秒内把它重新藏起来，因为前台是全屏窗口）。
+function parseHelperJson(out) {
+  const text = String(out || '').trim();
+  const start = text.indexOf('{');
+  if (start < 0) return null;
+  try {
+    return JSON.parse(text.slice(start, text.lastIndexOf('}') + 1));
+  } catch (_) {
+    return null;
+  }
+}
+
+function startNativeTrayWatch() {
+  if (trayStateTimer) clearInterval(trayStateTimer);
+  let misses = 0;
+  trayStateTimer = setInterval(async () => {
+    if (!nativeTraySession) {
+      clearInterval(trayStateTimer);
+      trayStateTimer = null;
+      return;
+    }
+    const res = await runDesktopIconsExe('tray-state', [], 2500);
+    if (res.ok && String(res.out || '').startsWith('VISIBLE')) {
+      misses = 0;
+      // 兜底：用户可能把弹层忘了关。真任务栏一直露着不是我们要的常态，两分钟自动收起。
+      if (Date.now() - (nativeTraySession ? nativeTraySession.at : 0) > 120000) dismissNativeTraySession('timeout');
+      return;
+    }
+    // 弹层打开/重排的瞬间可能有一两帧读不到，连读两次都没了才算用户关掉了。
+    misses += 1;
+    if (misses >= 2) dismissNativeTraySession('flyout closed');
+  }, 450);
+}
+
+async function dismissNativeTraySession(reason) {
+  if (!nativeTraySession) return;
+  nativeTraySession = null;
+  trayFlyoutOpen = false;
+  trayFlyoutRect = null;
+  if (trayStateTimer) {
+    clearInterval(trayStateTimer);
+    trayStateTimer = null;
+  }
+  const res = await runDesktopIconsExe('native-tray', ['close'], 6000);
+  log('native tray closed:', reason, String(res.out || res.error || '').trim());
+  if (dockWin && !dockWin.isDestroyed()) {
+    dockLayoutKey = '';
+    positionDock();
+    // 不在这里 showDock()：光标可能早就离开底边了，让 watcher 按真实光标位置决定。
+  }
+}
+
+async function openNativeTray() {
+  if (nativeTraySession) return { ok: true, already: true };
+  if (!dockWin || dockWin.isDestroyed()) return { ok: false, error: 'Dock 窗口不可用' };
+  // 弹层和真任务栏都要用屏幕底部这块地方，先把 Dock 收起来，免得挡住或抢点击。
+  try {
+    dockWin.setIgnoreMouseEvents(true, { forward: true });
+    dockWin.hide();
+  } catch (_) {
+    /* ignore */
+  }
+  nativeTrayOpening = true;
+  let res;
+  let payload = null;
+  try {
+    // 实测「重启后的第一次」有约三分之一概率点不到任务栏的溢出箭头（那一刻任务栏刚被
+    // ShowWindow 出来，Win11 的滑入动画会让箭头坐标还在变），第二次就稳。失败重试一次，
+    // 比退回自绘面板要好——用户要的就是系统那个弹层。
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      res = await runDesktopIconsExe('native-tray', ['open'], 9000);
+      payload = parseHelperJson(res.out);
+      if (res.ok && payload && payload.ok === true) break;
+      const reason = (payload && payload.error) || res.error || '';
+      if (attempt === 1) {
+        log('native tray retry after:', reason || 'unknown');
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    }
+  } finally {
+    nativeTrayOpening = false;
+  }
+  if (!res.ok || !payload || payload.ok !== true) {
+    const error = (payload && payload.error) || res.error || String(res.out || '').trim() || 'unknown';
+    log('native tray failed:', error);
+    try {
+      positionDock();
+      showDock();
+    } catch (_) {
+      /* ignore */
+    }
+    return { ok: false, error };
+  }
+  nativeTraySession = { at: Date.now(), fgSaved: payload.fgSaved || 0 };
+  trayFlyoutOpen = true;
+  trayFlyoutRect = null;
+  startNativeTrayWatch();
+  log('native tray opened:', String(res.out || '').trim());
+  return { ok: true, rect: payload.flyRect || null };
+}
+
+// 「应用在请求注意」（QQ/微信来消息时任务栏按钮变红）在 UIA 里表现为任务栏按钮的
+// HelpText 变成「已请求注意」。窗口自身的 UIA 读不到这个状态，只能读任务栏按钮；
+// 任务栏隐藏时 UIA 树是空的，所以 C# 侧会 cloak 显示任务栏 → 读 → 复原（用户看不见闪动）。
+// 系统自带应用在任务栏按钮里用的是中文名（「记事本 - 1 个运行窗口」），但快捷方式
+// 常常是英文名（Notepad.lnk）。这里做一层中英别名归一，两边都过同一个函数才能对上。
+const ATTENTION_ALIASES = new Map([
+  ['记事本', 'notepad'],
+  ['文件资源管理器', 'explorer'],
+  ['资源管理器', 'explorer'],
+  ['终端', 'windowsterminal'],
+  ['计算器', 'calculator'],
+  ['画图', 'mspaint'],
+  ['照片', 'photos'],
+  ['媒体播放器', 'mediaplayer'],
+  ['设置', 'systemsettings'],
+  ['微信', 'wechat'],
+  ['火绒安全软件', 'huorong'],
+]);
+
+function attentionMatchKey(text) {
+  const key = String(text || '')
+    .split(' - ')[0]
+    .replace(/\s+/g, '')
+    .toLowerCase();
+  return ATTENTION_ALIASES.get(key) || key;
+}
+
+function attentionPathsFrom(entries) {
+  const names = new Map();
+  const exes = new Map();
+  for (const entry of entries) {
+    if (!entry) continue;
+    // C# 侧 `attentions` 是名字数组，`buttons` 是对象数组，两种都吃。
+    const raw = typeof entry === 'string' ? entry : entry.name;
+    const key = attentionMatchKey(raw);
+    if (key) names.set(key, true);
+    const appid = typeof entry === 'string' ? '' : String(entry.appid || '');
+    if (/[\\/]/.test(appid)) exes.set(path.basename(appid).toLowerCase(), true);
+  }
+  const paths = [];
+  for (const item of dockItems) {
+    if (!item || !item.path) continue;
+    const nameKey = attentionMatchKey(item.name);
+    const exeKey = item.exe ? path.basename(item.exe).toLowerCase() : '';
+    if ((nameKey && names.has(nameKey)) || (exeKey && exes.has(exeKey))) paths.push(item.path);
+  }
+  return paths;
+}
+
+async function pollAttention(force) {
+  if (SAFE_MODE || !dockWin || dockWin.isDestroyed()) return;
+  if (taskbarProbeBusy || trayFlyoutOpen || nativeTrayOpening || nativeTraySession) return;
+  const now = Date.now();
+  if (now < attentionState.offUntil) return;
+  if (!force && now - attentionState.at < ATTENTION_POLL_MS) return;
+  attentionState.at = now;
+  taskbarProbeBusy = true;
+  let res;
+  try {
+    res = await runDesktopIconsExe('attention', [], 4000);
+  } finally {
+    taskbarProbeBusy = false;
+  }
+  if (!res.ok) {
+    attentionState.failures += 1;
+    // 前台是全屏窗口时 Windows 会把任务栏按住不让它出现，读不到任务栏按钮是正常现象。
+    // 前几次只当这轮没读到，连续失败多次才退避 5 分钟，避免日志刷屏。
+    if (attentionState.failures >= 3) {
+      attentionState.offUntil = now + 5 * 60 * 1000;
+      attentionState.failures = 0;
+      log('attention poll disabled:', String(res.error || res.out || '').trim());
+    }
+    return;
+  }
+  attentionState.failures = 0;
+  const payload = parseHelperJson(res.out);
+  if (!payload || payload.ok === false) return;
+  // 任务栏按钮一个都没读到时，说明这轮任务栏没被真正显示出来（全屏窗口占着前台），
+  // 这不是“没有未读”，保持上一轮的红点，避免红点闪一下又消失。
+  if (Array.isArray(payload.buttons) && payload.buttons.length === 0 && !Array.isArray(payload.attentions)) return;
+  const entries = Array.isArray(payload.buttons) && payload.buttons.length
+    ? payload.buttons.filter((button) => button && button.attention)
+    : (Array.isArray(payload.attentions) ? payload.attentions : []);
+  const paths = attentionPathsFrom(entries);
+  const changed = paths.length !== attentionState.paths.length || paths.some((value) => attentionState.paths.indexOf(value) < 0);
+  attentionState.paths = paths;
+  if (changed) {
+    log('attention ->', paths.length ? paths.map((value) => path.basename(value)).join(', ') : 'none');
+    try {
+      dockWin.webContents.send('dock:attention', paths);
+    } catch (_) {
+      /* ignore */
+    }
+  }
+}
+
 function startTrayStateWatch() {
   clearInterval(trayStateTimer);
   trayStateTimer = setInterval(async () => {
@@ -1216,6 +1435,12 @@ function startDockWatcher() {
   dockPollTimer = setInterval(() => {
     if (!dockWin || dockWin.isDestroyed()) return;
     perfCount.tick += 1;
+    // 原生托盘弹层开着的时候，Dock 必须让开：真任务栏已经请回底部，Dock 浮在上面
+    // 会挡住托盘区和弹层。这段时间不显示也不收起 Dock，等弹层关掉再由 dismiss 收尾。
+    // 原生弹层期间 Dock 既不该显示也不该收起。nativeTrayOpening 也要挡：open 里先把
+    // Dock 藏起来、再让 C# 去点任务栏的溢出箭头，如果这 1~2 秒内 watcher 又把 Dock 显示
+    // 回来（光标就停在底边），我们的置顶透明窗口正好盖住箭头，点击就落到空处了。
+    if (nativeTrayOpening || nativeTraySession) return;
     const panelOpen = !!(win && !win.isDestroyed() && win.isVisible());
     const pt = screen.getCursorScreenPoint();
     // 触发判定按“光标所在显示器”的底边算，多显示器各屏都能呼出。
@@ -2045,6 +2270,11 @@ function registerIpc() {
     const ok = result.ok && (result.out === 'OK' || result.out === 'NOWINDOW');
     return { ok, error: ok ? undefined : '未能关闭窗口，请检查应用是否有权限限制或未处理的对话框。' };
   });
+  handle('dock:tray-native', async () => {
+    const result = await openNativeTray();
+    // 失败就让渲染层回退到自绘面板：用户点一下总得有东西出来。
+    return { ok: !!result.ok, fallback: !result.ok, rect: result.rect || null, error: result.error };
+  });
   handle('dock:tray-popup', async () => {
     const res = await runDesktopIconsExe('tray-popup');
     const match = /^OK,(-?\d+),(-?\d+),(\d+),(\d+)$/.exec(String(res.out || '').trim());
@@ -2191,6 +2421,14 @@ function registerIpc() {
 
   function refreshTrayItemsInBackground(reason) {
     if (trayRefreshInFlight) return trayRefreshInFlight;
+    // 读托盘清单本身要开一次系统弹层（打开→截图→关掉）。原生弹层正开着的时候跑这活
+    // 会把它顶掉：用户点开托盘、1.8 秒后弹层自己消失，就是这个原因。
+    if (nativeTrayOpening || nativeTraySession || trayFlyoutOpen) {
+      log('tray refresh skipped during native tray:', reason);
+      const later = setTimeout(() => { refreshTrayItemsInBackground(reason); }, 4000);
+      if (later && typeof later.unref === 'function') later.unref();
+      return null;
+    }
     const before = trayItemsSignature(trayListCache.items);
     trayRefreshInFlight = collectTrayItems()
       .then((res) => {

@@ -53,6 +53,8 @@
   var trayCache = [];
   var trayBusy = false;
   var trayRequest = 0;
+  // 「来消息」提醒：主进程从任务栏按钮的「已请求注意」状态推断，按 path 下发。
+  var alertPaths = new Set();
   // 收起弹层时等窗口先缩回高度再 setPopover(false)，否则面板会在缩窗过程里被裁掉。
   var popoverShrinkTimer = 0;
   // 性能计数（tools/dock-frames.mjs 读取，只在隔离实例里用）：
@@ -409,6 +411,26 @@
   function refreshTrayPanel() {
     if (!trayOpen) { openTrayPanel(); return; }
     loadTrayList(true);
+  }
+
+  // 叫出 Windows 自己的托盘弹层。
+  // 主进程那边要做三件事：把真任务栏临时请回屏幕底部、点一下「显示隐藏的图标」、
+  // 弹层关掉后再把任务栏收回去。失败就退回自绘面板（force=true 时除外——那是用户在
+  // 自绘面板里主动点「原生弹层」，失败时报个错就够）。
+  function openNativeTray(force) {
+    if (!api || typeof api.trayNative !== 'function') {
+      if (!force) openTrayPanel();
+      return;
+    }
+    Promise.resolve(api.trayNative()).then(function (result) {
+      if (result && result.ok) { hideWindowList(); return; }
+      if (force) { notifyError({ ok: false, error: (result && result.error) || '打不开系统托盘' }); return; }
+      // 系统不让（例如换了任务栏实现）时，退回到我们自己的面板，至少还能点图标。
+      openTrayPanel();
+    }).catch(function (error) {
+      if (force) { notifyError({ ok: false, error: error.message }); return; }
+      openTrayPanel();
+    });
   }
 
   function openVolumePanel() {
@@ -805,10 +827,14 @@
     dot.className = 'dock-dot';
     var count = document.createElement('span');
     count.className = 'dock-count';
+    // 「来消息」提醒点：任务栏按钮上了「已请求注意」才会亮（主进程轮询任务栏 UIA 得到）。
+    var alert = document.createElement('span');
+    alert.className = 'dock-alert';
     btn.appendChild(icon);
     btn.appendChild(label);
     btn.appendChild(dot);
     btn.appendChild(count);
+    btn.appendChild(alert);
     btn.__item = null;
     btn.__icon = null;
     // 按钮会被复用，处理函数一律从 btn.__item 取当前数据，不能闭包住旧 item。
@@ -910,6 +936,7 @@
     var countText = item.windows && item.windows.length > 1 ? String(item.windows.length) : '';
     if (count && count.textContent !== countText) count.textContent = countText;
     if (btn.draggable !== !!item.pinned) btn.draggable = !!item.pinned;
+    if (btn.classList.contains('has-alert') !== alertPaths.has(item.path)) btn.classList.toggle('has-alert', alertPaths.has(item.path));
   }
 
   // 便宜的变更键：顺序/path + 图标长度与尾部 + 固定/运行/激活态 + 窗口数 + 名字。
@@ -1178,8 +1205,11 @@
     if (tray) {
       tray.addEventListener('click', function () {
         hideWindowList();
+        // native 模式：直接把系统自己的托盘弹层叫出来（右键菜单、设置入口都在，功能最全）。
+        // 主进程要做到这一点得把真任务栏临时请回来（细节见 docs/tray-api-v2.md），
+        // 失败（比如系统改版）就退回自绘面板，不让用户点了没反应。
         if (dockSettings && dockSettings.trayPanel === 'native') {
-          if (api && typeof api.trayPopup === 'function') Promise.resolve(api.trayPopup()).then(notifyError);
+          openNativeTray();
           return;
         }
         openTrayPanel();
@@ -1190,7 +1220,7 @@
     var trayNative = document.getElementById('trayNative');
     if (trayNative) trayNative.addEventListener('click', function () {
       hideWindowList();
-      if (api && typeof api.trayPopup === 'function') Promise.resolve(api.trayPopup()).then(notifyError);
+      openNativeTray(true);
     });
     var closeTray = document.getElementById('closeTray');
     if (closeTray) closeTray.addEventListener('click', hideWindowList);
@@ -1226,6 +1256,14 @@
     }
     if (typeof api.onVisibility === 'function') {
       api.onVisibility(function (visible) { setVisible(!!visible); });
+    }
+    // 有应用在“请求注意”（QQ/微信来消息时任务栏图标闪烁的那个状态）：图标挂红点。
+    // 主进程只推变化的集合，这里照样整批替换，避免落单的红点留在界面上。
+    if (typeof api.onAttention === 'function') {
+      api.onAttention(function (paths) {
+        alertPaths = new Set(Array.isArray(paths) ? paths : []);
+        render();
+      });
     }
     if (typeof api.onClosePopover === 'function') {
       api.onClosePopover(function () { hideWindowList(); });

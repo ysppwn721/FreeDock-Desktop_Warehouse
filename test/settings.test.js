@@ -30,7 +30,7 @@ function withTemp(fn) {
 }
 
 test('DEFAULTS 与契约第 2 节 / 5.1 节逐字段一致', () => {
-  assert.strictEqual(DEFAULTS.schemaVersion, 1);
+  assert.strictEqual(DEFAULTS.schemaVersion, 2); // v2：托盘按钮默认改 native，见 settings.js 的 migrate()
   assert.strictEqual(DEFAULTS.hotkey, 'Control+Alt+Space');
   assert.strictEqual(DEFAULTS.autoLaunch, false);
   assert.strictEqual(DEFAULTS.hideAfterLaunch, true);
@@ -193,7 +193,7 @@ test('normalize: 白名单 / 类型校验 / 数字 clamp / 数组去重 / groups
   assert.strictEqual(out.panelOpacity, 0.6); // clamp 到下限
   assert.strictEqual(out.themeMode, 'pure');
   assert.strictEqual(out.firstRunDone, true);
-  assert.strictEqual(out.schemaVersion, 1); // 强制 1
+  assert.strictEqual(out.schemaVersion, 2); // 强制当前版本（输入给的是 99）
   assert.strictEqual('unknownKey' in out, false);
   assert.deepStrictEqual(Object.keys(out).sort(), Object.keys(DEFAULTS).sort());
 

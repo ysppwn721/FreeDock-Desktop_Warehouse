@@ -14,7 +14,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const SETTINGS_FILE = 'settings.json';
-const SCHEMA_VERSION = 1;
+// v2：托盘按钮从「自绘面板」改成「系统原生弹层」（trayPanel 默认 native）。
+// 老配置里写死过 trayPanel: "custom"，光改默认值不会影响它们，所以用版本号做一次性迁移。
+const SCHEMA_VERSION = 2;
 
 const SORT_MODES = ['name', 'mtime', 'kind', 'size'];
 const GRID_SIZES = ['s', 'm', 'l'];
@@ -252,7 +254,7 @@ const DEFAULTS = {
   dockFollowCursor: true,
   dockAccent: '#4aa3ff',
   dockTint: 46,
-  trayPanel: 'custom',
+  trayPanel: 'native',
   updatedAt: 0,
 };
 
@@ -344,6 +346,19 @@ function stripBom(text) {
 }
 
 /**
+ * 老配置迁移（只动需要改的字段，绝不覆盖用户其它设置）。
+ *  v1 -> v2：托盘按钮改用系统原生弹层。v1 时代 trayPanel 只能是 'custom'，
+ *  而且界面上没有开关，留着它等于永远停在自绘面板上，所以直接升级。
+ */
+function migrate(parsed) {
+  const version = Number(parsed.schemaVersion);
+  if (!Number.isFinite(version) || version < 2) {
+    parsed.trayPanel = 'native';
+  }
+  return parsed;
+}
+
+/**
  * 读取设置。
  *  - 文件不存在 -> DEFAULTS 深拷贝
  *  - JSON 损坏/结构不是对象 -> 原文件改名 .corrupt-<ts> 并返回 DEFAULTS
@@ -372,7 +387,7 @@ function loadSettings(dataDir) {
     return clone(DEFAULTS);
   }
 
-  return normalize(parsed, DEFAULTS);
+  return normalize(migrate(parsed), DEFAULTS);
 }
 
 /**

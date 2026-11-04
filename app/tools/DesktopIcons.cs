@@ -2671,6 +2671,652 @@ public static class DesktopIcons
     /// <summary>常驻模式的帧分隔符：main.js 按这个哨兵切分每条子命令的输出</summary>
     private const string HelperEndMarker = "__DSH_END__";
 
+    // ---------------------------------------------------------------- 原生托盘（dock 模式用）
+
+    // SW_SHOWNA：显示但不激活。任务栏只是「显示」还不够，Win11 的托盘弹层要任务栏当前台窗口
+    // 才会把内容合成到屏幕上（我们自己 cloak 或改透明度都不行，实测只有真前台 + 真鼠标点击有效）。
+    private const int SwShowNa = 8;
+
+    private static bool nativeTrayDiag;
+    private static readonly StringBuilder nativeTrayPhases = new StringBuilder();
+
+    private static void Phase(string name, Stopwatch sw)
+    {
+        if (!nativeTrayDiag && !attentionDiag) return;
+        nativeTrayPhases.Append(name).Append('=').Append(sw.ElapsedMilliseconds).Append("ms ");
+        sw.Restart();
+    }
+
+    private static string NativeTrayStatePath()
+    {
+        return Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "data", "tmp", "native-tray-state.txt"));
+    }
+
+    private static uint GetAppBarState(IntPtr tray)
+    {
+        var data = new APPBARDATA { cbSize = (uint)Marshal.SizeOf(typeof(APPBARDATA)), hWnd = tray };
+        return (uint)SHAppBarMessage(4, ref data).ToUInt64();   // ABM_GETSTATE
+    }
+
+    private static void SetAppBarState(IntPtr tray, uint state)
+    {
+        var data = new APPBARDATA { cbSize = (uint)Marshal.SizeOf(typeof(APPBARDATA)), hWnd = tray, lParam = new IntPtr((long)state) };
+        SHAppBarMessage(10, ref data);                          // ABM_SETSTATE
+    }
+
+    private static string Rect4(NATIVE_RECT r)
+    {
+        return r.Left + "," + r.Top + "," + (r.Right - r.Left) + "," + (r.Bottom - r.Top);
+    }
+
+    /// <summary>真实鼠标点击一个屏幕坐标（InvokePattern 在这里没用：shell 不认为「人点过」就不合成弹层）。</summary>
+    private static bool ClickScreenPoint(int x, int y)
+    {
+        if (!SetCursorPos(x, y)) return false;
+        Pause(40);
+        mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);   // LEFTDOWN
+        Pause(20);
+        mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);   // LEFTUP
+        // 注入的鼠标消息是异步投递的：立刻把光标挪回去的话，点击可能落到新位置而打空。
+        Pause(70);
+        return true;
+    }
+
+    /// <summary>工作区是否已经是整屏（只读，不广播）。</summary>
+    private static bool WorkAreaIsFull()
+    {
+        int width = GetSystemMetrics(0);
+        int height = GetSystemMetrics(1);
+        if (width <= 0 || height <= 0) return false;
+        NATIVE_RECT rect = new NATIVE_RECT();
+        if (!SystemParametersInfo(0x0030, 0, ref rect, 0)) return false;
+        return rect.Left == 0 && rect.Top == 0 && rect.Right == width && rect.Bottom == height;
+    }
+
+    /// <summary>
+    /// 把工作区压回整屏；已经是整屏就什么都不做。
+    /// 这里**不带 SPIF_SENDCHANGE**：带广播时 SystemParametersInfo 会同步给每个顶层窗口发
+    /// WM_SETTINGCHANGE，任务栏显示期间实测要 1.8~2.2 秒；不广播只是不改各窗口的布局缓存，
+    /// 正是我们要的（避免 Dock / 已最大化窗口跟着跳位）。
+    /// </summary>
+    private static string EnsureFullWorkArea()
+    {
+        if (WorkAreaIsFull()) return "SKIP";
+        int width = GetSystemMetrics(0);
+        int height = GetSystemMetrics(1);
+        NATIVE_RECT rect = new NATIVE_RECT { Left = 0, Top = 0, Right = width, Bottom = height };
+        return SystemParametersInfo(SPI_SETWORKAREA, 0, ref rect, 0) ? "FULL" : "FAILED";
+    }
+    /// <summary>
+    /// 把任务栏从 dock 模式的「自动隐藏 + 隐藏」恢复成常显，并把焦点还给原来的前台窗口。
+    /// open 失败和 close 都走这里，保证任务栏不会卡在可见状态。
+    /// </summary>
+    /// <summary>读当前工作区（不触发广播）。</summary>
+    private static bool TryGetWorkArea(out NATIVE_RECT rect)
+    {
+        rect = new NATIVE_RECT();
+        return SystemParametersInfo(0x0030, 0, ref rect, 0);
+    }
+
+    /// <summary>把工作区静默恢复成指定矩形（不带 SPIF_SENDCHANGE，避免逐个窗口重排）。</summary>
+    private static void SetWorkAreaQuiet(NATIVE_RECT target)
+    {
+        NATIVE_RECT cur;
+        if (!TryGetWorkArea(out cur)) return;
+        if (cur.Left == target.Left && cur.Top == target.Top && cur.Right == target.Right && cur.Bottom == target.Bottom) return;
+        SystemParametersInfo(0x002F, 0, ref target, 0);
+    }
+
+    /// <summary>等窗口矩形稳定：连续两次采样（间隔 80ms）完全相同才算稳定，最多等 budgetMs。</summary>
+    private static bool WaitTrayRectStable(IntPtr hwnd, int budgetMs, out NATIVE_RECT rect)
+    {
+        rect = new NATIVE_RECT();
+        if (hwnd == IntPtr.Zero) return false;
+        NATIVE_RECT prev;
+        if (!GetWindowRect(hwnd, out prev)) return false;
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < budgetMs)
+        {
+            Pause(80);
+            NATIVE_RECT cur;
+            if (!GetWindowRect(hwnd, out cur)) continue;
+            if (cur.Left == prev.Left && cur.Top == prev.Top && cur.Right == prev.Right && cur.Bottom == prev.Bottom)
+            {
+                rect = cur;
+                return true;
+            }
+            prev = cur;
+        }
+        rect = prev;
+        return false;
+    }
+
+    /// <summary>
+    /// 等任务栏真正"落到底"：既要矩形连续两次不变，又要底边贴住屏幕底边。
+    /// 任务栏从隐藏滑入时中途会短暂停住（实测卡在 y=1598），只比两次矩形是否相同会误判成稳定，
+    /// 于是按 1598 那排的旧箭头坐标去点必然落空。预算内没落定就再 Show 一次。
+    /// </summary>
+    private static bool WaitTrayDocked(IntPtr hwnd, int budgetMs, out NATIVE_RECT rect)
+    {
+        rect = new NATIVE_RECT();
+        if (hwnd == IntPtr.Zero) return false;
+        int screenH = GetSystemMetrics(1);
+        var sw = Stopwatch.StartNew();
+        NATIVE_RECT prev;
+        bool havePrev = GetWindowRect(hwnd, out prev);
+        bool reshowed = false;
+        while (sw.ElapsedMilliseconds < budgetMs)
+        {
+            Pause(60);
+            NATIVE_RECT cur;
+            if (!GetWindowRect(hwnd, out cur)) continue;
+            bool docked = cur.Bottom >= screenH - 2 && cur.Top >= screenH - 200 && cur.Top >= 0;
+            bool same = havePrev
+                && cur.Left == prev.Left && cur.Top == prev.Top
+                && cur.Right == prev.Right && cur.Bottom == prev.Bottom;
+            if (docked && same)
+            {
+                rect = cur;
+                return true;
+            }
+            // 卡在半路（滑动动画停住 / shell 把任务栏又压下去了）：再叫它出来一次。
+            if (!reshowed && !docked && sw.ElapsedMilliseconds > 500)
+            {
+                try
+                {
+                    ShowWindowAsync(hwnd, SwShowNa);
+                    SetForegroundWindow(hwnd);
+                }
+                catch { }
+                reshowed = true;
+            }
+            prev = cur;
+            havePrev = true;
+        }
+        if (havePrev) rect = prev;
+        return false;
+    }
+    /// <summary>
+    /// native-tray open 失败时的收尾：把 autoHide 位、可见性、工作区、焦点都恢复成调用前的样子。
+    /// 不走 FocusWindow 作用于任务栏（它会对不可见窗口补 ShowWindow，把任务栏重新拉出来）。
+    /// </summary>
+    private static void NativeTrayFailRestore(IntPtr tray, IntPtr fg, uint priorState, bool priorVisible, NATIVE_RECT priorWork, bool hadWork)
+    {
+        if (tray != IntPtr.Zero)
+        {
+            try { SetAppBarState(tray, priorState); } catch { }
+            try { ShowWindowAsync(tray, priorVisible ? SwShowNa : SwHide); } catch { }
+            if (!priorVisible) WaitInvisible(tray, 300);
+        }
+        if (hadWork) SetWorkAreaQuiet(priorWork); else EnsureFullWorkArea();
+        IntPtr flyNow = FindTrayFlyout();
+        if (fg != IntPtr.Zero && fg != tray && fg != flyNow && IsWindow(fg) && IsWindowVisible(fg))
+        {
+            try { FocusWindow(fg.ToInt64().ToString()); } catch { }
+        }
+    }
+    private static void NativeTrayRestore(IntPtr tray, IntPtr fg)
+    {
+        if (tray != IntPtr.Zero)
+        {
+            try { ShowWindowAsync(tray, SwHide); } catch { }
+        }
+        EnsureFullWorkArea();
+        // 只把焦点还给「本来是普通窗口、现在仍然可见」的目标。fg 是任务栏/弹层，或已不可见时一律跳过：
+        // FocusWindow 内部会对不可见窗口补 ShowWindow，用在任务栏上就是把 close 刚藏好的任务栏重新拉出来。
+        IntPtr flyNow = FindTrayFlyout();
+        if (fg != IntPtr.Zero && fg != tray && fg != flyNow && IsWindow(fg) && IsWindowVisible(fg))
+        {
+            try { FocusWindow(fg.ToInt64().ToString()); } catch { }
+        }
+    }
+
+    /// <summary>native-tray open：让真任务栏显示并前台化，再真实鼠标点开「隐藏的图标」弹层。</summary>
+    public static string NativeTray(string mode)
+    {
+        var sw = Stopwatch.StartNew();
+        string m = (mode ?? "").Trim().ToLowerInvariant();
+        if (m == "close") return NativeTrayClose(sw);
+        if (m != "open") return "{\"ok\":false,\"error\":\"BADMODE\",\"ms\":" + sw.ElapsedMilliseconds + "}";
+
+        IntPtr tray = FindWindow(TrayWindowClass, null);
+        if (tray == IntPtr.Zero)
+            return "{\"ok\":false,\"error\":\"NO_TRAY\",\"ms\":" + sw.ElapsedMilliseconds + "}";
+
+        var ph = Stopwatch.StartNew();
+        IntPtr fg = GetForegroundWindow();
+        // 前台可能就是任务栏/弹层自己（上一次调用遗留）。若把它存进状态文件，close 的「还焦点」
+        // 会调 FocusWindow —— 它对不可见窗口会补 ShowWindow，等于把刚藏好的任务栏又显示出来。
+        if (fg == tray || fg == FindTrayFlyout()) fg = IntPtr.Zero;
+        NATIVE_POINT cursor = new NATIVE_POINT();
+        bool hadCursor = GetCursorPos(out cursor);
+        uint priorState = 0;
+        bool priorVisible = IsWindowVisible(tray);
+        NATIVE_RECT priorWork;
+        bool hadWork = TryGetWorkArea(out priorWork);
+        try
+        {
+            // 上一次调用如果异常退出，弹层可能还停在可见状态；不清掉的话这一下会把弹层点「关」
+            IntPtr stale = FindTrayFlyout();
+            if (IsFlyoutVisible(stale)) { CloseFlyoutNow(stale, 500); Phase("stale", ph); }
+            priorState = GetAppBarState(tray);
+            // dock 模式下任务栏是「ABS_AUTOHIDE + SW_HIDE」。先清掉自动隐藏位，
+            // 否则 shell 会在前台窗口变化后几百毫秒内把它重新藏起来。
+            if ((priorState & 1u) != 0) SetAppBarState(tray, priorState & ~1u);
+            Phase("appbar", ph);
+            EnsureFullWorkArea();             // 工作区保持全屏，避免 Dock / 已最大化窗口跳位
+            Phase("wa1", ph);
+            // 用异步版：同步 ShowWindow 在 explorer 重建托盘区时实测会阻塞近 1 秒
+            ShowWindowAsync(tray, SwShowNa);
+            Pause(60);
+            Phase("show", ph);
+            // SetForegroundWindow 对非前台进程常常直接返回 false：再补一次 AttachThreadInput，
+            // 但绝不碰任务栏的显示状态（FocusWindow 会对不可见窗口补 ShowWindow，会打乱 explorer）
+            bool fgSet = SetForegroundWindow(tray);
+            if (GetForegroundWindow() != tray)
+            {
+                uint pidTmp;
+                uint fgThread = GetWindowThreadProcessId(GetForegroundWindow(), out pidTmp);
+                uint trayThread = GetWindowThreadProcessId(tray, out pidTmp);
+                if (fgThread != 0 && trayThread != 0 && fgThread != trayThread)
+                {
+                    bool attached = AttachThreadInput(fgThread, trayThread, true);
+                    try { BringWindowToTop(tray); fgSet = SetForegroundWindow(tray); }
+                    finally { if (attached) AttachThreadInput(fgThread, trayThread, false); }
+                }
+            }
+            IntPtr fgNow = GetForegroundWindow();
+            Phase("fg", ph);
+            EnsureFullWorkArea();             // explorer 有时会把 AppBar 预留还回来，再压一次
+            Phase("wa2", ph);
+
+            // explorer 偶尔对第一次 SW_SHOWNA 不响应（弹层/开始菜单的动画还没结束），补几次
+            int waited = 0;
+            for (int attempt = 0; attempt < 4 && !IsWindowVisible(tray); attempt++)
+            {
+                while (waited < 1200 && !IsWindowVisible(tray)) { Pause(20); waited += 20; }
+                if (IsWindowVisible(tray)) break;
+                ShowWindowAsync(tray, SwShowNa);
+                Pause(120);
+                SetForegroundWindow(tray);
+            }
+            while (waited < 1200 && !IsWindowVisible(tray)) { Pause(20); waited += 20; }
+            if (!IsWindowVisible(tray))
+            {
+                NativeTrayFailRestore(tray, fg, priorState, priorVisible, priorWork, hadWork);
+                return "{\"ok\":false,\"opened\":false,\"error\":\"NO_TRAY\",\"trayShown\":false,\"ms\":" + sw.ElapsedMilliseconds + "}";
+            }
+
+            // 任务栏从底部滑入的动画期间 GetWindowRect / UIA 矩形都在变，按途中坐标点会落空。
+            // 先等窗口矩形连续两次（间隔 80ms）完全相同，最多等 800ms，再读箭头的 BoundingRectangle。
+            NATIVE_RECT trayRect;
+            bool trayDocked = WaitTrayDocked(tray, 1500, out trayRect);
+            Phase("stable", ph);
+            System.Windows.Automation.AutomationElement arrow = null;
+            waited = 0;
+            while (waited < 500)
+            {
+                arrow = FindOverflowButton(tray);
+                if (arrow != null) break;
+                Pause(40);
+                waited += 40;
+            }
+            if (arrow == null)
+            {
+                NativeTrayFailRestore(tray, fg, priorState, priorVisible, priorWork, hadWork);
+                return "{\"ok\":false,\"opened\":false,\"error\":\"NO_BUTTON\",\"trayShown\":true"
+                    + ",\"trayRect\":\"" + Rect4(trayRect) + "\",\"ms\":" + sw.ElapsedMilliseconds + "}";
+            }
+
+            Phase("arrow", ph);
+            System.Windows.Rect rb = ElementRect(arrow);
+            if (rb.Width < 1 || rb.Height < 1)
+            {
+                NativeTrayFailRestore(tray, fg, priorState, priorVisible, priorWork, hadWork);
+                return "{\"ok\":false,\"opened\":false,\"error\":\"NO_BUTTON\",\"trayShown\":true"
+                    + ",\"trayRect\":\"" + Rect4(trayRect) + "\",\"ms\":" + sw.ElapsedMilliseconds + "}";
+            }
+            int cx = (int)Math.Round(rb.Left + rb.Width / 2);
+            int cy = (int)Math.Round(rb.Top + rb.Height / 2);
+            IntPtr flyPre = FindTrayFlyout();
+            bool preVis = IsFlyoutVisible(flyPre);
+            int clickCount = 0;
+            IntPtr fly = IntPtr.Zero;
+            bool opened = false;
+
+            // 最多点两次：第一击后等 750ms，仍未可见就重新读一次箭头矩形再点（此时任务栏已稳定）。
+            for (int attempt = 0; attempt < 3 && !opened; attempt++)
+            {
+                if (attempt > 0)
+                {
+                    // 第一击可能其实已经打开、只是轮询没赶上：先确认仍是关闭状态，绝不把已弹出的弹层再点关。
+                    fly = FindTrayFlyout();
+                    if (IsFlyoutVisible(fly)) { opened = true; break; }
+                    WaitTrayDocked(tray, 500, out trayRect);
+                    try
+                    {
+                        var arrow2 = FindOverflowButton(tray);
+                        if (arrow2 != null)
+                        {
+                            System.Windows.Rect rb2 = ElementRect(arrow2);
+                            if (rb2.Width >= 1 && rb2.Height >= 1)
+                            {
+                                cx = (int)Math.Round(rb2.Left + rb2.Width / 2);
+                                cy = (int)Math.Round(rb2.Top + rb2.Height / 2);
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                ClickScreenPoint(cx, cy);
+                clickCount++;
+                if (hadCursor) SetCursorPos(cursor.X, cursor.Y);   // 光标还原，别把用户鼠标扔到任务栏上
+                Phase(attempt == 0 ? "click" : "click2", ph);
+
+                int budget = 1500;
+                int flyWaited = 0;
+                while (flyWaited < budget)
+                {
+                    fly = FindTrayFlyout();
+                    if (IsFlyoutVisible(fly)) break;
+                    Pause(20);
+                    flyWaited += 20;
+                }
+                opened = IsFlyoutVisible(fly);
+                if (nativeTrayDiag) nativeTrayPhases.Append("w" + attempt + "=" + flyWaited + (opened ? "+" : "-") + ";");
+            }
+            if (!opened)
+            {
+                bool trayShownNow = IsWindowVisible(tray);
+                NATIVE_RECT trayNow;
+                if (!GetWindowRect(tray, out trayNow)) trayNow = trayRect;
+                NativeTrayFailRestore(tray, fg, priorState, priorVisible, priorWork, hadWork);
+                return "{\"ok\":false,\"opened\":false,\"error\":\"NO_FLYOUT\""
+                    + ",\"trayShown\":" + (trayShownNow ? "true" : "false")
+                    + ",\"trayRect\":\"" + Rect4(trayNow) + "\""
+                    + ",\"arrowAt\":\"" + cx + "," + cy + "\""
+                    + ",\"clickCount\":" + clickCount
+                    + ",\"preVis\":" + (preVis ? "true" : "false") + ",\"docked\":" + (trayDocked ? "true" : "false")
+                    + ",\"ms\":" + sw.ElapsedMilliseconds
+                    + (nativeTrayDiag ? ",\"phases\":\"" + nativeTrayPhases + "\"" : "") + "}";
+            }
+
+            Phase("fly", ph);
+            NATIVE_RECT flyRect;
+            if (!GetWindowRect(fly, out flyRect)) flyRect = new NATIVE_RECT();
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(NativeTrayStatePath()));
+                File.WriteAllText(NativeTrayStatePath(), fg.ToInt64() + ";" + (priorVisible ? "1" : "0") + ";" + priorState);
+            }
+            catch { }
+
+            return "{\"ok\":true,\"opened\":true,\"fgSaved\":" + fg.ToInt64()
+                + ",\"trayRect\":\"" + Rect4(trayRect) + "\",\"flyRect\":\"" + Rect4(flyRect)
+                + "\",\"ms\":" + sw.ElapsedMilliseconds
+                + ",\"fgSet\":" + (fgSet ? "true" : "false") + ",\"fgNow\":" + fgNow.ToInt64()
+                + ",\"arrowAt\":\"" + cx + "," + cy + "\",\"preVis\":" + (preVis ? "true" : "false")
+                + (nativeTrayDiag ? ",\"phases\":\"" + nativeTrayPhases.ToString() + "\"" : "") + "}";
+        }
+        catch (Exception ex)
+        {
+            try { NativeTrayFailRestore(tray, fg, priorState, priorVisible, priorWork, hadWork); } catch { }
+            return "{\"ok\":false,\"error\":\"EXCEPTION\",\"detail\":\"" + JsonEscape(ex.GetType().Name) + "\",\"ms\":" + sw.ElapsedMilliseconds + "}";
+        }
+    }
+
+    /// <summary>native-tray close：收掉原生弹层，任务栏回到 dock 模式的隐藏状态，焦点还给原窗口。</summary>
+    private static string NativeTrayClose(Stopwatch sw)
+    {
+        IntPtr tray = FindWindow(TrayWindowClass, null);
+        IntPtr fg = IntPtr.Zero;
+        bool priorVisible = false;
+        uint priorState = 0;
+        bool hadState = false;
+        try
+        {
+            string[] parts = File.ReadAllText(NativeTrayStatePath()).Split(';');
+            if (parts.Length >= 3)
+            {
+                long v;
+                if (long.TryParse(parts[0], out v)) fg = new IntPtr(v);
+                priorVisible = parts[1] == "1";
+                uint st;
+                if (uint.TryParse(parts[2], out st)) { priorState = st; hadState = true; }
+            }
+        }
+        catch { }
+
+        IntPtr fly = FindTrayFlyout();
+        if (IsFlyoutVisible(fly))
+        {
+            try { SetForegroundWindow(fly); } catch { }
+            Pause(40);
+            keybd_event(0x1B, 0, 0, UIntPtr.Zero);       // VK_ESCAPE
+            Pause(30);
+            keybd_event(0x1B, 0, 0x0002, UIntPtr.Zero);
+            if (!WaitInvisible(fly, 400))
+            {
+                // ESC 没接手时点任务栏空白处（点桌面会激活别的窗口、还可能误触应用 UI）
+                NATIVE_RECT tr;
+                if (tray != IntPtr.Zero && GetWindowRect(tray, out tr) && tr.Right > tr.Left)
+                {
+                    NATIVE_POINT cur = new NATIVE_POINT();
+                    bool had = GetCursorPos(out cur);
+                    ClickScreenPoint(tr.Left + 40, (tr.Top + tr.Bottom) / 2);
+                    if (had) SetCursorPos(cur.X, cur.Y);
+                }
+                WaitInvisible(fly, 300);
+            }
+            if (IsFlyoutVisible(fly)) { try { ShowWindowAsync(fly, SwHide); } catch { } WaitInvisible(fly, 200); }
+        }
+
+        try
+        {
+            // 不论 open 前是什么状态，close 之后一律回到 dock 模式：自动隐藏 + 隐藏。
+            // 用 priorState 恢复会出现「上一轮 close 没藏干净 → 下一轮把任务栏留在可见」的连锁。
+            if (tray != IntPtr.Zero)
+            {
+                if ((GetAppBarState(tray) & 1u) == 0) SetAppBarState(tray, 1u);   // ABS_AUTOHIDE
+                ShowWindowAsync(tray, SwHide);
+                // open 里的 ShowWindowAsync 消息可能比我们这个隐藏更晚才被 explorer 处理，
+                // 所以收尾多守 ~900ms：只要还可见就再藏一次，实测能把「close 后过一会儿又冒出来」压掉。
+                var guard = Stopwatch.StartNew();
+                int hiddenStreak = 0;
+                while (guard.ElapsedMilliseconds < 800)
+                {
+                    if (IsWindowVisible(tray)) { hiddenStreak = 0; ShowWindowAsync(tray, SwHide); }
+                    else if (++hiddenStreak >= 5) break;   // 连续 200ms 不可见就认为晚到的 show 已处理完
+                    Pause(40);
+                }
+            }
+            EnsureFullWorkArea();
+        }
+        catch { }
+
+        // 只把焦点还给「本来是普通窗口、现在仍然可见」的目标。fg 是任务栏/弹层，或已不可见时一律跳过：
+        // FocusWindow 内部会对不可见窗口补 ShowWindow，用在任务栏上就是把 close 刚藏好的任务栏重新拉出来。
+        IntPtr flyNow = FindTrayFlyout();
+        if (fg != IntPtr.Zero && fg != tray && fg != flyNow && IsWindow(fg) && IsWindowVisible(fg))
+        {
+            try { FocusWindow(fg.ToInt64().ToString()); } catch { }
+        }
+        try { File.Delete(NativeTrayStatePath()); } catch { }
+        return "{\"ok\":true,\"ms\":" + sw.ElapsedMilliseconds + "}";
+    }
+
+    /// <summary>
+    /// 未读提醒数据源：任务栏应用按钮的 UIA HelpText 会变成「已请求注意」。
+    /// 任务栏隐藏时 UIA 树是空的，所以先 SW_SHOWNA 再 cloak（cloak 后不参与屏幕合成，用户看不到闪）。
+    /// </summary>
+    private static bool attentionNoCloak;
+    private static int attentionBudget = 2200;
+    private static uint attentionPriorState;
+    private static IntPtr attentionFg;
+    private static bool attentionDiag;
+
+    public static string Attention()
+    {
+        var sw = Stopwatch.StartNew();
+        IntPtr tray = FindWindow(TrayWindowClass, null);
+        if (tray == IntPtr.Zero)
+            return "{\"ok\":false,\"error\":\"NO_TRAY\",\"ms\":" + sw.ElapsedMilliseconds + "}";
+
+        bool wasHidden = !IsWindowVisible(tray);
+        attentionFg = GetForegroundWindow();
+        // 前台可能就是任务栏自己（上一轮 native-tray open 留下的）。此时代码收尾若「还焦点」给它，
+        // FocusWindow 会对不可见窗口补 ShowWindow，把刚藏好的任务栏又显示出来（实测残留根因）。
+        if (attentionFg == tray) attentionFg = IntPtr.Zero;
+        var aph = Stopwatch.StartNew();
+        bool cloaked = false;
+        var rows = new List<string>();
+        var attentions = new List<string>();
+        try
+        {
+            if (wasHidden)
+            {
+                // 任务栏处于 dock 的「自动隐藏 + 隐藏」时，单 ShowWindow 不会让 explorer 重建托盘区，
+                // UIA 树会一直是空的。先清掉 ABS_AUTOHIDE，再等它真的可见，最后才 cloak（用户看不到闪）。
+                attentionPriorState = GetAppBarState(tray);
+                // 实测：cloak 之后不需要再关 autohide（关一次约 350ms），ShowWindow 就能让 explorer 重建托盘区
+                // if ((attentionPriorState & 1u) != 0) SetAppBarState(tray, attentionPriorState & ~1u);
+                ShowWindowAsync(tray, SwShowNa);
+                // 先 cloak 再等：cloak 不改变 WS_VISIBLE，用户全程看不到任务栏闪，
+                // 但 explorer 会当成「可见」去把托盘区的 UIA 树建起来（实测可行）。
+                if (!attentionNoCloak)
+                {
+                    CloakWindow(tray, true);
+                    IntPtr notify = FindWindowEx(tray, IntPtr.Zero, TrayNotifyClass, null);
+                    if (notify != IntPtr.Zero) CloakWindow(notify, true);
+                    cloaked = true;
+                }
+                // 实测：只要 cloak 之后 explorer 就会重建托盘区；不再抢前台（省 ~300ms 且不打扰用户焦点）
+                Phase("showVis", aph);
+            }
+
+            var buttons = new List<System.Windows.Automation.AutomationElement>();
+            // 注意：FindAll 本身在冷树上要几百毫秒，所以按「真实经过时间」而不是迭代次数计预算。
+            // 热态（任务栏刚露过一次）第一轮就返回，约 200ms；冷态 explorer 重建托盘区要 1~2s。
+            var pollSw = Stopwatch.StartNew();
+            bool sawVisible = IsWindowVisible(tray);
+            while (pollSw.ElapsedMilliseconds < attentionBudget)
+            {
+                // ShowWindowAsync 的显示消息可能被 explorer 延迟处理：只要还没见过它可见，
+                // 这次就被当成「show 尚未生效」，读完再补等，否则收尾 hide 会被晚到的 show 翻盘。
+                if (!sawVisible && IsWindowVisible(tray)) sawVisible = true;
+                try
+                {
+                    buttons.Clear();
+                    var root = System.Windows.Automation.AutomationElement.FromHandle(tray);
+                    var cond = new System.Windows.Automation.PropertyCondition(
+                        System.Windows.Automation.AutomationElement.ControlTypeProperty,
+                        System.Windows.Automation.ControlType.Button);
+                    var found = root.FindAll(System.Windows.Automation.TreeScope.Descendants, cond);
+                    foreach (System.Windows.Automation.AutomationElement el in found) buttons.Add(el);
+                }
+                catch { }
+                if (buttons.Count > 0) break;
+                Pause(40);
+            }
+            if (!sawVisible)
+            {
+                var visSw = Stopwatch.StartNew();
+                while (visSw.ElapsedMilliseconds < 800 && !IsWindowVisible(tray)) Pause(20);
+                sawVisible = IsWindowVisible(tray);
+            }
+            // 任务栏从 autohide 状态被 ShowWindow 唤起时有一段滑入动画（~200ms）。动画期间就 hide 的话，
+            // 动画收尾会把窗口重新置为可见（实测 exitVis=false 但 100ms 后又 SHOWN 的根因），所以等它落定。
+            // 不再等 240ms 动画：cloak 分支里已经「先藏→等不可见→再解 cloak」，足够稳。
+            Phase("poll(prior=" + attentionPriorState + " sawVis=" + (sawVisible ? 1 : 0) + ")", aph);
+
+            Phase("tree", aph);
+            foreach (var el in buttons)
+            {
+                string aid = "";
+                string name = "";
+                string help = "";
+                try
+                {
+                    aid = el.Current.AutomationId ?? "";
+                    name = el.Current.Name ?? "";
+                    help = el.Current.HelpText ?? "";
+                }
+                catch { continue; }
+                if (!aid.StartsWith("Appid:", StringComparison.Ordinal)) continue;
+                bool attention = help.IndexOf("已请求注意", StringComparison.Ordinal) >= 0
+                    || help.IndexOf("Requested attention", StringComparison.OrdinalIgnoreCase) >= 0;
+                System.Windows.Rect r = ElementRect(el);
+                string appid = aid.Substring("Appid:".Length);
+                rows.Add("{\"name\":\"" + JsonEscape(name) + "\",\"appid\":\"" + JsonEscape(appid)
+                    + "\",\"attention\":" + (attention ? "true" : "false")
+                    + ",\"x\":" + (int)Math.Round(r.Left) + ",\"y\":" + (int)Math.Round(r.Top)
+                    + ",\"w\":" + (int)Math.Round(r.Width) + ",\"h\":" + (int)Math.Round(r.Height) + "}");
+                if (attention) attentions.Add("\"" + JsonEscape(name) + "\"");
+            }
+        }
+        catch (Exception ex)
+        {
+            return "{\"ok\":false,\"error\":\"EXCEPTION\",\"detail\":\"" + JsonEscape(ex.GetType().Name) + "\",\"ms\":" + sw.ElapsedMilliseconds + "}";
+        }
+        finally
+        {
+            if (cloaked)
+            {
+                // 先藏、等真的不可见，再解 cloak。解 cloak 会让 DWM 重新合成这个窗口，
+                // 如果隐藏还没生效就解，任务栏会重新显示出来（实测的残留根因）。
+                try { ShowWindow(tray, SwHide); } catch { }
+                WaitInvisible(tray, 500);
+                CloakWindow(tray, false);
+                IntPtr notify = FindWindowEx(tray, IntPtr.Zero, TrayNotifyClass, null);
+                if (notify != IntPtr.Zero) CloakWindow(notify, false);
+                WaitInvisible(tray, 300);
+            }
+            if (wasHidden)
+            {
+                if (nativeTrayDiag || attentionDiag) nativeTrayPhases.Append("finStart=").Append(IsWindowVisible(tray)).Append(' ');
+                // 一律回到 dock 模式（autohide=on + 隐藏），不再按 priorState 还原：
+                // 实测把状态还原成「autohide=off」时 explorer 会在几百毫秒后自己把任务栏显示出来，
+                // 造成「本次调用后 HIDDEN、半秒后变 SHOWN」的残留。
+                // 不再改 appbar 状态：改 autohide 会让 explorer 在几百毫秒后自己把任务栏重新显示出来（实测残留）。
+                EnsureFullWorkArea();
+                if (nativeTrayDiag || attentionDiag) nativeTrayPhases.Append("finWA=").Append(IsWindowVisible(tray)).Append(' ');
+                try { ShowWindowAsync(tray, SwHide); } catch { }
+                if (nativeTrayDiag || attentionDiag) nativeTrayPhases.Append("finHide=").Append(IsWindowVisible(tray)).Append(' ');
+                // ShowWindowAsync 的显示消息可能比我们的隐藏更晚被 explorer 处理，收尾多守一会儿
+                var guard = Stopwatch.StartNew();
+                bool everVisible = false;
+                int hiddenStreak = 0;
+                while (guard.ElapsedMilliseconds < 900)
+                {
+                    if (IsWindowVisible(tray)) { everVisible = true; hiddenStreak = 0; ShowWindowAsync(tray, SwHide); }
+                    else if (++hiddenStreak >= 4) break;   // 连续 160ms 都不可见，认为已经没有晚到的 show 了
+                    Pause(40);
+                }
+                nativeTrayPhases.Append("guardVis=").Append(everVisible ? 1 : 0).Append(' ');
+                IntPtr back = IntPtr.Zero;
+                try { back = GetForegroundWindow(); } catch { }
+                if (nativeTrayDiag || attentionDiag) nativeTrayPhases.Append("finGuard=").Append(IsWindowVisible(tray)).Append(' ');
+                // 只把焦点还给「本来就在前台且仍然可见」的普通窗口；绝不调用 FocusWindow
+                // （它会对不可见窗口补 ShowWindow，任务栏会被重新显示）。
+                IntPtr fgNow = GetForegroundWindow();
+                if (attentionFg != IntPtr.Zero && attentionFg != tray && fgNow == tray
+                    && IsWindow(attentionFg) && IsWindowVisible(attentionFg))
+                {
+                    try { SetForegroundWindow(attentionFg); } catch { }
+                }
+                if (nativeTrayDiag || attentionDiag) nativeTrayPhases.Append("finFocus=").Append(IsWindowVisible(tray)).Append("(fg=").Append(attentionFg.ToInt64()).Append(") ");
+            }
+        }
+
+        // rows 为空 = 读不到任务栏按钮（典型场景：全屏窗口占前台时 shell 不合成任务栏，
+        // UIA 树是空的；或 explorer 还没把托盘区建起来）。上层要把它和「没有未读」区分开。
+        string tail = rows.Count == 0 ? ",\"unreadable\":true" : "";
+        tail += ",\"exitVis\":" + (IsWindowVisible(tray) ? "true" : "false");
+        if (attentionDiag) tail += ",\"diag\":\"" + JsonEscape(nativeTrayPhases.ToString()) + "\"";
+        return "{\"ok\":true,\"ms\":" + sw.ElapsedMilliseconds + ",\"buttons\":[" + string.Join(",", rows)
+            + "],\"attentions\":[" + string.Join(",", attentions) + "]" + tail + "}";
+    }
     public static int Main(string[] args)
     {
         try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
@@ -2707,6 +3353,29 @@ public static class DesktopIcons
         if (mode == "dock-state") { Console.WriteLine(DockState()); return; }
         if (mode == "tray-popup") { Console.WriteLine(TrayPopup()); return; }
         if (mode == "tray-state") { Console.WriteLine(TrayState()); return; }
+        if (mode == "native-tray")
+        {
+            nativeTrayDiag = Array.IndexOf(args, "--diag") >= 0;
+            nativeTrayPhases.Length = 0;
+            Console.WriteLine(NativeTray(args.Length > 1 ? args[1] : ""));
+            nativeTrayDiag = false;
+            return;
+        }
+        if (mode == "attention")
+        {
+            attentionNoCloak = Array.IndexOf(args, "--noclk") >= 0;
+            attentionDiag = Array.IndexOf(args, "--diag") >= 0;
+            nativeTrayPhases.Length = 0;
+            foreach (string a in args)
+            {
+                if (a.StartsWith("--budget=")) int.TryParse(a.Substring(9), out attentionBudget);
+            }
+            Console.WriteLine(Attention());
+            attentionNoCloak = false;
+            attentionDiag = false;
+            attentionBudget = 2200;
+            return;
+        }
         if (mode == "tray-click")
         {
             // tray-click <index|name> [--dry]：--dry 只匹配不点（自测/排错）

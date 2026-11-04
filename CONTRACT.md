@@ -54,7 +54,8 @@ interface ScanResult {
 interface Group { id: string; name: string; icon: string; paths: string[]; } // icon 为 emoji 或 svg 名，默认 '📁'
 
 interface Settings {
-  schemaVersion: 1;
+  schemaVersion: 2;            // v2：托盘按钮改默认 native（v1 的老配置读入时会一次性迁移，见 settings.js migrate()）
+  // 说明：下面只列面板时代的字段；dock*/trayPanel 等后续新增字段以 app/lib/settings.js 的 DEFAULTS 为准。
   hotkey: string;              // Electron accelerator，如 'Control+Alt+Space'
   autoLaunch: boolean;
   hideAfterLaunch: boolean;    // 打开条目后是否自动收起

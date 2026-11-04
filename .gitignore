@@ -25,6 +25,8 @@ tools/_*.json
 /_screen*.png
 /_t*.txt
 /_acc*.txt
+/_*.txt
+/_*.png
 /app/tools/_*.txt
 /app/tools/_*.ps1
 /tools/_*.txt
@@ -32,5 +34,7 @@ tools/_*.json
 
 # 构建中间产物
 app/bin/DesktopIcons-next.exe
+app/bin/DesktopIcons-final.exe
+/app/bin/DesktopIcons-*.exe
 /_icon_*.png
 /_verify-list.json
