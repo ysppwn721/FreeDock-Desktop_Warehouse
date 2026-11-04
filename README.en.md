@@ -74,7 +74,8 @@ Measured on a real machine (2560×1600 @150 %, Dock visible):
 There is one trade-off that cannot be engineered away: **Windows only composites that flyout while the
 real taskbar is on screen**. So for the few seconds the flyout is open, the real taskbar comes back to
 the bottom of the screen, and it is put away again when the flyout closes (or after two minutes,
-whichever comes first).
+whichever comes first). If a shell surface such as Search or the Start menu is open at that moment, it
+is dismissed first, because the taskbar exposes no buttons to automation while they are up.
 
 ## How the painted tray panel works (`trayPanel: "custom"`)
 
