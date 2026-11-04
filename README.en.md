@@ -73,7 +73,17 @@ hidden-icons flyout, which is not rendered until it is opened. So the app:
 4. falls back for icons it cannot crop: the `IconSnapshot` explorer stores in
    `HKCU\Control Panel\NotifyIconSettings` → the executable's own icon → the last good icon
    cached in the helper process,
-5. closes the flyout, hides the taskbar again and caches the list for 60 s.
+5. closes the flyout, hides the taskbar again and caches the list.
+
+The cache is stale-while-revalidate, so the panel always opens instantly:
+
+- the previous list is painted first — the user never waits for a flyout read,
+- a cache older than 15 s is re-read in the background; if the result changed it is pushed to the
+  renderer and patched in place (a panel that is already open grows new icons by itself),
+- launching an app from the Dock schedules a refresh 2.5 s later (new apps register their tray icon
+  a moment after start-up),
+- closing a popover triggers one more refresh, when nothing else is queued behind it,
+- the refresh button in the panel forces a synchronous re-read.
 
 Clicking an entry uses the same path (invoke by name, `INVOKED`), with a coordinate click only as
 a fallback while the flyout is genuinely visible. It never moves the flyout off-screen and then
@@ -124,19 +134,27 @@ Tray CLI contract: [`docs/tray-api-v2.md`](docs/tray-api-v2.md).
 Handy development scripts: `tools/restart-app.ps1` (restart, optionally swapping the running
 helper), `tools/helper-probe.mjs` (timing per helper command), `tools/verify-dock-v2.mjs`
 (isolated instance acceptance run), `tools/measure-live.mjs` (read-only CDP measurement against a
-running instance) and `tools/dock-frames.mjs` (frame timings in an isolated instance).
+running instance) and `tools/dock-frames.mjs` (frame timings in an isolated instance). For state
+inspection there is `tools/cdp-eval.mjs` (evaluate an expression in the running instance) and
+`tools/tray-test-icon.js` (spawns a throwaway tray icon named `托盘刷新测试` so you can watch the
+panel grow and shrink it in place).
 
 ## Known limitations
 
 - Windows 10/11 x64 only; the taskbar hiding relies on undocumented window behaviour and may
   break after a feature update.
-- Tray icons come from the system flyout: the flyout exists for a moment (cloaked/hidden, but it
-  is still a real window) and the panel occasionally contains an unnamed empty cell the system
-  itself registers; it is shown as "icon N" and dropped when it duplicates another cell's icon.
+- Tray icons come from the system flyout. Some apps register an icon without tooltip text; those
+  are shown as "icon N". When the same app runs twice (two QQ accounts, for instance) the second
+  entry is usually one of these unnamed cells — it is labelled "QQ 2" by reusing the first entry's
+  name, and clicking it still hits the right cell (by index).
 - Some apps promote a tray icon into the visible taskbar area; that area is one opaque UIA block
   and cannot be clicked per icon (rows inside the flyout are fine).
-- Tray contents change with the running apps, so indexes are only valid right after a read (the
-  main process clicks by name, so this does not affect clicks).
+- The tray list is cached and refreshed in the background: the panel always shows the previous list
+  immediately, a cache older than 15 s is re-read behind the scenes and patched in place, and
+  launching an app from the Dock schedules a refresh, so new tray apps show up without pressing
+  refresh.
+- Indexes are only valid right after a read; if icons moved while the cache was stale a click may
+  land on a neighbour — press refresh in the panel to re-read.
 
 ## License
 

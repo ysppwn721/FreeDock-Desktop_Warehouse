@@ -59,6 +59,8 @@ contextBridge.exposeInMainWorld('dock', {
   setBusy: (on) => ipcRenderer.invoke('dock:busy', !!on),
   quit: () => ipcRenderer.send('dock:quit'),
   onItems: (cb) => subscribe('dock:items-changed', cb),
+  // 后台刷新回来的新托盘清单（主进程先给缓存、0.7s 后再推真值）
+  onTrayUpdated: (cb) => subscribe('dock:tray-updated', cb),
   onVisibility: (cb) => subscribe('dock:visibility', cb),
   onClosePopover: (cb) => subscribe('dock:close-popover', cb)
 });

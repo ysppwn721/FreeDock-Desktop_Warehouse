@@ -210,14 +210,22 @@
 
   // 托盘条目的新形状是 { i, n, t, icon }：i=序号（稳定 key），n=展示名（可能为空串），
   // t=原始名，icon=data URI。旧形状（name/label/exe）也兼容，方便与主进程并行改。
+  // label 是主进程压好的短标签：空 tooltip 的条目（QQ 第二个号就是一个）只有 label
+  // 有信息量，所以名字是「图标 N」这种占位时就优先显示 label。
   function normalizeTrayItem(raw, index) {
     if (!raw || typeof raw !== 'object') return null;
     var i = typeof raw.i === 'number' && isFinite(raw.i) ? raw.i : index;
     var t = typeof raw.t === 'string' ? raw.t : String(raw.name || raw.label || '');
     var n = typeof raw.n === 'string' ? raw.n : String(raw.label || raw.name || '');
+    var label = typeof raw.label === 'string' ? raw.label : '';
     if (!n && t) n = t.split(/\r?\n/)[0].trim();
     var icon = typeof raw.icon === 'string' ? raw.icon : '';
-    return { i: i, n: n, t: t, icon: icon, display: n || ('图标 ' + (i + 1)) };
+    var placeholder = !n || /^图标\s*\d+$/.test(n);
+    // 面板格子很窄：优先用主进程压好的短标签（label），没有就用名字占位；
+    // 完整名字放进 title，鼠标停上去能看到「QQ: 3886370148」这种细节。
+    var display = label || n || ('图标 ' + (i + 1));
+    var full = (placeholder ? '' : n) || t || label || display;
+    return { i: i, n: n, t: t, icon: icon, label: label, display: display, full: full };
   }
 
   function paintTrayBadge(badge, entry, index) {
@@ -287,7 +295,8 @@
   function updateTrayNode(btn, entry, index) {
     btn.dataset.trayIndex = String(entry.i);
     btn.__tray = entry;
-    var title = entry.display || entry.t || '托盘图标';
+    // title 放完整名字（QQ 带号码、火绒带版本号），格子里只显示短标签。
+    var title = entry.full || entry.n || entry.t || '托盘图标';
     if (btn.title !== title) {
       btn.title = title;
       btn.setAttribute('aria-label', title);
@@ -1220,6 +1229,19 @@
     }
     if (typeof api.onClosePopover === 'function') {
       api.onClosePopover(function () { hideWindowList(); });
+    }
+    // 后台刷新回来的托盘清单：面板开着就原位更新（比如刚启动的应用补进来），
+    // 关着就只更新缓存，下次打开直接是最新的一份。
+    if (typeof api.onTrayUpdated === 'function') {
+      api.onTrayUpdated(function (payload) {
+        var list = payload && Array.isArray(payload.items) ? payload.items : payload;
+        if (!Array.isArray(list) || !list.length) return;
+        trayCache = list.map(normalizeTrayItem).filter(Boolean);
+        if (!trayOpen) return;
+        renderTrayItems(trayCache);
+        setPopoverOpen(true, true);
+        scheduleRegions();
+      });
     }
     if (typeof api.onKeyboardMode === 'function') {
       api.onKeyboardMode(function (on) { setKeyboardMode(!!on); });

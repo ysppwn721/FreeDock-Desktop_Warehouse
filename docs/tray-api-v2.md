@@ -22,8 +22,11 @@
 5. 注册表 `HKCU\Control Panel\NotifyIconSettings` 有 50+ 条，包含 explorer 的 3 条系统条目和
    `IsPromoted=1`（被提升到任务栏可见区）的条目，**与弹层不是一回事**，只能当兜底/命名参考。
 6. 每次 spawn 一个新进程约 79ms（实测 10×task-windows=791ms）。因此所有高频调用必须走 `serve` 常驻进程。
-7. 弹层里可能有「幽灵格」：Button 存在、UIA 有 rect，但界面不画（截图里那格和相邻格像素完全相同）。
-   当前策略：C# 原样上报（`n=""`），主进程把「没有名字且图标与前面某项逐字节相同」的那条丢掉。
+7. 弹层里**格子是权威**：一个格子 = 一个托盘项。同一个应用开两份（QQ 双开）就是两个格子、
+   图标逐字节相同、其中一个往往 `n=""`（应用没给 tooltip）。**绝不能按图标内容去重**，
+   否则第二个实例会被吃掉（用户看到的就是“明明开着两个 QQ，只显示一个”）。
+   去重只按 `x,y,w,h` 四元组——同一个 BoundingRectangle 报了两次才是真的 UIA 重复。
+   空名字但图标与前面某项相同的条目，主进程会沿用前者的短标签加序号（`QQ 2`）。
 8. 弹层打开后按钮数还会长：Invoke 溢出箭头后要轮询到「连续两次采样按钮数相同」再按序号取，
    否则会出现 `index 7 NOTFOUND` 这种随机失败。
 
@@ -85,12 +88,16 @@
 * `collectTrayItems()` 调 `runDesktopIconsExe('tray-list', [], 12000)`，**不做按 exe 去重、不用
   NOISE_NAME 过滤** electron/explorer/nvcontainer（弹层里本来就没有 explorer 的系统条目；
   electron 应用是真实图标，例如 `桌面仓库`、`Better DSH Pet`、`DeepSeek Harness`）。
-* 唯一的过滤是幽灵格：`!t.trim() && icon && 与前面某项 icon 逐字节相同` → 丢弃。
-* 缓存 `trayListCache = {at, items}`，TTL 60s（`TRAYS_LIST_TTL`）；面板打开时先用缓存立即渲染，
-  再后台 `force` 刷新一次。
+* 唯一的过滤是「同一格子报了两次」：按 `x,y,w,h` 去重，保留第一个。
+  **不按图标内容去重**（QQ 双开的两个格子图标逐字节相同，去重会吃掉第二个实例）。
+* 空 `n` 且图标与前面某项相同的条目，沿用前者的 `label` 加序号（`QQ 2`）；点击仍走序号。
+* 缓存 `trayListCache = {at, items}`：面板永远先拿缓存（秒开）；
+  `TRAYS_LIST_TTL=60s` 只用于判断是否需要预热，面板路径用 `TRAY_BACKGROUND_REFRESH_MS=15s`
+  做 stale-while-revalidate：超过 15s 的缓存在后台重读，结果有变化就 `dock:tray-updated`
+  推给渲染层原位更新。另外「从 Dock 启动应用后 2.5s」「弹层关闭后」各安排一次后台刷新。
 * 渲染层拿到 `{ i, n, t, label, icon, exe, x, y, w, h }`，`label` 是 ≤14 字的短标签
   （`trayItemLabel()`：虚拟机 / NVIDIA / QQ / 微信 特判，其它取首个分隔符前的 14 字，重名加序号）。
-  点击调用 `api.trayClick(item.i, item.n)`。
+  格子里显示 `label`，`title` 放完整名字。点击调用 `api.trayClick(item.i, item.n)`。
 * `dock:tray-click (first, second, third)` 的取值规则：
   * 第一个参数是纯数字 → 序号模式（新协议 `trayClick(i, n)`）
   * 否则按名字（旧协议 `trayClick(name, exe)` 仍兼容）

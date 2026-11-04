@@ -223,7 +223,13 @@ let dockLiveDisplayId = null;
 // 托盘清单来自系统「隐藏的图标」弹层，枚举一次要真的把弹层打开再关掉。
 // 助手改常驻后单次只需百毫秒级，但弹层会闪一下，所以仍然给 60s 缓存。
 const TRAYS_LIST_TTL = 60 * 1000;
+// 面板打开时先给缓存（秒开），缓存太旧就在后台读一次真实清单再 push 回来。
+// 15 秒是刻意选大的：连点面板不会重复去开系统弹层，也不会让「点了图标要等一下」
+// 变成常态（后台读弹层时，排队的点击要等它做完，单次约 0.7~1s）。
+const TRAY_BACKGROUND_REFRESH_MS = 15 * 1000;
 let trayListCache = { at: 0, items: [] };
+// 同一时刻只允许一次后台刷新，避免连点面板把系统弹层叠开。
+let trayRefreshInFlight = null;
 // warmTrayCache 定义在 registerIpc() 里，启动链在另一个作用域拿不到它。
 // 以前这里用 typeof 兜底，结果函数永远不存在、预热从来没跑过，第一次点托盘
 // 面板总要现场等系统弹层（0.7~1.4s）。改成从 registerIpc 里回填引用。
@@ -1942,7 +1948,11 @@ function registerIpc() {
     // 但用户点的路径依然有效——直接按普通条目打开，别报“条目已失效”。
     if (!item) {
       const fallback = String(itemPath || '');
-      if (fallback && fs.existsSync(fallback)) return openItemPath(fallback);
+      if (fallback && fs.existsSync(fallback)) {
+        const opened = await openItemPath(fallback);
+        if (opened && opened.ok) scheduleTrayRefreshAfterLaunch();
+        return opened;
+      }
       return { ok: false, error: '条目已失效' };
     }
     if (!newInstance) {
@@ -1974,10 +1984,13 @@ function registerIpc() {
         pollTaskWindows();
         return { ok: result.ok && /^(OK|MINIMIZED)$/.test(result.out), error: result.error || result.out };
       }
-      return openItemPath(itemPath);
+      const opened = await openItemPath(itemPath);
+      if (opened && opened.ok) scheduleTrayRefreshAfterLaunch();
+      return opened;
     }
     const error = await shell.openPath(itemPath);
     if (!error && settings.hideAfterLaunch) hidePanel();
+    if (!error) scheduleTrayRefreshAfterLaunch();
     return error ? { ok: false, error } : { ok: true };
   });
   handle('dock:windows', async (itemPath, preview, fresh) => {
@@ -2051,7 +2064,11 @@ function registerIpc() {
     // 旧实现读 HKCU\Control Panel\NotifyIconSettings 再按 exe 去重，结果是
     // electron 应用（桌面仓库/Better DSH Pet）、nvcontainer 被当成噪音过滤掉，
     // 同一个 exe 的多个托盘项（QQ×2、火绒×2）被折叠成一个 —— 这就是“图标不全”。
-    if (!force && trayListCache.items.length && Date.now() - trayListCache.at < TRAYS_LIST_TTL) {
+    // 面板要「秒开」：只要有缓存就立刻给，绝不为了刷新让用户盯着空白等 0.7 秒。
+    // 缓存超过几秒就在后台去读一次真实清单（系统弹层，任务栏隐身打开，用户看不见），
+    // 读回来有变化就 push 给渲染层原位更新 —— 新开的托盘应用因此也能出现在已经打开的面板里。
+    if (!force && trayListCache.items.length) {
+      if (Date.now() - trayListCache.at > TRAY_BACKGROUND_REFRESH_MS) refreshTrayItemsInBackground('cache age');
       return { ok: true, items: trayListCache.items, cached: true, at: trayListCache.at };
     }
     // 集成测试专用：data/tray-fixture.json 存在时用它喂面板。真实实例在跑的时候，
@@ -2134,21 +2151,73 @@ function registerIpc() {
       if (seen > 1) label = `${label} ${seen}`;
       collected.push({ i: index, n: name, t: raw || clean, label, name, icon, exe, x: Number(entry && entry.x) || 0, y: Number(entry && entry.y) || 0, w: Number(entry && entry.w) || 0, h: Number(entry && entry.h) || 0 });
     }
-    // 弹层里偶尔有「幽灵格」：UIA 里有元素但界面不画图标，截到的像素是上一格的残留
-    // （实测那个空名条目和 QQ 的图标逐字节相同，点下去等于点 QQ）。这类条目留着只是
-    // 重复，去掉；空名但有自己图标的条目保留，图标本身就是信息。
-    const seenIcons = new Set();
+    // 只按「格子」去重：UIA 偶尔把同一个格子报两遍（同一个 BoundingRectangle），
+    // 那才是真正的幽灵条目。**绝不能按图标内容去重** —— 同一个应用开两份（比如 QQ 双开）
+    // 就是两个不同的格子、图标逐字节相同；按图标去重会把第二个实例吃掉，
+    // 用户看到的就是「明明开着两个 QQ，托盘只显示一个」。
+    const seenCells = new Set();
     const items = collected.filter((item) => {
-      const ghost = !String(item.t || '').trim() && item.icon && seenIcons.has(item.icon);
-      if (!ghost && item.icon) seenIcons.add(item.icon);
-      return !ghost;
+      if (!item.w || !item.h) return true;
+      const cell = `${item.x},${item.y},${item.w},${item.h}`;
+      if (seenCells.has(cell)) return false;
+      seenCells.add(cell);
+      return true;
     });
+    // 多开的第二个实例 tooltip 往往是空的（图标与第一个完全相同），给它沿用第一个的名字
+    // 加序号，面板上就不会出现「图标 15」这种没信息量的标签。点击仍然按序号走，不受影响。
+    const firstLabelByIcon = new Map();
+    const iconSeen = new Map();
+    for (const item of items) {
+      if (!item.icon) continue;
+      const seen = (iconSeen.get(item.icon) || 0) + 1;
+      iconSeen.set(item.icon, seen);
+      const base = firstLabelByIcon.get(item.icon);
+      if (!base) { firstLabelByIcon.set(item.icon, item.label); continue; }
+      if (!String(item.t || '').trim()) item.label = `${base} ${seen}`;
+    }
     if (!items.length) return { ok: false, error: '系统托盘里没有图标' };
     log(`tray list: ${items.length} icons from ${payload.src || 'flyout'} in ${payload.ms || '?'}ms`);
     return { ok: true, items, src: payload.src || '', ms: payload.ms || 0 };
   }
 
   // 弹层里的 tooltip 往往很长（QQ 带号码、NVIDIA 带显卡型号、火绒带版本号），
+  // 后台刷新托盘清单（stale-while-revalidate）：面板拿缓存秒开，这里补一次真实值。
+  // 只有清单真的变了才会 push 给渲染层，面板打开时新启动的应用会自己长出来。
+  function trayItemsSignature(items) {
+    return (items || [])
+      .map((item) => `${item.i}|${item.t || ''}|${item.icon ? item.icon.length : 0}|${item.x},${item.y}`)
+      .join('\n');
+  }
+
+  function refreshTrayItemsInBackground(reason) {
+    if (trayRefreshInFlight) return trayRefreshInFlight;
+    const before = trayItemsSignature(trayListCache.items);
+    trayRefreshInFlight = collectTrayItems()
+      .then((res) => {
+        if (!res.ok) {
+          log('tray refresh failed:', reason, res.error || '');
+          return res;
+        }
+        const changed = trayItemsSignature(res.items) !== before;
+        trayListCache = { at: Date.now(), items: res.items };
+        if (changed) {
+          log('tray list refreshed:', reason, res.items.length, 'icons');
+          if (dockWin && !dockWin.isDestroyed()) dockWin.webContents.send('dock:tray-updated', { items: res.items, at: trayListCache.at });
+        }
+        return res;
+      })
+      .catch((error) => ({ ok: false, error: error.message }))
+      .then((res) => { trayRefreshInFlight = null; return res; });
+    return trayRefreshInFlight;
+  }
+
+  // 新启动的应用通常 2~3 秒后才往托盘注册图标。启动成功后安排一次后台刷新，
+  // 用户下次打开面板（或面板还开着）时新图标就在里面了。
+  function scheduleTrayRefreshAfterLaunch() {
+    const timer = setTimeout(() => { refreshTrayItemsInBackground('after launch'); }, 2500);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  }
+
   // Dock 面板只放得下一行短标签，这里压成 4~14 个字。
   function trayItemLabel(name) {
     const text = String(name || '').trim();
@@ -2363,6 +2432,9 @@ function registerIpc() {
       dockBlurArmed = false;
       resizeDockForPopover(false);
       try { if (dockWin.isFocusable()) dockWin.setFocusable(false); } catch (_) { /* ignore */ }
+      // 弹层关掉之后再补一次后台刷新：这时候没有点击在排队，读系统弹层不会让谁等。
+      // 下次打开面板时缓存就是新的，新启动的托盘应用也就自然在里面了。
+      if (trayListCache.items.length && Date.now() - trayListCache.at > TRAY_BACKGROUND_REFRESH_MS) refreshTrayItemsInBackground('popover closed');
     }
   });
   ipcMain.on('dock:hide', () => hideDock());
