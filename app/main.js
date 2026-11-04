@@ -44,6 +44,7 @@ const PS_EXE = path.join(process.env.SystemRoot || 'C:\\Windows',
 const PS_ICONS = path.join(__dirname, 'ps', 'desktop-icons.ps1');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const ICON_CACHE_FILE = path.join(DATA_DIR, 'icon-cache.json');
+const TRAY_ICON_MAP_FILES = [path.join(DATA_DIR, 'tray-icons.json'), path.join(ROOT, 'tray-icons.json')];
 const WALLPAPER_TXT = path.join(TMP_DIR, 'wallpaper.txt');
 
 const FALLBACK_ICON = 'data:image/svg+xml;base64,' + Buffer.from(
@@ -167,6 +168,12 @@ let quitting = false;
 let blurTimer = null;
 let dockWin = null;
 let dockVisible = false;
+let dockLiveDisplayId = null;
+// 托盘列表要唤起一次系统弹层（约 2.7 秒），短期内复用结果，避免每次打开面板都等
+let trayListCache = { at: 0, items: [] };
+// 自绘托盘面板读取列表时要短暂唤起系统托盘弹层，弹层会抢走焦点。
+// 这段时间里不要因为丢焦/光标判断把 Dock 收起来，否则面板一闪就没。
+let dockBusy = false;
 // 渲染层是否已经知道 Dock 可见。窗口可见但页面停在 hidden 时（hide/show 交叠、
 // 或 hideDock 先发了 false 又没真正隐藏），必须单独补发一次可见事件。
 let dockVisibilitySent = false;
@@ -595,7 +602,22 @@ async function applyTaskbarHidden(hidden, force) {
 const DOCK_HEIGHT = 460;
 
 function dockDisplay() {
-  return screen.getAllDisplays().find((d) => String(d.id) === settings.dockDisplay) || screen.getPrimaryDisplay();
+  const displays = screen.getAllDisplays();
+  if (displays.length > 1 && settings.dockFollowCursor) {
+    // 多显示器：Dock 跟着鼠标走，滑到哪块屏幕底边就在哪块屏幕呼出。
+    // 弹层/菜单操作期间固定住，避免鼠标刚移开 Dock 就被搬走。
+    if (dockLiveDisplayId != null) {
+      const live = displays.find((d) => String(d.id) === String(dockLiveDisplayId));
+      if (live && dockVisible && (dockPopoverOpen || dockMenuOpen)) return live;
+    }
+    const near = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    if (near) {
+      dockLiveDisplayId = String(near.id);
+      return near;
+    }
+  }
+  const picked = displays.find((d) => String(d.id) === settings.dockDisplay);
+  return picked || screen.getPrimaryDisplay();
 }
 
 function positionDock() {
@@ -754,9 +776,24 @@ function showDock() {
   }
 }
 
+let dockTall = false;
+
 function resizeDockForPopover(open) {
   // Popovers use the same transparent surface. Resizing here caused vertical jumps.
   positionDock();
+  // 系统控制面板内容变多（9 个快捷块 + 媒体 + 亮度 + 音量 + 底栏），460px 画布装不下。
+  // 弹层打开时把画布往上加高，窗口底边保持不动，Dock 条位置不变；关闭后恢复。
+  const want = !!open && dockVisible;
+  if (!dockWin || dockWin.isDestroyed() || want === dockTall) return;
+  try {
+    const b = dockWin.getBounds();
+    const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+    const height = want ? Math.min(720, Math.max(DOCK_HEIGHT, area.height - 24)) : DOCK_HEIGHT;
+    dockTall = want;
+    dockWin.setBounds({ x: b.x, y: b.y + b.height - height, width: b.width, height }, false);
+  } catch (error) {
+    log('resize dock for popover failed', error.message);
+  }
 }
 
 function startTrayStateWatch() {
@@ -783,6 +820,11 @@ function hideDock() {
   dockVisible = false;
   dockPopoverOpen = false;
   dockInteractive = false;
+  dockBusy = false;
+  if (dockKeyboardMode) {
+    dockKeyboardMode = false;
+    try { dockWin.webContents.send('dock:keyboard-mode', false); } catch (_) { /* ignore */ }
+  }
   dockWin.setIgnoreMouseEvents(true, { forward: true });
   dockWin.setFocusable(false);
   dockVisibilitySent = false;
@@ -805,7 +847,8 @@ function startDockWatcher() {
     if (!dockWin || dockWin.isDestroyed()) return;
     const panelOpen = !!(win && !win.isDestroyed() && win.isVisible());
     const pt = screen.getCursorScreenPoint();
-    const display = dockDisplay();
+    // 触发判定按“光标所在显示器”的底边算，多显示器各屏都能呼出。
+    const display = screen.getDisplayNearestPoint(pt) || dockDisplay();
     const area = display.bounds;
     const bottom = taskbarHidden ? area.y + area.height : display.workArea.y + display.workArea.height;
     const nearBottom = pt.x >= area.x && pt.x < area.x + area.width && pt.y >= bottom - 3 && pt.y < bottom;
@@ -816,12 +859,15 @@ function startDockWatcher() {
         const b = dockWin.getBounds();
         dockBoundsNow = b;
         insideDock = dockHitRegions.some((r) => pt.x >= b.x + r.x && pt.x < b.x + r.x + r.width && pt.y >= b.y + r.y && pt.y < b.y + r.y + r.height);
+        // 渲染层上报有延迟：刚弹出时可能还没拿到命中区域，这时按“屏幕底边”
+        // 兜底接管鼠标，否则第一下点击会穿到后面的窗口上。
+        if (!insideDock && pt.x >= area.x && pt.x < area.x + area.width && pt.y >= bottom - 12) insideDock = true;
       } catch (_) { /* ignore */ }
     }
     // toolbar + focusable:false 的窗口收不到转发来的 mousemove，页面自己永远
     // 不会报告“鼠标进来了”。交互开关必须由这里根据渲染层上报的命中区域决定，
     // 否则窗口一直处于忽略鼠标状态，Dock 看着在、点哪儿都没反应。
-    const shouldInteract = dockVisible && (insideDock || dockPopoverOpen || dockMenuOpen);
+    const shouldInteract = dockVisible && (insideDock || dockPopoverOpen || dockBusy || dockMenuOpen);
     if (shouldInteract !== dockInteractive) {
       dockInteractive = shouldInteract;
       dockWin.setIgnoreMouseEvents(!shouldInteract, { forward: true });
@@ -848,7 +894,7 @@ function startDockWatcher() {
       popoverAwaySince = 0;
     }
     // 鼠标在 Dock 窗口内（含放大图标、窗口列表、功能按钮）、托盘弹层打开/其上或原生菜单打开时，不自动收起
-    if (!settings.dockAutoHide || panelOpen || nearBottom || insideDock || overTrayFlyout || trayFlyoutOpen || dockPopoverOpen || dockMenuOpen) {
+    if (!settings.dockAutoHide || dockBusy || dockKeyboardMode || panelOpen || nearBottom || insideDock || overTrayFlyout || trayFlyoutOpen || dockPopoverOpen || dockMenuOpen) {
       clearTimeout(dockHoverTimer);
       dockHoverTimer = null;
       showDock();
@@ -1022,6 +1068,47 @@ function registerHotkey(accel) {
 
 function hotkeyLabel() {
   return currentHotkey || (settings && settings.hotkey) || '';
+}
+
+// ---------------------------------------------------------------- Dock 键盘模式
+
+const DOCK_KBD_ACCEL = 'Control+Alt+D';
+let dockKeyboardMode = false;
+
+function enterDockKeyboard() {
+  if (!dockWin || dockWin.isDestroyed()) return;
+  showDock();
+  dockKeyboardMode = true;
+  try {
+    dockWin.setFocusable(true);
+    dockWin.focus();
+  } catch (error) { log('dock keyboard focus failed', error.message); }
+  dockWin.webContents.send('dock:keyboard-mode', true);
+  log('dock keyboard mode on');
+}
+
+function exitDockKeyboard() {
+  dockKeyboardMode = false;
+  if (!dockWin || dockWin.isDestroyed()) return;
+  try { dockWin.webContents.send('dock:keyboard-mode', false); } catch (_) { /* ignore */ }
+  try { dockWin.setFocusable(false); } catch (_) { /* ignore */ }
+  try { dockWin.blur(); } catch (_) { /* ignore */ }
+  dockInteractive = false;
+  try { dockWin.setIgnoreMouseEvents(true, { forward: true }); } catch (_) { /* ignore */ }
+}
+
+function registerDockHotkey() {
+  if (INTEGRATION_TEST) return;
+  try {
+    globalShortcut.unregister(DOCK_KBD_ACCEL);
+    const ok = globalShortcut.register(DOCK_KBD_ACCEL, () => {
+      if (dockKeyboardMode) exitDockKeyboard();
+      else enterDockKeyboard();
+    });
+    log('dock keyboard hotkey:', ok ? 'ok' : 'busy', DOCK_KBD_ACCEL);
+  } catch (error) {
+    log('dock keyboard hotkey failed', error.message);
+  }
 }
 
 // ---------------------------------------------------------------- 开机自启
@@ -1496,6 +1583,111 @@ function registerIpc() {
     if (!SAFE_MODE && taskbarHidden) await updateSettings({ dockReplaceTaskbar: false });
     return { ok: false, out: res.out, error: '系统托盘未能呼出，已保留 Windows 任务栏入口；可从任务栏访问托盘图标。' };
   });
+  handle('dock:tray-list', async (force) => {
+    // 清单来自注册表和当前运行进程，默认不会唤起 Windows 原生弹层；
+    // 缓存只负责避免重复扫描，面板打开时可以立即显示。
+    if (!force && trayListCache.items.length && Date.now() - trayListCache.at < 30 * 60 * 1000) {
+      return { ok: true, items: trayListCache.items, cached: true };
+    }
+    const res = await collectTrayItems();
+    if (!res.ok) return res;
+    trayListCache = { at: Date.now(), items: res.items };
+    return res;
+  });
+  async function collectTrayItems() {
+    const res = await runDesktopIconsExe('tray-list', [], 20000);
+    const out = String(res.out || '').trim();
+    if (!res.ok) return { ok: false, error: res.error || '调用托盘失败' };
+    if (out === 'NO_FLYOUT' || !out.startsWith('[')) return { ok: false, error: '系统托盘弹层没有打开' };
+    let list;
+    try { list = JSON.parse(out); } catch (_) { return { ok: false, error: '托盘数据解析失败' }; }
+    const seen = new Map();
+    const items = [];
+    for (const entry of list) {
+      const full = String((entry && entry.n) || '').trim();
+      if (!full) continue;
+      const preLabel = String((entry && entry.l) || '').trim();
+      let short = preLabel || full.split(/[\r\n]/)[0].split(/[:：·]/)[0].trim();
+      if (short.length > 12) short = short.slice(0, 12);
+      if (!short) short = '托盘';
+      const count = (seen.get(short) || 0) + 1;
+      seen.set(short, count);
+      const label = count > 1 ? `${short} ${count}` : short;
+      const mappedIcon = trayMappedIcon(entry, full, label);
+      items.push({ name: full, label, icon: mappedIcon || String((entry && entry.i) || ''), exe: String((entry && entry.e) || ''), x: entry.x, y: entry.y, w: entry.w, h: entry.h });
+    }
+    return { ok: true, items };
+  }
+
+  let trayIconMapCache = { stamp: '', values: {} };
+  function readTrayIconMap() {
+    let source = null;
+    let stamp = '';
+    for (const file of TRAY_ICON_MAP_FILES) {
+      try {
+        const stat = fs.statSync(file);
+        if (stat.isFile()) { source = file; stamp = `${file}:${stat.mtimeMs}:${stat.size}`; break; }
+      } catch (_) { /* optional mapping file */ }
+    }
+    if (!source) return {};
+    if (trayIconMapCache.stamp === stamp) return trayIconMapCache.values;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(source, 'utf8'));
+      const values = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+      trayIconMapCache = { stamp, values };
+      return values;
+    } catch (error) {
+      log('tray icon map ignored:', error.message);
+      trayIconMapCache = { stamp, values: {} };
+      return {};
+    }
+  }
+
+  function trayMappedIcon(entry, name, label) {
+    const map = readTrayIconMap();
+    const exe = String((entry && entry.e) || '');
+    const keys = [name, label, exe, exe && path.basename(exe), exe && path.basename(exe, path.extname(exe))]
+      .filter(Boolean).map((key) => String(key).toLowerCase());
+    let value;
+    for (const key of keys) {
+      if (Object.prototype.hasOwnProperty.call(map, key)) { value = map[key]; break; }
+      const original = Object.keys(map).find((candidate) => String(candidate).toLowerCase() === key);
+      if (original) { value = map[original]; break; }
+    }
+    if (!value) return '';
+    const candidate = String(value);
+    if (candidate.startsWith('data:image/')) return candidate;
+    try {
+      if (!fs.existsSync(candidate)) return '';
+      const ext = path.extname(candidate).toLowerCase();
+      const mime = ext === '.svg' ? 'image/svg+xml' : ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : 'image/png';
+      return `data:${mime};base64,${fs.readFileSync(candidate).toString('base64')}`;
+    } catch (_) { return ''; }
+  }
+  let trayWarmTimer = null;
+  function warmTrayCache() {
+    clearTimeout(trayWarmTimer);
+    if (SAFE_MODE) return;
+    if (trayListCache.items.length && Date.now() - trayListCache.at < 30 * 60 * 1000) return;
+    trayWarmTimer = setTimeout(() => {
+      collectTrayItems().then((res) => {
+        if (!res.ok) return;
+        trayListCache = { at: Date.now(), items: res.items };
+        log('tray cache warmed:', res.items.length);
+      }).catch(() => {});
+    }, 4000);
+  }
+  handle('dock:tray-click', async (name) => {
+    const target = String(name || '').trim();
+    if (!target) return { ok: false, error: '空托盘条目' };
+    const res = await runDesktopIconsExe('tray-click', [target], 15000);
+    const out = String(res.out || '').trim();
+    const ok = res.ok && (out === 'INVOKED' || out === 'CLICKED');
+    if (!ok) log('tray click failed:', out || res.error);
+    return { ok, out, error: ok ? '' : (out || res.error || '托盘图标没有响应') };
+  });
+  handle('dock:keyboard-exit', () => { exitDockKeyboard(); return { ok: true }; });
+  handle('dock:busy', (_event, on) => { dockBusy = !!on; return { ok: true }; });
   ipcMain.on('dock:popover', (_event, open, focus) => {
     dockPopoverOpen = !!open;
     if (dockPopoverOpen) {
@@ -1517,6 +1709,10 @@ function registerIpc() {
       if (!dockBlurBound) {
         dockBlurBound = true;
         dockWin.on('blur', () => {
+          if (dockBusy) {
+            setTimeout(() => { dockBlurArmed = true; }, 400);
+            return;
+          }
           if (!dockPopoverOpen || !dockBlurArmed) return;
           // 打开弹层时焦点本来就会转给被激活的应用；只要光标还在 Dock / 弹层上，
           // 丢焦不代表用户想关掉弹层，否则“点图标 → 弹层一闪就没了”。
@@ -1628,12 +1824,53 @@ function registerIpc() {
     return quickQuery;
   });
   handle('dock:quick-set', (kind, value) => {
-    if (!['wifi', 'bluetooth', 'brightness'].includes(kind) || !Number.isFinite(value) ||
+    const toggles = ['airplane', 'darkmode', 'notifications'];
+    if (!['wifi', 'bluetooth', 'brightness'].concat(toggles).includes(kind) || !Number.isFinite(value) ||
       (kind === 'brightness' ? value < 0 || value > 100 : value !== 0 && value !== 1)) {
       return { ok: false, error: '无效的系统设置。' };
     }
-    quickWriteQueue = quickWriteQueue.then(() => quickSettings(kind === 'brightness' ? 'brightness' : 'radio', kind, Math.round(value)));
+    const mode = kind === 'brightness' ? 'brightness' : (kind === 'wifi' || kind === 'bluetooth') ? 'radio' : kind;
+    quickWriteQueue = quickWriteQueue.then(() => quickSettings(mode, kind, Math.round(value)));
     return quickWriteQueue;
+  });
+  handle('dock:volume-mixer', async () => {
+    try {
+      execFile('sndvol.exe', [], { windowsHide: false }, () => { /* 用户自己关掉即可 */ });
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  });
+  handle('dock:media', async (action) => {
+    const act = String(action || '').trim();
+    if (!['prev', 'play', 'next', 'stop'].includes(act)) return { ok: false, error: '不支持的媒体操作' };
+    const res = await runDesktopIconsExe('media', [act], 4000);
+    const out = String(res.out || '').trim();
+    return out === 'OK' ? { ok: true } : { ok: false, error: out || res.error || '媒体键发送失败' };
+  });
+  handle('dock:display-switch', async () => {
+    try {
+      execFile('DisplaySwitch.exe', ['/invoke'], { windowsHide: true }, () => { });
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  });
+  handle('dock:screen-clip', async () => {
+    try {
+      execFile('explorer.exe', ['ms-screenclip:'], { windowsHide: true }, () => { });
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  });
+  handle('dock:lock', async () => {
+    try {
+      execFile('rundll32.exe', ['user32.dll,LockWorkStation'], { windowsHide: true }, () => { });
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
   });
   handle('dock:quick-open', async (target) => {
     const destinations = { wifi: 'network-wifi', bluetooth: 'bluetooth', airplane: 'network-airplanemode',
@@ -1876,6 +2113,21 @@ function registerIpc() {
 
   handle('vault:snap:open-dir', () => { shell.openPath(BACKUPS_DIR); });
 
+  handle('vault:log:tail', (_event, lines) => {
+    const count = Math.max(20, Math.min(2000, Number(lines) || 240));
+    const file = path.join(LOGS_DIR, 'main.log');
+    try {
+      if (!fs.existsSync(file)) return { ok: true, text: '（还没有日志）', file };
+      const text = fs.readFileSync(file, 'utf8');
+      const all = text.split(/\r?\n/);
+      return { ok: true, text: all.slice(-count).join('\n'), file };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  });
+
+  handle('vault:log:open-dir', () => { shell.openPath(LOGS_DIR); });
+
   handle('vault:desktop-layout:restore', (id) => {
     const file = path.join(BACKUPS_DIR, String(id || ''), 'desktop-bags.reg');
     if (!fs.existsSync(file)) return { ok: false, error: '该快照没有桌面布局备份' };
@@ -1938,6 +2190,7 @@ async function boot() {
   if (!INTEGRATION_TEST) { ensureEmergencyScript(); ensureStartMenuShortcut(); }
 
   const hotkey = registerHotkey(settings.hotkey);
+  registerDockHotkey();
 
   // 首次运行：先存一份安全快照
   const firstRun = !settings.firstRunDone;
@@ -2053,6 +2306,7 @@ async function boot() {
         setTaskbarHidden(true).catch(() => {});
       }
       startDockWatcher();
+      warmTrayCache();
       pollTaskWindows();
       taskPollTimer = setInterval(pollTaskWindows, 1200);
       if (!settings.dockAutoHide) showDock();
@@ -2127,6 +2381,7 @@ if (!gotLock) {
     powerMonitor.on('resume', () => {
       log('system resume, re-registering hotkey');
       registerHotkey(hotkeyLabel());
+      registerDockHotkey();
       dockLayoutKey = '';
       positionDock();
       pollTaskWindows();

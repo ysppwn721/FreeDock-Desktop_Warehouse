@@ -10,6 +10,8 @@
   var pointer = null;
   var popover = document.getElementById('windowList');
   var volumePanel = document.getElementById('volumePanel');
+  var trayPanel = document.getElementById('trayPanel');
+  var trayGrid = document.getElementById('trayGrid');
   var volSlider = document.getElementById('volSlider');
   var volValue = document.getElementById('volValue');
   var volMute = document.getElementById('volMute');
@@ -18,6 +20,7 @@
   var popHideTimer = null;
   var popoverOpen = false;
   var volumeOpen = false;
+  var trayOpen = false;
   var volSendTimer = null;
   var dockSettings = { dockMagnify: true, dockIconSize: 48 };
   var hoverToken = 0;
@@ -38,12 +41,21 @@
   var brightnessValue = document.getElementById('brightnessValue');
   var radioState = {};
   var radioBusy = new Set();
+  var switchState = { airplane: false, darkmode: false, notifications: true };
+  var switchBusy = new Set();
 
   function reportRegions() {
     if (!api || !api.setRegions) return;
+    // 隐藏态下 #dock 还带着下移的 transform，量出来的是错位矩形；
+    // 主进程会拿它判断“光标是否在 Dock 上”，错位数据会让窗口一直点透。
+    if (document.body.classList.contains('hidden')) {
+      api.setRegions([]);
+      return;
+    }
     var nodes = [dock];
     if (popoverOpen) nodes.push(popover);
     if (volumeOpen) nodes.push(volumePanel);
+    if (trayOpen) nodes.push(trayPanel);
     api.setRegions(nodes.filter(Boolean).map(function (node) {
       var r = node.getBoundingClientRect();
       return { x: r.x, y: r.y, width: r.width, height: r.height };
@@ -63,6 +75,10 @@
   function applySettings(value) {
     dockSettings = value || dockSettings;
     document.documentElement.style.setProperty('--icon-size', (dockSettings.dockIconSize || 48) + 'px');
+    if (dockSettings.dockAccent) document.documentElement.style.setProperty('--dock-accent', dockSettings.dockAccent);
+    if (dockSettings.dockTint != null) {
+      document.documentElement.style.setProperty('--dock-tint', String(Math.max(0.2, Math.min(0.92, Number(dockSettings.dockTint) / 100))));
+    }
     if (!dockSettings.dockMagnify) resetAll();
     requestAnimationFrame(reportRegions);
   }
@@ -79,11 +95,14 @@
     popHideTimer = null;
     clearTimeout(popTimer);
     popTimer = null;
-    var wasOpen = popoverOpen || volumeOpen;
+    var wasOpen = popoverOpen || volumeOpen || trayOpen;
     popoverOpen = false;
     volumeOpen = false;
+    trayOpen = false;
+    if (typeof api.setBusy === 'function') api.setBusy(false);
     if (popover) popover.classList.remove('open');
     if (volumePanel) volumePanel.classList.remove('open');
+    if (trayPanel) trayPanel.classList.remove('open');
     document.getElementById('btnSys').setAttribute('aria-expanded', 'false');
     if (wasOpen && api && typeof api.setPopover === 'function') api.setPopover(false);
     requestAnimationFrame(reportRegions);
@@ -105,6 +124,123 @@
     volMute.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3z"/>' +
       (muted ? '<path d="m16 9 5 6m-5 0 5-6"/>' : '<path d="M16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/>') + '</svg>';
     volMute.setAttribute('aria-pressed', String(!!muted));
+  }
+
+  /* ---------------- 自绘托盘面板 ---------------- */
+
+  function trayInitial(label) {
+    var text = String(label || '').replace(/^[\s·•\-]+/, '');
+    return (text[0] || '?').toUpperCase();
+  }
+
+  function renderTrayItems(list) {
+    if (!trayGrid) return;
+    trayGrid.textContent = '';
+    if (!Array.isArray(list) || !list.length) {
+      var empty = document.createElement('span');
+      empty.className = 'tray-hint';
+      empty.textContent = '没有读到托盘图标，试试刷新或打开原生弹层。';
+      trayGrid.appendChild(empty);
+      return;
+    }
+    list.forEach(function (item, index) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tray-item';
+      btn.title = item.name || item.label || '托盘图标';
+      btn.setAttribute('aria-label', item.name || item.label || '托盘图标');
+      var badge = document.createElement('span');
+      badge.className = 'tray-badge';
+      if (item.icon && item.icon.indexOf('data:image/') === 0) {
+        badge.className = 'tray-badge has-icon';
+        var img = document.createElement('img');
+        img.className = 'tray-icon';
+        img.src = item.icon;
+        img.alt = '';
+        img.draggable = false;
+        badge.appendChild(img);
+      } else {
+        badge.style.background = 'linear-gradient(150deg, hsl(' + ((index * 47) % 360) + ',62%,66%), hsl(' + ((index * 47 + 28) % 360) + ',58%,48%))';
+        badge.textContent = trayInitial(item.label);
+      }
+      var label = document.createElement('span');
+      label.className = 'tray-label';
+      label.textContent = item.label || item.name || '托盘';
+      btn.appendChild(badge);
+      btn.appendChild(label);
+      btn.addEventListener('click', function () {
+        if (!api || typeof api.trayClick !== 'function' || btn.getAttribute('aria-busy') === 'true') return;
+        btn.setAttribute('aria-busy', 'true');
+        Promise.resolve(api.trayClick(item.name)).then(function (result) {
+          if (result && result.ok) {
+            hideWindowList();
+            return;
+          }
+          btn.removeAttribute('aria-busy');
+          notifyError(result || { ok: false, error: '这个托盘图标没能打开' });
+        }).catch(function (error) {
+          btn.removeAttribute('aria-busy');
+          notifyError({ ok: false, error: error.message });
+        });
+      });
+      trayGrid.appendChild(btn);
+    });
+  }
+
+  function loadTrayList(force) {
+    if (!api || typeof api.trayList !== 'function' || !trayGrid) return Promise.resolve(null);
+    if (typeof api.setBusy === 'function') api.setBusy(true);
+    trayGrid.textContent = '';
+    var hint = document.createElement('span');
+    hint.className = 'tray-hint';
+    hint.textContent = '正在读取托盘图标…';
+    trayGrid.appendChild(hint);
+    return Promise.resolve(api.trayList(!!force)).then(function (result) {
+      if (typeof api.setBusy === 'function') api.setBusy(false);
+      if (!trayOpen) return result;
+      if (!result || !result.ok) {
+        trayGrid.textContent = '';
+        var fail = document.createElement('span');
+        fail.className = 'tray-fail';
+        fail.textContent = '读取失败：' + ((result && result.error) || '托盘不可用');
+        trayGrid.appendChild(fail);
+        return result;
+      }
+      renderTrayItems(result.items);
+      return result;
+    }).catch(function (error) {
+      if (typeof api.setBusy === 'function') api.setBusy(false);
+      if (trayOpen) {
+        trayGrid.textContent = '';
+        var fail = document.createElement('span');
+        fail.className = 'tray-fail';
+        fail.textContent = '读取失败：' + error.message;
+        trayGrid.appendChild(fail);
+      }
+      return { ok: false, error: error.message };
+    });
+  }
+
+  // 先开面板（加载态）再取列表。正常读取来自缓存/注册表，不会唤起
+  // Windows 原生托盘；只有用户明确点击“原生弹层”时才走系统弹层。
+  function openTrayPanel() {
+    if (!api || !trayPanel) return;
+    if (trayOpen) { hideWindowList(); return; }
+    hideWindowList();
+    trayPanel.classList.add('open');
+    trayOpen = true;
+    requestAnimationFrame(reportRegions);
+    loadTrayList().then(function (result) {
+      if (!trayOpen) return;
+      if (!result || !result.ok) return;
+      if (typeof api.setPopover === 'function') api.setPopover(true, true);
+      requestAnimationFrame(reportRegions);
+    });
+  }
+
+  function refreshTrayPanel() {
+    if (!trayOpen) { openTrayPanel(); return; }
+    loadTrayList(true);
   }
 
   function openVolumePanel() {
@@ -141,6 +277,17 @@
         if (kind === 'wifi' && state.on && value.network) status = value.network;
         document.getElementById(kind + 'State').textContent = status;
         button.title = status;
+      });
+      document.querySelectorAll('[data-toggle]').forEach(function (button) {
+        var kind = button.dataset.toggle;
+        var on = !!value[kind];
+        switchState[kind] = on;
+        if (switchBusy.has(kind)) return;
+        button.disabled = false;
+        button.setAttribute('aria-pressed', String(on));
+        var status = document.getElementById(kind + 'State');
+        if (status) status.textContent = on ? '已开启' : '已关闭';
+        button.title = (button.querySelector('span').textContent || kind) + (on ? '：已开启' : '：已关闭');
       });
       var brightness = value.brightness || {};
       brightnessSlider.disabled = !brightness.available;
@@ -447,6 +594,8 @@
       itemsEl.appendChild(btn);
     });
     resetAll();
+    // 条目刷新会重建 DOM，键盘模式下把选中态补回来。
+    if (keyboardMode) markKbd(kbdIndex);
     requestAnimationFrame(reportRegions);
   }
 
@@ -466,6 +615,7 @@
       pointer = null;
       resetAll();
       hideWindowList();
+      if (keyboardMode) setKeyboardMode(false);
     }
     requestAnimationFrame(reportRegions);
   }
@@ -478,16 +628,27 @@
     });
   }
   // 弹层打开后，只有“鼠标离开 Dock 条和弹层”才自动关闭，避免从图标移到弹层途中被关掉。
+  // 用坐标判断而不是 event.target：原生托盘弹层抢焦点时，页面收到的 mousemove
+  // 目标可能是 document，按 target 判断会把面板误关。
   document.addEventListener('mousemove', function (event) {
-    if (!popoverOpen) return;
-    var target = event.target;
-    var onBarOrPopover = !!(target && target.closest && target.closest('#dock'));
-    if (onBarOrPopover) { clearTimeout(popHideTimer); return; }
+    if (!popoverOpen || trayBusy) return;
+    var x = event.clientX;
+    var y = event.clientY;
+    var nodes = [dock, popover, volumePanel, trayPanel];
+    var inside = nodes.some(function (node) {
+      if (!node) return false;
+      var r = node.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height;
+    });
+    if (inside) { clearTimeout(popHideTimer); return; }
     clearTimeout(popHideTimer);
     popHideTimer = setTimeout(hideWindowList, 420);
   }, { passive: true });
   if (volumePanel) {
     volumePanel.addEventListener('mouseenter', function () { clearTimeout(popHideTimer); });
+  }
+  if (trayPanel) {
+    trayPanel.addEventListener('mouseenter', function () { clearTimeout(popHideTimer); });
   }
 
   function refreshBattery() {
@@ -557,6 +718,30 @@
       sys.addEventListener('click', openVolumePanel);
     }
     document.getElementById('closeControl').addEventListener('click', hideWindowList);
+    volumePanel.querySelectorAll('[data-action]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        var action = button.dataset.action;
+        var call = action === 'display-switch' ? api.displaySwitch()
+          : action === 'screen-clip' ? api.screenClip()
+            : null;
+        if (!call) return;
+        hideWindowList();
+        Promise.resolve(call).then(notifyError).catch(function (error) { notifyError({ ok: false, error: error.message }); });
+      });
+    });
+    volumePanel.querySelectorAll('[data-media]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        var call = api.media(button.dataset.media);
+        Promise.resolve(call).then(notifyError).catch(function (error) { notifyError({ ok: false, error: error.message }); });
+      });
+    });
+    var lockPc = document.getElementById('lockPc');
+    if (lockPc) {
+      lockPc.addEventListener('click', function () {
+        hideWindowList();
+        Promise.resolve(api.lockPc()).then(notifyError).catch(function (error) { notifyError({ ok: false, error: error.message }); });
+      });
+    }
     volumePanel.querySelectorAll('[data-setting]').forEach(function (button) {
       button.addEventListener('click', function () {
         hideWindowList();
@@ -580,6 +765,31 @@
         });
       });
     });
+    volumePanel.querySelectorAll('[data-toggle]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        var kind = button.dataset.toggle;
+        if (switchBusy.has(kind)) return;
+        switchBusy.add(kind);
+        button.disabled = true;
+        button.setAttribute('aria-busy', 'true');
+        var status = document.getElementById(kind + 'State');
+        if (status) status.textContent = '正在切换…';
+        Promise.resolve(api.quickSet(kind, switchState[kind] ? 0 : 1)).then(notifyError).catch(function (error) {
+          notifyError({ ok: false, error: error.message });
+        }).finally(function () {
+          switchBusy.delete(kind);
+          button.removeAttribute('aria-busy');
+          if (volumeOpen) refreshControl();
+        });
+      });
+    });
+    var volumeMixer = document.getElementById('volumeMixer');
+    if (volumeMixer) {
+      volumeMixer.addEventListener('click', function () {
+        hideWindowList();
+        Promise.resolve(api.volumeMixer()).then(notifyError).catch(function (error) { notifyError({ ok: false, error: error.message }); });
+      });
+    }
     brightnessSlider.addEventListener('input', function () {
       var level = Number(brightnessSlider.value);
       brightnessValue.textContent = level + '%';
@@ -591,9 +801,22 @@
     if (tray) {
       tray.addEventListener('click', function () {
         hideWindowList();
-        if (api && typeof api.trayPopup === 'function') Promise.resolve(api.trayPopup()).then(notifyError);
+        if (dockSettings && dockSettings.trayPanel === 'native') {
+          if (api && typeof api.trayPopup === 'function') Promise.resolve(api.trayPopup()).then(notifyError);
+          return;
+        }
+        openTrayPanel();
       });
     }
+    var trayRefresh = document.getElementById('trayRefresh');
+    if (trayRefresh) trayRefresh.addEventListener('click', refreshTrayPanel);
+    var trayNative = document.getElementById('trayNative');
+    if (trayNative) trayNative.addEventListener('click', function () {
+      hideWindowList();
+      if (api && typeof api.trayPopup === 'function') Promise.resolve(api.trayPopup()).then(notifyError);
+    });
+    var closeTray = document.getElementById('closeTray');
+    if (closeTray) closeTray.addEventListener('click', hideWindowList);
     if (clockEl) {
       clockEl.addEventListener('click', function () {
         if (api) api.systemAction('notifications').then(notifyError);
@@ -630,6 +853,9 @@
     if (typeof api.onClosePopover === 'function') {
       api.onClosePopover(function () { hideWindowList(); });
     }
+    if (typeof api.onKeyboardMode === 'function') {
+      api.onKeyboardMode(function (on) { setKeyboardMode(!!on); });
+    }
   }
 
   dock.addEventListener('mousemove', function (event) {
@@ -660,6 +886,82 @@
   window.addEventListener('resize', reportRegions);
   dock.addEventListener('transitionend', reportRegions);
   new ResizeObserver(reportRegions).observe(dock);
+
+  // ------------------------------------------------ 键盘模式
+  var keyboardMode = false;
+  var kbdIndex = 0;
+
+  function dockButtonList() {
+    return itemsEl ? Array.prototype.slice.call(itemsEl.querySelectorAll('.dock-item')) : [];
+  }
+
+  function markKbd(index) {
+    var btns = dockButtonList();
+    if (!btns.length) return;
+    if (index < 0) index = btns.length - 1;
+    if (index >= btns.length) index = 0;
+    kbdIndex = index;
+    btns.forEach(function (btn, i) {
+      btn.classList.toggle('kbd-sel', i === kbdIndex);
+    });
+    try { btns[kbdIndex].scrollIntoView({ block: 'nearest', inline: 'center' }); } catch (_) { /* ignore */ }
+  }
+
+  function setKeyboardMode(on) {
+    keyboardMode = !!on;
+    document.body.classList.toggle('kbd-mode', keyboardMode);
+    var hint = document.getElementById('kbdHint');
+    if (hint) hint.hidden = !keyboardMode;
+    if (keyboardMode) {
+      markKbd(kbdIndex);
+    } else {
+      dockButtonList().forEach(function (btn) { btn.classList.remove('kbd-sel'); });
+    }
+  }
+
+  function leaveKeyboard() {
+    if (!keyboardMode) return;
+    setKeyboardMode(false);
+    if (api && typeof api.keyboardExit === 'function') api.keyboardExit();
+  }
+
+  function windowRowList() {
+    return popover ? Array.prototype.slice.call(popover.querySelectorAll('.dock-win')) : [];
+  }
+
+  document.addEventListener('keydown', function (event) {
+    if (!keyboardMode) return;
+    var key = event.key;
+    if (key === 'Escape') {
+      event.preventDefault();
+      if (popoverOpen || volumeOpen || trayOpen) hideWindowList();
+      else leaveKeyboard();
+      return;
+    }
+    if (key === 'ArrowRight' || key === 'ArrowDown') { event.preventDefault(); markKbd(kbdIndex + 1); return; }
+    if (key === 'ArrowLeft') { event.preventDefault(); markKbd(kbdIndex - 1); return; }
+    if (key === 'Home') { event.preventDefault(); markKbd(0); return; }
+    if (key === 'End') { event.preventDefault(); markKbd(dockButtonList().length - 1); return; }
+    if (key === 'ArrowUp') {
+      event.preventDefault();
+      var btns = dockButtonList();
+      var picked = items[kbdIndex];
+      if (btns[kbdIndex] && picked) showWindowListFor(btns[kbdIndex], picked, true);
+      return;
+    }
+    if (key === 'Enter') {
+      event.preventDefault();
+      var rows = windowRowList();
+      if (popoverOpen && rows.length) { rows[0].click(); return; }
+      var list = dockButtonList();
+      if (list[kbdIndex]) list[kbdIndex].click();
+      return;
+    }
+    if (popoverOpen && /^[1-9]$/.test(key)) {
+      var target = windowRowList()[Number(key) - 1];
+      if (target) { event.preventDefault(); target.click(); }
+    }
+  });
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', load);

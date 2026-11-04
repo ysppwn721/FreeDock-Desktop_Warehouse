@@ -70,6 +70,17 @@ function cleanString(value, fallback, maxLength) {
   return typeof fallback === 'string' ? fallback : '';
 }
 
+/** #RGB / #RRGGBB / #RRGGBBAA → 统一小写 #rrggbb；非法值回退 */
+function cleanColor(value, fallback) {
+  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i;
+  if (typeof value === 'string' && hex.test(value.trim())) {
+    const v = value.trim().toLowerCase();
+    if (v.length === 4) return '#' + v[1] + v[1] + v[2] + v[2] + v[3] + v[3];
+    return v;
+  }
+  return typeof fallback === 'string' && hex.test(fallback) ? fallback.toLowerCase() : '#4aa3ff';
+}
+
 function cleanBool(value, fallback) {
   if (typeof value === 'boolean') return value;
   return typeof fallback === 'boolean' ? fallback : false;
@@ -238,6 +249,10 @@ const DEFAULTS = {
   dockMagnify: true,
   dockIconSize: 48,
   dockDisplay: 'primary',
+  dockFollowCursor: true,
+  dockAccent: '#4aa3ff',
+  dockTint: 46,
+  trayPanel: 'custom',
   updatedAt: 0,
 };
 
@@ -286,6 +301,10 @@ function normalize(patch, current) {
     dockMagnify: cleanBool(take('dockMagnify'), baseValue('dockMagnify')),
     dockIconSize: clampInt(take('dockIconSize'), 32, 64, baseValue('dockIconSize')),
     dockDisplay: cleanString(take('dockDisplay'), baseValue('dockDisplay'), 40),
+    dockFollowCursor: cleanBool(take('dockFollowCursor'), baseValue('dockFollowCursor')),
+    dockAccent: cleanColor(take('dockAccent'), baseValue('dockAccent')),
+    dockTint: clampInt(take('dockTint'), 20, 92, baseValue('dockTint')),
+    trayPanel: cleanEnum(take('trayPanel'), ['custom', 'native'], baseValue('trayPanel')),
     updatedAt: clampInt(take('updatedAt'), 0, Number.MAX_SAFE_INTEGER, baseValue('updatedAt')),
   };
 }

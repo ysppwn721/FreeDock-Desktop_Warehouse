@@ -1876,3 +1876,42 @@ body.modal-open .statusbar { pointer-events: none; }
     scroll-behavior: auto !important;
   }
 }
+
+/* ---------- 外观与主题 / 日志 ---------- */
+.color-input {
+  width: 46px;
+  height: 30px;
+  padding: 2px;
+  border: 1px solid var(--line, rgba(120, 150, 190, .35));
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+}
+.range-input { width: 170px; accent-color: var(--accent, #4aa3ff); }
+.range-value { min-width: 42px; font-size: 12px; color: var(--muted, #6c86a6); }
+.inline-control { display: flex; align-items: center; gap: 10px; }
+.theme-presets { display: flex; gap: 8px; flex-wrap: wrap; }
+.theme-chip {
+  border: 1px solid rgba(120, 150, 190, .4);
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-size: 12px;
+  color: #fff;
+  cursor: pointer;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, .35);
+}
+.theme-chip:hover { filter: brightness(1.08); }
+.button-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.log-view {
+  margin: 8px 0 0;
+  max-height: 280px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(9, 16, 28, .92);
+  color: #bcd6f2;
+  font: 12px/1.55 Consolas, "Cascadia Mono", monospace;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+

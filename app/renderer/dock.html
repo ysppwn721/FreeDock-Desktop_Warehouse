@@ -29,7 +29,13 @@
     </div>
     <div class="dock-sep" aria-hidden="true"></div>
     <div class="dock-items" id="dockItems"></div>
+    <div class="kbd-hint" id="kbdHint" hidden>← → 选择 · Enter 打开 · ↑ 窗口列表 · Esc 退出</div>
     <div class="dock-popover" id="windowList" role="menu" aria-label="窗口列表"></div>
+    <div class="dock-popover tray-panel" id="trayPanel" role="region" aria-label="系统托盘图标">
+      <div class="control-head"><strong>系统托盘</strong><button type="button" id="trayRefresh" class="control-icon" title="刷新" aria-label="刷新托盘图标">⟳</button><button type="button" id="closeTray" class="control-icon" aria-label="关闭托盘面板">×</button></div>
+      <div class="tray-grid" id="trayGrid"><span class="tray-hint">正在读取托盘图标…</span></div>
+      <div class="control-footer"><span class="tray-note">点击图标 = 打开对应托盘应用</span><button type="button" id="trayNative">原生弹层 ↗</button></div>
+    </div>
     <div class="dock-popover vol-panel" id="volumePanel" role="region" aria-label="系统控制">
       <div class="control-head"><strong>系统控制</strong><button type="button" id="closeControl" class="control-icon" aria-label="关闭系统控制">×</button></div>
       <div class="quick-grid">
@@ -41,10 +47,19 @@
           <button class="quick-tile" data-radio="bluetooth" type="button" aria-label="蓝牙开关" aria-pressed="false" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10-5 4V3l5 4L7 17"/></svg><span>蓝牙</span><small id="bluetoothState">读取中…</small></button>
           <button class="quick-details" data-setting="bluetooth" type="button" aria-label="蓝牙设备设置" title="连接设备">›</button>
         </div>
-        <button class="quick-tile" data-setting="airplane" type="button" title="打开飞行模式设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 14 7-3V4a2 2 0 0 1 4 0v7l7 3v2l-7-1v5l2 1H8l2-1v-5l-7 1z"/></svg><span>飞行模式</span><small>设置 ↗</small></button>
+        <button class="quick-tile quick-toggle" data-toggle="airplane" type="button" aria-pressed="false" title="飞行模式：关闭 Wi-Fi 与蓝牙"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 14 7-3V4a2 2 0 0 1 4 0v7l7 3v2l-7-1v5l2 1H8l2-1v-5l-7 1z"/></svg><span>飞行模式</span><small id="airplaneState">读取中…</small></button>
+        <button class="quick-tile quick-toggle" data-toggle="darkmode" type="button" aria-pressed="false" title="深色模式：切换应用与系统配色"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg><span>深色模式</span><small id="darkmodeState">读取中…</small></button>
+        <button class="quick-tile quick-toggle" data-toggle="notifications" type="button" aria-pressed="false" title="通知横幅：显示或隐藏弹窗通知"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 8-3 8h18s-3-1-3-8M10.3 21a2 2 0 0 0 3.4 0"/></svg><span>通知横幅</span><small id="notificationsState">读取中…</small></button>
         <button class="quick-tile" data-setting="nightlight" type="button" title="打开夜间模式设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 15A8 8 0 0 1 9 5a8 8 0 1 0 10 10z"/></svg><span>夜间模式</span><small>设置 ↗</small></button>
         <button class="quick-tile" data-setting="accessibility" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="4" r="2"/><path d="m4 8 8 2 8-2M12 10v5m0 0-5 6m5-6 5 6"/></svg><span>辅助功能</span><small>设置 ↗</small></button>
-        <button class="quick-tile" data-setting="project" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg><span>投影</span><small>连接显示器</small></button>
+        <button class="quick-tile" data-action="display-switch" type="button" title="投影：Win+P 显示模式"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg><span>投影</span><small>Win+P</small></button>
+        <button class="quick-tile" data-action="screen-clip" type="button" title="截屏：Win+Shift+S"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8V6a2 2 0 0 1 2-2h2M20 8V6a2 2 0 0 0-2-2h-2M4 16v2a2 2 0 0 0 2 2h2M20 16v2a2 2 0 0 1-2 2h-2"/><rect x="8.5" y="8.5" width="7" height="7" rx="1"/></svg><span>截屏</span><small>区域截图</small></button>
+      </div>
+      <div class="vol-row media-row">
+        <button class="control-icon" data-media="prev" type="button" aria-label="上一首" title="上一首">⏮</button>
+        <button class="control-icon media-play" data-media="play" type="button" aria-label="播放 / 暂停" title="播放 / 暂停">⏯</button>
+        <button class="control-icon" data-media="next" type="button" aria-label="下一首" title="下一首">⏭</button>
+        <span class="media-hint">媒体控制</span>
       </div>
       <div class="vol-row brightness-row">
         <button class="control-icon" data-setting="display" type="button" aria-label="显示设置"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></svg></button>
@@ -57,7 +72,7 @@
         <input class="vol-slider" id="volSlider" aria-label="系统音量" type="range" min="0" max="100" step="1" value="50" />
         <span class="vol-value" id="volValue">50%</span>
       </div>
-      <div class="control-footer"><button type="button" data-setting="battery" id="controlBattery">电源与电池 ↗</button><div><button type="button" data-setting="native" title="打开 Windows 原生快速设置">更多</button><button type="button" data-setting="settings" title="打开 Windows 设置">设置 ↗</button></div></div>
+      <div class="control-footer"><button type="button" data-setting="battery" id="controlBattery">电源与电池 ↗</button><div><button type="button" id="lockPc" title="锁定这台电脑">锁屏</button><button type="button" id="volumeMixer" title="打开 Windows 音量合成器">音量合成器</button><button type="button" data-setting="native" title="打开 Windows 原生快速设置">更多</button><button type="button" data-setting="settings" title="打开 Windows 设置">设置 ↗</button></div></div>
     </div>
     <div class="dock-sep" aria-hidden="true"></div>
     <div class="dock-sys dock-right">

@@ -6,6 +6,9 @@ backups/
 screenshots/
 node_modules/
 
+# 打包产物
+dist/
+
 # 本机临时文件
 *.bak-*
 *.log
@@ -13,3 +16,9 @@ Thumbs.db
 .DS_Store
 npm-debug.log*
 app/tools/_probe*
+tools/_*.mjs
+tools/_*.ps1
+tools/_*.json
+
+# 构建中间产物
+app/bin/DesktopIcons-next.exe

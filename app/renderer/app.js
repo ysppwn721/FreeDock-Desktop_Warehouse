@@ -1886,6 +1886,7 @@
     var dockAutoHide = toggleControl(state.settings.dockAutoHide, function (checked) { patchSettings({ dockAutoHide: checked }); }, '自动隐藏 Dock');
     var dockReplace = toggleControl(state.settings.dockReplaceTaskbar, function (checked) { patchSettings({ dockReplaceTaskbar: checked }); }, '使用 Dock 替代 Windows 任务栏');
     var dockMagnify = toggleControl(state.settings.dockMagnify, function (checked) { patchSettings({ dockMagnify: checked }); }, '图标悬停放大');
+    var dockFollow = toggleControl(state.settings.dockFollowCursor, function (checked) { patchSettings({ dockFollowCursor: checked }); }, 'Dock 跟随鼠标所在显示器');
     var dockSize = segControl([{ value: '36', label: '小' }, { value: '48', label: '中' }, { value: '60', label: '大' }], String(state.settings.dockIconSize), function (value) { patchSettings({ dockIconSize: Number(value) }); });
     var dockScreen = selectControl([{ value: 'primary', label: '主显示器' }], state.settings.dockDisplay, function (value) { patchSettings({ dockDisplay: value }); });
     dockScreen.setAttribute('aria-label', 'Dock 所在显示器');
@@ -1905,7 +1906,83 @@
       makeSettingRow('运行中应用', '自动收录当前桌面的应用；圆点表示运行，蓝条表示当前窗口。点击切换，再点最小化。', el('span', '', '自动更新')),
       makeSettingRow('图标大小', '应用过多时可以在应用区域横向滚动。', dockSize),
       makeSettingRow('悬停放大', '鼠标悬停时放大应用图标。', dockMagnify.wrap),
-      makeSettingRow('所在显示器', '固定在选定屏幕底部，不随鼠标跨屏移动。', dockScreen)
+      makeSettingRow('多显示器跟随', '多屏时滑到任意一块屏幕底边都能呼出 Dock；关闭后固定在下面选定的显示器。', dockFollow.wrap),
+      makeSettingRow('所在显示器', '仅关闭“多显示器跟随”时生效，Dock 固定在该屏幕底部。', dockScreen)
+    ]));
+
+    /* 外观与主题 */
+    function normalizeAccent(value) {
+      var raw = String(value || '').trim().toLowerCase();
+      if (/^#[0-9a-f]{6}$/.test(raw)) return raw;
+      if (/^#[0-9a-f]{3}$/.test(raw)) return '#' + raw[1] + raw[1] + raw[2] + raw[2] + raw[3] + raw[3];
+      return '#4aa3ff';
+    }
+    var accentInput = el('input', 'color-input');
+    accentInput.type = 'color';
+    accentInput.value = normalizeAccent(state.settings.dockAccent);
+    accentInput.setAttribute('aria-label', 'Dock 强调色');
+    accentInput.addEventListener('change', function () { patchSettings({ dockAccent: accentInput.value }); });
+    var tintRange = el('input', 'range-input');
+    tintRange.type = 'range';
+    tintRange.min = '20';
+    tintRange.max = '92';
+    tintRange.value = String(Number(state.settings.dockTint) || 46);
+    tintRange.setAttribute('aria-label', '玻璃不透明度');
+    var tintValue = el('span', 'range-value', tintRange.value + '%');
+    tintRange.addEventListener('input', function () { tintValue.textContent = tintRange.value + '%'; });
+    tintRange.addEventListener('change', function () { patchSettings({ dockTint: Number(tintRange.value) }); });
+    var tintWrap = el('div', 'inline-control');
+    tintWrap.appendChild(tintRange);
+    tintWrap.appendChild(tintValue);
+    var presetWrap = el('div', 'theme-presets');
+    [['冰蓝', '#4aa3ff'], ['午夜', '#1e2a44'], ['暖橙', '#ff9a4d'], ['薄荷', '#2fbfa0']].forEach(function (pair) {
+      var chip = el('button', 'theme-chip');
+      chip.type = 'button';
+      chip.textContent = pair[0];
+      chip.style.background = pair[1];
+      chip.addEventListener('click', function () {
+        accentInput.value = pair[1];
+        patchSettings({ dockAccent: pair[1] });
+      });
+      presetWrap.appendChild(chip);
+    });
+    bodyEl.appendChild(makeSection('外观与主题', [
+      makeSettingRow('强调色', 'Dock 选中项、运行指示与键盘模式的描边颜色。', accentInput),
+      makeSettingRow('玻璃不透明度', '越大越不透明；太透明时浅色桌面上图标会看不清。', tintWrap),
+      makeSettingRow('配色预设', '一键切换常用配色，之后还能继续微调强调色。', presetWrap)
+    ]));
+
+    /* 诊断与日志 */
+    var logPre = el('pre', 'log-view', '点击「刷新日志」查看最近记录。');
+    var logButtons = el('div', 'button-row');
+    var logRefresh = el('button', 'btn-soft');
+    logRefresh.type = 'button';
+    logRefresh.textContent = '刷新日志';
+    var logOpen = el('button', 'btn-soft');
+    logOpen.type = 'button';
+    logOpen.textContent = '打开日志文件夹';
+    logButtons.appendChild(logRefresh);
+    logButtons.appendChild(logOpen);
+    function refreshLog() {
+      logRefresh.disabled = true;
+      Promise.resolve(api && api.readLog ? api.readLog(300) : null).then(function (result) {
+        logRefresh.disabled = false;
+        if (!result || result.ok === false) {
+          logPre.textContent = (result && result.error) || '读取日志失败';
+          return;
+        }
+        logPre.textContent = result.text || '（日志为空）';
+        logPre.scrollTop = logPre.scrollHeight;
+      }).catch(function (error) {
+        logRefresh.disabled = false;
+        logPre.textContent = String(error && error.message ? error.message : error);
+      });
+    }
+    logRefresh.addEventListener('click', refreshLog);
+    logOpen.addEventListener('click', function () { if (api && api.openLogFolder) api.openLogFolder(); });
+    bodyEl.appendChild(makeSection('诊断与日志', [
+      makeSettingRow('运行日志', '排障时把这段发给开发者即可；日志超过 2MB 会自动切分。', logButtons),
+      logPre
     ]));
 
     /* 桌面图标 */

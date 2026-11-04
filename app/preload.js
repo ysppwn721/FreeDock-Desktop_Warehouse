@@ -54,6 +54,8 @@ const api = {
 
   // ---------- 窗口 ----------
   hidePanel: () => invoke('vault:panel:hide'),
+  readLog: (lines) => invoke('vault:log:tail', lines || 240),
+  openLogFolder: () => invoke('vault:log:open-dir'),
   quitApp: () => invoke('vault:app:quit'),
   openExternal: (url) => invoke('vault:open-external', url),
 

@@ -25,7 +25,9 @@ button:focus-visible, .dock-win:focus-visible { outline: 2px solid #3f7fd0; outl
   border-radius: 22px;
   background:
     radial-gradient(120% 90% at 18% -20%, rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0) 62%),
-    linear-gradient(160deg, rgba(240, 252, 255, 0.78), rgba(204, 238, 249, 0.66));
+    linear-gradient(160deg,
+      color-mix(in srgb, #f0fcff calc(var(--dock-tint, 0.78) * 100%), transparent),
+      color-mix(in srgb, #cceef9 calc(var(--dock-tint, 0.66) * 100%), transparent));
   border: 1px solid rgba(255, 255, 255, 0.9);
   box-shadow: 0 16px 44px rgba(20, 45, 80, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.95);
   transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 200ms ease;
@@ -260,6 +262,11 @@ body.hidden #dock {
 /* ---------- 音量 / 电池 ---------- */
 .vol-panel { width: min(376px, calc(100vw - 32px)); right: 16px; padding: 12px; max-height: calc(100vh - 132px); box-sizing: border-box; }
 .vol-row { display: flex; align-items: center; gap: 10px; padding: 4px 6px 8px; }
+.media-row { gap: 6px; padding-bottom: 2px; }
+.media-row .control-icon { color: #2f5f96; border-radius: 50%; width: 30px; height: 30px; }
+.media-row .control-icon:hover { background: rgba(90, 140, 255, 0.16); }
+.media-row .media-play { width: 34px; height: 34px; font-size: 22px; background: rgba(79, 147, 216, 0.14); }
+.media-hint { margin-left: auto; font-size: 11px; color: #6b86a8; letter-spacing: .04em; }
 .vol-mute { width: 32px; height: 32px; border: none; border-radius: 9px; background: transparent; color: #e8f1ff; font-size: 16px; cursor: pointer; padding: 0; }
 .vol-mute:hover { background: rgba(90, 140, 255, 0.22); }
 .vol-slider { flex: 1; accent-color: #4f93d8; cursor: pointer; }
@@ -295,3 +302,113 @@ body.hidden #dock {
 .dock-status.open { display: block; }
 @media (max-width: 760px) { .dock-battery { display: none !important; } .sys-btn { width: 30px; } #dock { padding-inline: 8px; gap: 0; } .dock-sep { margin-inline: 3px; } }
 @media (prefers-reduced-motion: reduce) { #dock, .dock-icon, .sys-btn { transition: none; } .dock-item { transform: none; } }
+
+/* ---------- 自绘托盘面板 ---------- */
+.tray-panel {
+  width: min(420px, calc(100vw - 32px));
+  right: 92px;
+  padding: 12px;
+  max-height: calc(100vh - 132px);
+  box-sizing: border-box;
+}
+.tray-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 7px;
+  min-height: 64px;
+  align-content: start;
+}
+.tray-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 7px 2px 5px;
+  border: 1px solid #ffffffd9;
+  border-radius: 12px;
+  background: #ffffff85;
+  cursor: pointer;
+  min-width: 0;
+}
+.tray-item:hover { background: #ffffffd9; }
+.tray-item[aria-busy="true"] { opacity: .55; cursor: progress; }
+.tray-badge {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  font-size: 15px;
+  font-weight: 600;
+  color: #fff;
+  text-shadow: 0 1px 2px rgba(20, 50, 90, .35);
+}
+.tray-label {
+  font-size: 10px;
+  color: #24406b;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tray-hint, .tray-fail { font-size: 12px; color: #49658b; padding: 8px 4px; grid-column: 1 / -1; }
+.tray-fail { color: #b23b3b; }
+.tray-note { font-size: 11px; color: #49658b; }
+
+/* ---------- 键盘模式 ---------- */
+.dock-item.kbd-sel {
+  outline: 3px solid var(--dock-accent, #4aa3ff);
+  outline-offset: 2px;
+  border-radius: 14px;
+}
+body.kbd-mode #dock:focus-within { box-shadow: 0 16px 44px rgba(20, 45, 80, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 0 0 2px var(--dock-accent, #4aa3ff); }
+.kbd-hint {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: 9.4em;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(9, 14, 26, .74);
+  color: #eaf2ff;
+  font-size: 12px;
+  letter-spacing: .3px;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 60;
+  box-shadow: 0 8px 24px rgba(8, 18, 34, .35);
+}
+.dock-item.is-active .dock-dot { background: var(--dock-accent, #3f7fd0); }
+
+/* 真实托盘图标：截屏取到的位图直接铺在徽标位置 */
+.tray-badge.has-icon {
+  background: none !important;
+  box-shadow: none;
+  color: transparent;
+}
+.tray-icon {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+  display: block;
+  image-rendering: auto;
+}
+
+/* ---------- 系统控制面板：内容变多后的紧凑排版 ---------- */
+/* Dock 窗口固定 460px 高，面板可用高度约 328px；内容超出时允许内部滚动。 */
+.vol-panel {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-bottom: 10px;
+}
+.vol-panel .control-head { margin-bottom: 6px; }
+.vol-panel .quick-grid { gap: 6px; }
+.vol-panel .quick-tile { padding: 6px 4px 5px; gap: 2px; }
+.vol-panel .quick-tile svg { width: 19px; height: 19px; }
+.vol-panel .quick-tile > span { font-size: 11.5px; }
+.vol-panel .quick-tile small { font-size: 10px; }
+.vol-panel .media-row { padding-top: 2px; padding-bottom: 0; }
+.vol-panel .media-row .control-icon { font-size: 15px; }
+.vol-panel .media-row .media-play { font-size: 19px; }
+.vol-panel .control-footer { margin-top: 2px; flex-wrap: wrap; gap: 4px; row-gap: 6px; }
+.vol-panel .control-footer button { font-size: 11px; padding: 4px 7px; }

@@ -11,6 +11,7 @@ set GAC=%WINDIR%\Microsoft.NET\assembly\GAC_MSIL
 "%CSC%" /nologo /target:winexe /out:app\bin\DesktopIcons.exe app\tools\DesktopIcons.cs ^
   /win32manifest:app\tools\app.manifest ^
   /r:System.Windows.Forms.dll ^
+  /r:System.Drawing.dll ^
   "/r:%GAC%\UIAutomationClient\v4.0_4.0.0.0__31bf3856ad364e35\UIAutomationClient.dll" ^
   "/r:%GAC%\UIAutomationTypes\v4.0_4.0.0.0__31bf3856ad364e35\UIAutomationTypes.dll" ^
   "/r:%GAC%\WindowsBase\v4.0_4.0.0.0__31bf3856ad364e35\WindowsBase.dll"

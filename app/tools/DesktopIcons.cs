@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32;
 
 // 桌面仓库 · 桌面图标显隐助手
 // 用法一（DLL，推荐）：PowerShell 中 Add-Type -Path DesktopIcons.dll 后调用 [DesktopIcons]::Apply('hide')
@@ -24,6 +25,12 @@ public static class DesktopIcons
 
     [DllImport("user32.dll")]
     private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint ExtractIconEx(string file, int index, IntPtr[] large, IntPtr[] small, uint count);
+
+    [DllImport("user32.dll")]
+    private static extern bool DestroyIcon(IntPtr hIcon);
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
@@ -667,7 +674,20 @@ public static class DesktopIcons
         return "OK";
     }
 
-    // ---------------------------------------------------------------- 托盘探测（可行性诊断）
+    /// <summary>媒体控制：prev / play / next / stop（发给当前前台应用）</summary>
+    public static string MediaKey(string action)
+    {
+        byte key;
+        if (action == "prev") key = 0xB1;
+        else if (action == "next") key = 0xB0;
+        else if (action == "play") key = 0xB3;
+        else if (action == "stop") key = 0xB2;
+        else return "BADACTION";
+        keybd_event(key, 0, 0, UIntPtr.Zero);
+        System.Threading.Thread.Sleep(40);
+        keybd_event(key, 0, 0x0002, UIntPtr.Zero);
+        return "OK";
+    }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
@@ -774,9 +794,22 @@ public static class DesktopIcons
     [DllImport("user32.dll")]
     private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
 
+    [DllImport("user32.dll")]
+    private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
+
     /// <summary>唤起 Win11 系统托盘弹层（保持系统默认位置，不挪动）；返回 OK,x,y,w,h</summary>
     public static string TrayPopup()
     {
+        // 如果弹层已经开着，Win+B + Enter 会把它切回关闭，反而拿不到图标。
+        // 先按 Esc 收掉旧的，保证每次都是"打开"语义。
+        IntPtr stale = FindWindow("TopLevelWindowForOverflowXamlIsland", null);
+        if (stale != IntPtr.Zero && IsWindowVisible(stale))
+        {
+            const byte VK_ESC_STALE = 0x1B;
+            keybd_event(VK_ESC_STALE, 0, 0, UIntPtr.Zero);
+            keybd_event(VK_ESC_STALE, 0, 0x0002, UIntPtr.Zero);
+            System.Threading.Thread.Sleep(260);
+        }
         IntPtr fly = FindWindow("TopLevelWindowForOverflowXamlIsland", null);
         if (fly == IntPtr.Zero || !IsWindowVisible(fly))
         {
@@ -839,20 +872,16 @@ public static class DesktopIcons
     public static string TrayClick(string appName)
     {
         if (string.IsNullOrWhiteSpace(appName)) return "BADARGS";
+        CloseStaleFlyout();
         string popup = TrayPopup();
         if (popup != "OK" && !popup.StartsWith("OK,")) return "NO_FLYOUT";
-        System.Threading.Thread.Sleep(450);
-
-        var root = System.Windows.Automation.AutomationElement.RootElement;
-        var winCond = new System.Windows.Automation.PropertyCondition(
-            System.Windows.Automation.AutomationElement.ClassNameProperty, "TopLevelWindowForOverflowXamlIsland");
-        var wins = root.FindAll(System.Windows.Automation.TreeScope.Children, winCond);
-        System.Windows.Automation.AutomationElement fly = null;
-        foreach (System.Windows.Automation.AutomationElement w in wins)
-        {
-            if (!w.Current.IsOffscreen) { fly = w; break; }
-        }
-        if (fly == null) return "NO_FLYOUT";
+        IntPtr flyHwnd = WaitFlyout(2200);
+        if (flyHwnd == IntPtr.Zero) return "NO_FLYOUT";
+        // 立刻挪出屏幕：用户看不到原生弹层，但 UIA 仍能操作它
+        SetWindowPos(flyHwnd, IntPtr.Zero, -30000, -30000, 0, 0, 0x0001 | 0x0004 | 0x0010);
+        System.Threading.Thread.Sleep(300);
+        var fly = System.Windows.Automation.AutomationElement.FromHandle(flyHwnd);
+        if (fly == null) { CloseFlyout(flyHwnd); return "NO_FLYOUT"; }
 
         var btnCond = new System.Windows.Automation.PropertyCondition(
             System.Windows.Automation.AutomationElement.ControlTypeProperty,
@@ -866,10 +895,7 @@ public static class DesktopIcons
         }
         if (match == null)
         {
-            // 没找到就按 Esc 关掉托盘弹层，别让它留在屏幕上
-            const byte VK_ESCAPE = 0x1B;
-            keybd_event(VK_ESCAPE, 0, 0, UIntPtr.Zero);
-            keybd_event(VK_ESCAPE, 0, 0x0002, UIntPtr.Zero);
+            CloseFlyout(flyHwnd);
             return "NOTRAY";
         }
 
@@ -877,16 +903,413 @@ public static class DesktopIcons
         if (match.TryGetCurrentPattern(System.Windows.Automation.InvokePattern.Pattern, out pat))
         {
             ((System.Windows.Automation.InvokePattern)pat).Invoke();
+            System.Threading.Thread.Sleep(260);
+            CloseFlyout(flyHwnd);
             return "INVOKED";
         }
         var r = match.Current.BoundingRectangle;
-        if (r.IsEmpty || r.Width <= 0) return "NORECT";
+        if (r.IsEmpty || r.Width <= 0) { CloseFlyout(flyHwnd); return "NORECT"; }
         SetCursorPos((int)(r.Left + r.Width / 2), (int)(r.Top + r.Height / 2));
         System.Threading.Thread.Sleep(150);
         mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
         System.Threading.Thread.Sleep(70);
         mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+        CloseFlyout(flyHwnd);
         return "CLICKED";
+    }
+
+    /// <summary>从注册表读取托盘图标清单（名称 + 原始图标），全程不打开系统托盘弹层</summary>
+    public static string TrayListRegistry()
+    {
+        var running = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in Process.GetProcesses())
+        {
+            try
+            {
+                string module = p.MainModule == null ? "" : p.MainModule.FileName;
+                if (!string.IsNullOrWhiteSpace(module))
+                {
+                    string key = Path.GetFileName(module);
+                    if (!running.ContainsKey(key)) running[key] = module;
+                }
+            }
+            catch { }
+            finally { p.Dispose(); }
+        }
+        var sb = new StringBuilder();
+        sb.Append('[');
+        int n = 0;
+        try
+        {
+            using (var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\NotifyIconSettings"))
+            {
+                if (key == null) return "NO_REGISTRY";
+                foreach (var subName in key.GetSubKeyNames())
+                {
+                    using (var sub = key.OpenSubKey(subName))
+                    {
+                        if (sub == null) continue;
+                        string exe = Convert.ToString(sub.GetValue("ExecutablePath")) ?? "";
+                        if (exe.Length == 0) continue;
+                        try { exe = Environment.ExpandEnvironmentVariables(exe); } catch { }
+                        string resolvedExe = exe;
+                        string fileKey = Path.GetFileName(exe);
+                        if (!File.Exists(resolvedExe))
+                        {
+                            string candidate;
+                            if (!running.TryGetValue(fileKey, out candidate)) continue;
+                            resolvedExe = candidate;
+                        }
+                        if (!running.ContainsKey(Path.GetFileName(resolvedExe))) continue;
+                        string tip = (Convert.ToString(sub.GetValue("InitialTooltip")) ?? "").Trim();
+                        string line = tip.Length > 0 ? tip.Split('\r', '\n')[0].Trim() : Path.GetFileNameWithoutExtension(resolvedExe);
+                        string shortName = line.Split(':', '：')[0].Trim();
+                        if (shortName.Length == 0) shortName = Path.GetFileNameWithoutExtension(resolvedExe);
+                        if (shortName.Length > 16) shortName = shortName.Substring(0, 16);
+                        string icon = IconDataUri(resolvedExe);
+                        if (icon.Length == 0) icon = SnapshotDataUri(sub.GetValue("IconSnapshot") as byte[]);
+                        if (n > 0) sb.Append(',');
+                        // Keep the full tooltip as the activation key. The
+                        // short label is only for display; truncating it here
+                        // makes tray-click unable to find the UIA button.
+                        sb.Append("{\"n\":\"").Append(JsonEscape(line))
+                          .Append("\",\"l\":\"").Append(JsonEscape(shortName))
+                          .Append("\",\"i\":\"").Append(icon)
+                          .Append("\",\"x\":0,\"y\":0,\"w\":0,\"h\":0,\"e\":\"").Append(JsonEscape(resolvedExe)).Append("\"}");
+                        n++;
+                    }
+                }
+            }
+        }
+        catch { return "NO_REGISTRY"; }
+        sb.Append(']');
+        return n == 0 ? "NO_REGISTRY" : sb.ToString();
+    }
+
+    private static string IconDataUri(string exe)
+    {
+        try
+        {
+            IntPtr[] large = new IntPtr[1];
+            IntPtr[] small = new IntPtr[1];
+            if (ExtractIconEx(exe, 0, large, small, 1) == 0 || large[0] == IntPtr.Zero) return "";
+            using (var sourceIcon = System.Drawing.Icon.FromHandle(large[0]))
+            using (var source = sourceIcon.ToBitmap())
+            using (var bmp = new System.Drawing.Bitmap(64, 64, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            using (var ms = new MemoryStream())
+            {
+                using (var g = System.Drawing.Graphics.FromImage(bmp))
+                {
+                    g.Clear(System.Drawing.Color.Transparent);
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                    g.DrawImage(source, new System.Drawing.Rectangle(0, 0, 64, 64));
+                }
+                bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                DestroyIcon(large[0]);
+                if (small[0] != IntPtr.Zero) DestroyIcon(small[0]);
+                return "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
+            }
+        }
+        catch
+        {
+            try
+            {
+                using (var ico = System.Drawing.Icon.ExtractAssociatedIcon(exe))
+                using (var bmp = ico == null ? null : ico.ToBitmap())
+                using (var ms = new MemoryStream())
+                {
+                    if (bmp == null) return "";
+                    bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                    return "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
+                }
+            }
+            catch { return ""; }
+        }
+    }
+
+    private static string SnapshotDataUri(byte[] bytes)
+    {
+        if (bytes == null || bytes.Length < 8 || bytes[0] != 0x89 || bytes[1] != 0x50) return "";
+        return "data:image/png;base64," + Convert.ToBase64String(bytes);
+    }
+
+    /// <summary>列出托盘弹层里的按钮（名称 + 真实图标）；全程把弹层放在屏幕外，用户看不到</summary>
+    public static string TrayList()
+    {
+        // 进程默认是 DPI 无关的：UIA 给的是物理像素，取图却按虚拟像素算，会截错地方。
+        try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+        CloseStaleFlyout();
+        string popup = TrayPopup();
+        if (popup != "OK" && !popup.StartsWith("OK,")) return "NO_FLYOUT";
+        IntPtr flyHwnd = WaitFlyout(2200);
+        if (flyHwnd == IntPtr.Zero) return "NO_FLYOUT";
+        // 立刻挪出屏幕：取名字、取图标都在离屏状态下完成（PrintWindow 仍能渲染内容）
+        SetWindowPos(flyHwnd, IntPtr.Zero, -30000, -30000, 0, 0, 0x0001 | 0x0004 | 0x0010);
+        System.Drawing.Bitmap shot = null;
+        try
+        {
+            System.Threading.Thread.Sleep(700);
+            var fly = System.Windows.Automation.AutomationElement.FromHandle(flyHwnd);
+            if (fly == null) return "NO_ELEMENT";
+            var btnCond = new System.Windows.Automation.PropertyCondition(
+                System.Windows.Automation.AutomationElement.ControlTypeProperty,
+                System.Windows.Automation.ControlType.Button);
+            var buttons = fly.FindAll(System.Windows.Automation.TreeScope.Descendants, btnCond);
+            NATIVE_RECT wr;
+            if (!GetWindowRect(flyHwnd, out wr)) return "NORECT";
+            shot = PrintWindowBitmap(flyHwnd, wr);
+            var sb = new StringBuilder();
+            sb.Append('[');
+            int n = 0;
+            foreach (System.Windows.Automation.AutomationElement b in buttons)
+            {
+                string name;
+                try { name = (b.Current.Name ?? "").Trim(); } catch { continue; }
+                var r = b.Current.BoundingRectangle;
+                if (name.Length == 0 || r.IsEmpty || r.Width < 12 || r.Height < 12) continue;
+                if (n > 0) sb.Append(',');
+                sb.Append('{').Append("\"n\":\"").Append(JsonEscape(name)).Append("\",")
+                  .Append("\"x\":").Append((int)r.Left).Append(',')
+                  .Append("\"y\":").Append((int)r.Top).Append(',')
+                  .Append("\"w\":").Append((int)r.Width).Append(',')
+                  .Append("\"h\":").Append((int)r.Height).Append(',')
+                  .Append("\"i\":\"").Append(shot == null ? "" : IconFromShot(shot, wr, r)).Append("\"}");
+                n++;
+            }
+            sb.Append(']');
+            return sb.ToString();
+        }
+        finally
+        {
+            if (shot != null) shot.Dispose();
+            CloseFlyout(flyHwnd);
+        }
+    }
+
+    private static void CloseStaleFlyout()
+    {
+        IntPtr stale = FindWindow("TopLevelWindowForOverflowXamlIsland", null);
+        if (stale == IntPtr.Zero || !IsWindowVisible(stale)) return;
+        try { PostMessage(stale, 0x0010, IntPtr.Zero, IntPtr.Zero); } catch { }
+        System.Threading.Thread.Sleep(220);
+        if (IsWindowVisible(stale)) SetWindowPos(stale, IntPtr.Zero, -30000, -30000, 0, 0, 0x0001 | 0x0004 | 0x0010);
+    }
+
+    private static IntPtr WaitFlyout(int timeoutMs)
+    {
+        // 16ms 轮询：弹层一创建就拿到句柄，尽量在它画出第一帧之前挪走
+        int waited = 0;
+        while (waited < timeoutMs)
+        {
+            IntPtr h = FindWindow("TopLevelWindowForOverflowXamlIsland", null);
+            if (h != IntPtr.Zero) return h;
+            System.Threading.Thread.Sleep(16);
+            waited += 16;
+        }
+        return IntPtr.Zero;
+    }
+
+    private static void CloseFlyout(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        try { PostMessage(hwnd, 0x0010, IntPtr.Zero, IntPtr.Zero); } catch { }
+        System.Threading.Thread.Sleep(140);
+        try { if (IsWindowVisible(hwnd)) ShowWindowAsync(hwnd, 0); } catch { }
+    }
+
+    private static System.Drawing.Bitmap PrintWindowBitmap(IntPtr hwnd, NATIVE_RECT wr)
+    {
+        int w = wr.Right - wr.Left, h = wr.Bottom - wr.Top;
+        if (w < 8 || h < 8) return null;
+        var bmp = new System.Drawing.Bitmap(w, h);
+        using (var g = System.Drawing.Graphics.FromImage(bmp))
+        {
+            IntPtr hdc = g.GetHdc();
+            bool ok = PrintWindow(hwnd, hdc, 2);
+            g.ReleaseHdc(hdc);
+            if (!ok) { bmp.Dispose(); return null; }
+        }
+        return bmp;
+    }
+
+    // 从离屏渲染的弹层图里，按按钮位置裁出图标，并把弹层底色抠成透明
+    private static string IconFromShot(System.Drawing.Bitmap shot, NATIVE_RECT wr, System.Windows.Rect r)
+    {
+        try
+        {
+            int x = (int)Math.Round(r.Left) - wr.Left;
+            int y = (int)Math.Round(r.Top) - wr.Top;
+            int w = (int)Math.Round(r.Width), h = (int)Math.Round(r.Height);
+            if (x < 0) { w += x; x = 0; }
+            if (y < 0) { h += y; y = 0; }
+            if (x + w > shot.Width) w = shot.Width - x;
+            if (y + h > shot.Height) h = shot.Height - y;
+            // 按钮四周有一圈焦点描边/圆角，往里收一点再取，避免描边被当成图标内容
+            int inset = Math.Max(4, (int)Math.Round(Math.Min(w, h) * 0.12));
+            x += inset; y += inset; w -= inset * 2; h -= inset * 2;
+            if (w < 8 || h < 8) return "";
+            using (var crop = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                using (var g = System.Drawing.Graphics.FromImage(crop))
+                {
+                    g.DrawImage(shot, new System.Drawing.Rectangle(0, 0, w, h),
+                        new System.Drawing.Rectangle(x, y, w, h), System.Drawing.GraphicsUnit.Pixel);
+                }
+                // 两种底色都要抠：窗口外的白底（圆角外）与按钮的深色瓦片底（圆角内）
+                var bgOuter = crop.GetPixel(Math.Min(1, w - 1), Math.Min(1, h - 1));
+                var bgTile = crop.GetPixel(w / 2, Math.Min(2, h - 1));
+                // 从边界开始泛洪抠底：只把与底色连通的部分变透明，图标内部的深色像素不会被误删
+                var transparent = new bool[w * h];
+                var queue = new System.Collections.Generic.Queue<int>();
+                for (int xx = 0; xx < w; xx++)
+                {
+                    queue.Enqueue(xx);
+                    queue.Enqueue((h - 1) * w + xx);
+                }
+                for (int yy = 0; yy < h; yy++)
+                {
+                    queue.Enqueue(yy * w);
+                    queue.Enqueue(yy * w + w - 1);
+                }
+                while (queue.Count > 0)
+                {
+                    int idx = queue.Dequeue();
+                    if (transparent[idx]) continue;
+                    int xx = idx % w, yy = idx / w;
+                    var p = crop.GetPixel(xx, yy);
+                    bool nearOuter = Math.Abs(p.R - bgOuter.R) + Math.Abs(p.G - bgOuter.G) + Math.Abs(p.B - bgOuter.B) <= 45;
+                    bool nearTile = Math.Abs(p.R - bgTile.R) + Math.Abs(p.G - bgTile.G) + Math.Abs(p.B - bgTile.B) <= 45;
+                    transparent[idx] = true;
+                    if (!nearOuter && !nearTile) continue;   // 前景像素：不再向外扩散
+                    crop.SetPixel(xx, yy, System.Drawing.Color.Transparent);
+                    if (xx > 0) queue.Enqueue(idx - 1);
+                    if (xx < w - 1) queue.Enqueue(idx + 1);
+                    if (yy > 0) queue.Enqueue(idx - w);
+                    if (yy < h - 1) queue.Enqueue(idx + w);
+                }
+                // 按 alpha 重新算包围盒
+                int minX = w, minY = h, maxX = -1, maxY = -1;
+                for (int yy = 0; yy < h; yy++)
+                {
+                    for (int xx = 0; xx < w; xx++)
+                    {
+                        if (crop.GetPixel(xx, yy).A == 0) continue;
+                        if (xx < minX) minX = xx;
+                        if (yy < minY) minY = yy;
+                        if (xx > maxX) maxX = xx;
+                        if (yy > maxY) maxY = yy;
+                    }
+                }
+                if (maxX < minX || maxY < minY) return "";
+                int cw = maxX - minX + 1, ch = maxY - minY + 1;
+                using (var trimmed = crop.Clone(new System.Drawing.Rectangle(minX, minY, cw, ch),
+                    System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                using (var ms = new MemoryStream())
+                {
+                    trimmed.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                    return "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
+                }
+            }
+        }
+        catch { return ""; }
+    }
+
+    // 测试：把托盘弹层移到屏幕外后用 PrintWindow 离屏渲染，验证能否不打扰用户地取图。
+    public static string TrayShot(string path, string offscreenText)
+    {
+        IntPtr fly = IntPtr.Zero;
+        try
+        {
+            TrayPopup();
+            System.Threading.Thread.Sleep(900);
+            fly = FindWindow("TopLevelWindowForOverflowXamlIsland", null);
+            if (fly == IntPtr.Zero || !IsWindowVisible(fly)) return "NO_FLYOUT";
+            if (offscreenText == "1")
+            {
+                SetWindowPos(fly, IntPtr.Zero, -20000, -20000, 0, 0, 0x0001 | 0x0004 | 0x0010);
+                System.Threading.Thread.Sleep(260);
+            }
+            NATIVE_RECT r;
+            if (!GetWindowRect(fly, out r)) return "NORECT";
+            int w = r.Right - r.Left, h = r.Bottom - r.Top;
+            if (w < 8 || h < 8) return "BADRECT," + w + "," + h;
+            using (var bmp = new System.Drawing.Bitmap(w, h))
+            {
+                using (var g = System.Drawing.Graphics.FromImage(bmp))
+                {
+                    IntPtr hdc = g.GetHdc();
+                    bool ok = PrintWindow(fly, hdc, 2);
+                    g.ReleaseHdc(hdc);
+                    if (!ok) return "PRINTFAIL";
+                }
+                bmp.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+            }
+            return "OK," + w + "," + h;
+        }
+        catch (Exception ex) { return "ERR," + ex.Message; }
+        finally
+        {
+            const byte VK_ESCAPE = 0x1B;
+            keybd_event(VK_ESCAPE, 0, 0, UIntPtr.Zero);
+            keybd_event(VK_ESCAPE, 0, 0x0002, UIntPtr.Zero);
+        }
+    }
+
+    // 托盘图标只存在于系统弹层里，只能趁弹层可见时截屏取出真实图标。
+    // 弹层是亚克力/半透明材质：先等它动画结束，再把按钮底色抠成透明并裁到图标本身。
+    private static string CaptureTrayIcon(System.Windows.Rect r)
+    {
+        try
+        {
+            int w = (int)Math.Round(r.Width), h = (int)Math.Round(r.Height);
+            if (w < 12 || h < 12 || w > 200 || h > 200) return "";
+            using (var src = new System.Drawing.Bitmap(w, h))
+            {
+                using (var g = System.Drawing.Graphics.FromImage(src))
+                {
+                    g.CopyFromScreen((int)r.Left, (int)r.Top, 0, 0, new System.Drawing.Size(w, h));
+                }
+                var c0 = src.GetPixel(0, 0);
+                var c1 = src.GetPixel(w - 1, 0);
+                var c2 = src.GetPixel(0, h - 1);
+                var c3 = src.GetPixel(w - 1, h - 1);
+                int spread = Math.Abs(c0.R - c1.R) + Math.Abs(c0.G - c1.G) + Math.Abs(c0.B - c1.B)
+                           + Math.Abs(c0.R - c2.R) + Math.Abs(c0.G - c2.G) + Math.Abs(c0.B - c2.B)
+                           + Math.Abs(c0.R - c3.R) + Math.Abs(c0.G - c3.G) + Math.Abs(c0.B - c3.B);
+                bool uniform = spread <= 60;   // 四角同色：按钮透明底
+                int minX = w, minY = h, maxX = -1, maxY = -1;
+                using (var dst = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                {
+                    for (int y = 0; y < h; y++)
+                    {
+                        for (int x = 0; x < w; x++)
+                        {
+                            var c = src.GetPixel(x, y);
+                            bool isBg = uniform && Math.Abs(c.R - c0.R) + Math.Abs(c.G - c0.G) + Math.Abs(c.B - c0.B) <= 24;
+                            if (isBg) { dst.SetPixel(x, y, System.Drawing.Color.Transparent); continue; }
+                            dst.SetPixel(x, y, System.Drawing.Color.FromArgb(255, c.R, c.G, c.B));
+                            if (x < minX) minX = x;
+                            if (y < minY) minY = y;
+                            if (x > maxX) maxX = x;
+                            if (y > maxY) maxY = y;
+                        }
+                    }
+                    if (maxX < 0) return "";
+                    int pad = 1;
+                    int cx = Math.Max(0, minX - pad), cy = Math.Max(0, minY - pad);
+                    int cw = Math.Min(w - 1, maxX + pad) - cx + 1;
+                    int ch = Math.Min(h - 1, maxY + pad) - cy + 1;
+                    using (var crop = dst.Clone(new System.Drawing.Rectangle(cx, cy, cw, ch), System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                    using (var ms = new MemoryStream())
+                    {
+                        crop.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                        return "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
+                    }
+                }
+            }
+        }
+        catch { return ""; }
     }
 
     private static string NormalizeTrayName(string s)
@@ -1147,6 +1570,7 @@ public static class DesktopIcons
         if (mode == "toggle-window") { Console.WriteLine(ToggleTaskWindow(args.Length > 1 ? args[1] : "")); return 0; }
         if (mode == "anchor-dock") { Console.WriteLine(AnchorDock(args)); return 0; }
         if (mode == "system-action") { Console.WriteLine(SystemAction(args.Length > 1 ? args[1] : "")); return 0; }
+        if (mode == "media") { Console.WriteLine(MediaKey(args.Length > 1 ? args[1] : "")); return 0; }
         if (mode == "watchdog") { Console.WriteLine(Watchdog(args.Length > 1 ? args[1] : "", args.Length > 2 ? args[2] : "")); return 0; }
         if (mode == "debug") { Console.WriteLine(Diagnose()); return 0; }
         if (mode == "start-menu") { Console.WriteLine(ToggleStartMenu()); return 0; }
@@ -1159,6 +1583,25 @@ public static class DesktopIcons
         if (mode == "tray-popup") { Console.WriteLine(TrayPopup()); return 0; }
         if (mode == "tray-state") { Console.WriteLine(TrayState()); return 0; }
         if (mode == "tray-click") { Console.WriteLine(TrayClick(args.Length > 1 ? args[1] : "")); return 0; }
+        if (mode == "tray-list")
+        {
+            // The registry contains the tray inventory without opening the
+            // Windows flyout. Use it by default; -flyout is an explicit
+            // diagnostic fallback for systems that do not publish it.
+            if (args.Length <= 1 || args[1] == "-reg")
+            {
+                string reg = TrayListRegistry();
+                Console.WriteLine(reg == "NO_REGISTRY" ? "[]" : reg);
+            }
+            else
+            {
+                // Explicit diagnostic mode only. Normal Dock refreshes never
+                // call this path and therefore never flash the native flyout.
+                Console.WriteLine(TrayList());
+            }
+            return 0;
+        }
+        if (mode == "tray-shot") { Console.WriteLine(TrayShot(args.Length > 1 ? args[1] : "shot.png", args.Length > 2 ? args[2] : "0")); return 0; }
         if (mode == "move") { Console.WriteLine(MoveCursor(args.Length > 1 ? args[1] : "", args.Length > 2 ? args[2] : "")); return 0; }
         if (mode == "click") { Console.WriteLine(ClickPoint(args.Length > 1 ? args[1] : "", args.Length > 2 ? args[2] : "")); return 0; }
         if (mode == "activate") { Console.WriteLine(Activate(args.Length > 1 ? args[1] : "")); return 0; }
