@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light" />
+  <title>桌面仓库</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="stage" id="stage">
+    <section class="panel" id="panel" aria-label="桌面仓库面板">
+
+      <!-- 壁纸底图（canvas 模糊）与水体纹理层 -->
+      <canvas class="bg-canvas" id="bgCanvas" aria-hidden="true"></canvas>
+      <div class="bg-tint" aria-hidden="true"></div>
+      <div class="bg-caustic" aria-hidden="true"></div>
+      <div class="bg-ripples" aria-hidden="true"></div>
+      <div class="bg-noise" aria-hidden="true"></div>
+      <div class="bubbles" aria-hidden="true">
+        <span class="bubble b1"></span>
+        <span class="bubble b2"></span>
+        <span class="bubble b3"></span>
+        <span class="bubble b4"></span>
+        <span class="bubble b5"></span>
+        <span class="bubble b6"></span>
+        <span class="bubble b7"></span>
+      </div>
+
+      <!-- 顶栏 -->
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 48 48" width="30" height="30" role="img" aria-hidden="true">
+              <defs>
+                <linearGradient id="whaleBody" x1="10" y1="10" x2="38" y2="40" gradientUnits="userSpaceOnUse">
+                  <stop offset="0" stop-color="#5f96dd" />
+                  <stop offset="1" stop-color="#2c4f8f" />
+                </linearGradient>
+              </defs>
+              <circle cx="24" cy="24" r="22" fill="rgba(255,255,255,.55)" />
+              <path d="M10.5 26.2c-2.6-2.5-4.3-4.6-5.9-7.1 3.4.4 6 1.5 8.3 3.2" fill="#3563a8" />
+              <path d="M11.2 27.4c-1.4 2.9-2.2 5.4-2.4 8 3.1-1.1 5.6-2.9 7.7-5.5" fill="#2b5392" />
+              <ellipse cx="26.2" cy="26.4" rx="12.4" ry="9.2" fill="url(#whaleBody)" />
+              <path d="M17.4 30.8c2.3 3 5.3 4.4 9.1 4.4 4.3 0 8-1.9 10.4-5.1-3.5.7-6.2.2-8.7-1.6-2.6 1.5-6.4 2.3-10.8 2.3z" fill="#2a4d8b" opacity=".92" />
+              <path d="M20.2 19.6c1.3-1.8 3-3 5.2-3.7-1 1.7-1.4 3.2-1.4 4.8-1.5-.2-2.8-.6-3.8-1.1z" fill="#d8f1fb" opacity=".9" />
+              <circle cx="25.4" cy="25.1" r="1.55" fill="#f6fdff" />
+              <circle cx="25.8" cy="25.4" r=".72" fill="#203a63" />
+              <path d="M29.4 18.2c-.4-2.7.3-4.9 2.1-6.6.2 2.2 1 3.9 2.6 5.2" fill="none" stroke="#bdeff3" stroke-width="1.9" stroke-linecap="round" />
+              <circle cx="33.4" cy="9.9" r="1.5" fill="#d8f7fb" />
+              <circle cx="36.6" cy="13.1" r="1" fill="#d8f7fb" />
+            </svg>
+          </span>
+          <span class="brand-copy">
+            <span class="brand-title">桌面仓库</span>
+            <span class="brand-sub">桌面整理 · 随时呼出</span>
+          </span>
+        </div>
+
+        <div class="top-actions">
+          <label class="search" id="searchBox" for="searchInput">
+            <span class="search-icon" data-icon="search" aria-hidden="true"></span>
+            <input id="searchInput" class="search-input" type="text" autocomplete="off" spellcheck="false"
+                   placeholder="搜索桌面条目…" aria-label="搜索桌面条目" />
+            <button class="search-clear" id="searchClear" type="button" aria-label="清空搜索" hidden>
+              <span data-icon="close" aria-hidden="true"></span>
+            </button>
+            <kbd class="search-kbd" id="searchKbd" aria-hidden="true">/</kbd>
+          </label>
+          <button class="btn ghost" id="btnRollback" type="button" aria-label="打开回档中心" title="回档中心">
+            <span class="btn-ic" data-icon="history" aria-hidden="true"></span><span>回档</span>
+          </button>
+          <button class="btn ghost" id="btnSettings" type="button" aria-label="打开设置" title="设置">
+            <span class="btn-ic" data-icon="gear" aria-hidden="true"></span><span>设置</span>
+          </button>
+          <button class="btn icon-only close" id="btnClose" type="button" aria-label="收起面板" title="收起面板（Esc）">
+            <span data-icon="close" aria-hidden="true"></span>
+          </button>
+        </div>
+      </header>
+
+      <!-- 主体 -->
+      <div class="main">
+        <aside class="sidebar" id="sidebar" aria-label="分栏导航">
+          <nav class="nav" id="navBase" aria-label="基础分栏"></nav>
+          <div class="side-sep" aria-hidden="true"></div>
+          <div class="side-head">
+            <span>我的分组</span>
+            <button class="mini-btn" id="btnAddGroupTop" type="button" aria-label="新建分组" title="新建分组">
+              <span data-icon="plus" aria-hidden="true"></span>
+            </button>
+          </div>
+          <nav class="nav nav-groups" id="navGroups" aria-label="我的分组"></nav>
+          <button class="new-group" id="btnNewGroup" type="button">
+            <span data-icon="plus" aria-hidden="true"></span><span>新建分组</span>
+          </button>
+        </aside>
+
+        <section class="content" id="content" aria-label="分栏内容">
+          <div class="content-head">
+            <h2 class="section-title" id="sectionTitle">全部</h2>
+            <span class="section-hint" id="sectionHint"></span>
+            <span class="scan-state" id="scanState" aria-live="polite"></span>
+          </div>
+          <div class="grid-scroll" id="gridScroll">
+            <div class="grid" id="grid" role="listbox" aria-label="桌面条目" tabindex="0"></div>
+            <div class="state" id="state" hidden></div>
+          </div>
+        </section>
+      </div>
+
+      <!-- 底栏 -->
+      <footer class="statusbar">
+        <div class="status-left" id="statusCounts">
+          <span class="status-placeholder">正在读取桌面…</span>
+        </div>
+        <div class="status-right">
+          <button class="desktop-flag" id="desktopIconFlag" type="button" hidden>
+            <span data-icon="eye-off" aria-hidden="true"></span><span>桌面图标已隐藏</span>
+          </button>
+          <span class="hotkey-chip" id="hotkeyChip" title="呼出 / 收起面板"></span>
+          <span class="snap-chip" id="snapChip" title="最近一次备份快照"></span>
+        </div>
+      </footer>
+    </section>
+
+    <!-- 右下角 toast -->
+    <div class="toast-layer" id="toastLayer" aria-live="polite" aria-atomic="false"></div>
+
+    <!-- 弹窗容器（保留 #modalLayer：主进程的“面板外点击收起”脚本会识别它） -->
+    <div class="modal-host" id="modalLayer"></div>
+
+    <!-- 致命错误（脚本/桥接不可用） -->
+    <div class="fatal" id="fatal" hidden></div>
+  </div>
+
+  <div class="menu-layer" id="menuLayer" hidden></div>
+
+  <script src="mock.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

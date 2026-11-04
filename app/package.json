@@ -1,0 +1,9 @@
+{
+  "name": "desktop-vault",
+  "productName": "桌面仓库",
+  "version": "1.2.1",
+  "description": "桌面仓库 · 桌面分栏与支持运行应用、窗口预览和系统入口的 Dock",
+  "main": "main.js",
+  "private": true,
+  "author": "DSH"
+}

@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>桌面仓库 Dock</title>
+  <link rel="stylesheet" href="dock.css" />
+</head>
+<body class="hidden">
+  <div class="dock" id="dock" role="toolbar" aria-label="快速启动 Dock">
+    <div class="dock-sys">
+      <button class="sys-btn" id="btnPanel" type="button" title="应用与桌面文件 · Ctrl+Alt+Space" aria-label="应用与桌面文件"><img src="../../assets/tray.png" alt="" width="24" height="24" /></button>
+      <button class="sys-btn" id="btnStart" type="button" title="开始菜单" aria-label="开始菜单">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <rect x="3" y="3" width="8" height="8" rx="1.2" fill="#3f7fd0" />
+          <rect x="13" y="3" width="8" height="8" rx="1.2" fill="#4f93d8" />
+          <rect x="3" y="13" width="8" height="8" rx="1.2" fill="#4f93d8" />
+          <rect x="13" y="13" width="8" height="8" rx="1.2" fill="#3f7fd0" />
+        </svg>
+      </button>
+      <button class="sys-btn" data-action="search" type="button" title="Windows 搜索 · Win+S" aria-label="Windows 搜索">⌕</button>
+      <button class="sys-btn" data-action="task-view" type="button" title="任务视图 / 虚拟桌面 · Win+Tab" aria-label="任务视图"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="11" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M17 5h4v14h-4" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button>
+      <button class="sys-btn" id="btnFiles" type="button" title="文件资源管理器" aria-label="文件资源管理器">
+        <svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true">
+          <path d="M3 6.5A2.5 2.5 0 0 1 5.5 4h4l2 2.4h7A2.5 2.5 0 0 1 21 8.9v8.6A2.5 2.5 0 0 1 18.5 20h-13A2.5 2.5 0 0 1 3 17.5z" fill="#f0b64a" />
+          <path d="M3 9.2h18v8.3A2.5 2.5 0 0 1 18.5 20h-13A2.5 2.5 0 0 1 3 17.5z" fill="#ffd76e" />
+        </svg>
+      </button>
+    </div>
+    <div class="dock-sep" aria-hidden="true"></div>
+    <div class="dock-items" id="dockItems"></div>
+    <div class="dock-popover" id="windowList" role="menu" aria-label="窗口列表"></div>
+    <div class="dock-popover vol-panel" id="volumePanel" role="region" aria-label="系统控制">
+      <div class="control-head"><strong>系统控制</strong><button type="button" id="closeControl" class="control-icon" aria-label="关闭系统控制">×</button></div>
+      <div class="quick-grid">
+        <div class="quick-radio">
+          <button class="quick-tile" data-radio="wifi" type="button" aria-label="Wi-Fi 开关" aria-pressed="false" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9a14 14 0 0 1 18 0M6 12a9 9 0 0 1 12 0M9 15a4.5 4.5 0 0 1 6 0"/><circle cx="12" cy="18" r="1"/></svg><span>Wi-Fi</span><small id="wifiState">读取中…</small></button>
+          <button class="quick-details" data-setting="wifi" type="button" aria-label="Wi-Fi 网络设置" title="选择网络">›</button>
+        </div>
+        <div class="quick-radio">
+          <button class="quick-tile" data-radio="bluetooth" type="button" aria-label="蓝牙开关" aria-pressed="false" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10-5 4V3l5 4L7 17"/></svg><span>蓝牙</span><small id="bluetoothState">读取中…</small></button>
+          <button class="quick-details" data-setting="bluetooth" type="button" aria-label="蓝牙设备设置" title="连接设备">›</button>
+        </div>
+        <button class="quick-tile" data-setting="airplane" type="button" title="打开飞行模式设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 14 7-3V4a2 2 0 0 1 4 0v7l7 3v2l-7-1v5l2 1H8l2-1v-5l-7 1z"/></svg><span>飞行模式</span><small>设置 ↗</small></button>
+        <button class="quick-tile" data-setting="nightlight" type="button" title="打开夜间模式设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 15A8 8 0 0 1 9 5a8 8 0 1 0 10 10z"/></svg><span>夜间模式</span><small>设置 ↗</small></button>
+        <button class="quick-tile" data-setting="accessibility" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="4" r="2"/><path d="m4 8 8 2 8-2M12 10v5m0 0-5 6m5-6 5 6"/></svg><span>辅助功能</span><small>设置 ↗</small></button>
+        <button class="quick-tile" data-setting="project" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg><span>投影</span><small>连接显示器</small></button>
+      </div>
+      <div class="vol-row brightness-row">
+        <button class="control-icon" data-setting="display" type="button" aria-label="显示设置"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></svg></button>
+        <input class="vol-slider" id="brightnessSlider" aria-label="屏幕亮度" type="range" min="0" max="100" step="1" value="50" disabled />
+        <span class="vol-value" id="brightnessValue">—</span>
+      </div>
+      <div id="controlNotice" role="status" aria-live="polite"></div>
+      <div class="vol-row">
+        <button class="vol-mute" id="volMute" type="button" title="静音切换" aria-label="静音切换" aria-pressed="false">🔊</button>
+        <input class="vol-slider" id="volSlider" aria-label="系统音量" type="range" min="0" max="100" step="1" value="50" />
+        <span class="vol-value" id="volValue">50%</span>
+      </div>
+      <div class="control-footer"><button type="button" data-setting="battery" id="controlBattery">电源与电池 ↗</button><div><button type="button" data-setting="native" title="打开 Windows 原生快速设置">更多</button><button type="button" data-setting="settings" title="打开 Windows 设置">设置 ↗</button></div></div>
+    </div>
+    <div class="dock-sep" aria-hidden="true"></div>
+    <div class="dock-sys dock-right">
+      <button class="sys-btn" data-action="desktop" type="button" title="显示 / 恢复桌面 · Win+D" aria-label="显示桌面">▱</button>
+      <button class="sys-btn" id="btnSys" type="button" title="系统控制：音量 / 网络 / 蓝牙 / 显示" aria-label="系统控制">
+        <svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true">
+          <path d="M4 7h10M18 7h2M4 12h4M12 12h8M4 17h12M20 17h0" stroke="#3f6fae" stroke-width="1.7" stroke-linecap="round" />
+          <circle cx="16" cy="7" r="2.1" fill="#fff" stroke="#3f7fd0" stroke-width="1.6" />
+          <circle cx="9" cy="12" r="2.1" fill="#fff" stroke="#3f7fd0" stroke-width="1.6" />
+          <circle cx="17" cy="17" r="2.1" fill="#fff" stroke="#3f7fd0" stroke-width="1.6" />
+        </svg>
+      </button>
+      <button class="sys-btn" id="btnTray" type="button" title="系统托盘（隐藏的图标）" aria-label="系统托盘">
+        <svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true">
+          <rect x="3.2" y="4.2" width="17.6" height="15.6" rx="3.2" fill="none" stroke="#3f6fae" stroke-width="1.7" />
+          <circle cx="8" cy="9.6" r="1.4" fill="#3f6fae" />
+          <circle cx="12" cy="9.6" r="1.4" fill="#3f7fd0" />
+          <circle cx="16" cy="9.6" r="1.4" fill="#4f93d8" />
+          <path d="M7.2 14.8h9.6" stroke="#3f6fae" stroke-width="1.6" stroke-linecap="round" />
+        </svg>
+      </button>
+      <button class="sys-btn" id="btnVolume" type="button" title="音量" aria-label="音量">
+        <svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true">
+          <path d="M4 9.5h3.5L12 5.5v13L7.5 14.5H4z" fill="#3f7fd0" />
+          <path d="M15.5 8.5a5 5 0 0 1 0 7M17.8 6.2a8.2 8.2 0 0 1 0 11.6" stroke="#3f6fae" stroke-width="1.6" fill="none" stroke-linecap="round" />
+        </svg>
+      </button>
+      <div class="dock-battery" id="dockBattery" title="电池电量"></div>
+      <button class="dock-clock" id="dockClock" type="button" title="通知与日历 · 右键查看时间信息" aria-label="通知与日历"></button>
+      <button class="sys-btn" id="btnMenu" type="button" title="系统菜单" aria-label="系统菜单">
+        <img src="../../assets/tray.png" alt="" width="22" height="22" />
+      </button>
+    </div>
+  </div>
+  <div class="dock-status" id="dockStatus" role="status" aria-live="polite"></div>
+  <script src="dock.js"></script>
+</body>
+</html>
