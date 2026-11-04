@@ -1135,6 +1135,8 @@ public static class DesktopIcons
         private bool finished;
         private NATIVE_RECT homePosition;   // 弹层在屏幕内的正常位置，收尾时摆回去
         private bool hasHome;
+        private uint priorAppBarState;      // 调用前的 ABS_* 状态位（临时关掉自动隐藏用）
+        private bool hasAppBarState;
 
         public bool Opened
         {
@@ -1168,17 +1170,24 @@ public static class DesktopIcons
             if (!IsWindowVisible(tray))
             {
                 TrayWasHidden = true;
+                // 自动隐藏开着时，ShowWindow 之后任务栏可能停在「只露 2px」的收回位置，
+                // 这时候 UIA 树里没有溢出箭头（native-tray 也踩过同一个坑）。
+                priorAppBarState = GetAppBarState(tray);
+                hasAppBarState = true;
+                if ((priorAppBarState & 1u) != 0) SetAppBarState(tray, priorAppBarState & ~1u);
                 ShowWindow(tray, SwShowNoActivate);
                 CloakWindow(tray, true);
                 IntPtr notify = FindWindowEx(tray, IntPtr.Zero, TrayNotifyClass, null);
                 if (notify != IntPtr.Zero) CloakWindow(notify, true);
                 cloaked = true;
+                NATIVE_RECT dockedRect;
+                WaitTrayDocked(tray, 1500, out dockedRect);
             }
 
-            // 任务栏刚显示时 UIA 树要过几十毫秒才挂上按钮
+            // 任务栏刚显示时 UIA 树要过几十毫秒才挂上按钮（滑动动画期间更久）
             System.Windows.Automation.AutomationElement arrow = null;
             int waited = 0;
-            while (waited < 300)
+            while (waited < 900)
             {
                 arrow = FindOverflowButton(tray);
                 if (arrow != null) break;
@@ -1450,6 +1459,12 @@ public static class DesktopIcons
             if (t == IntPtr.Zero) return;
             // 先隐藏再解 cloak：反过来的话任务栏会闪现一帧
             if (TrayWasHidden && IsWindowVisible(t)) ShowWindow(t, SwHide);
+            // 显示任务栏时临时关掉的自动隐藏要还原，别把用户设置改了
+            if (hasAppBarState)
+            {
+                try { SetAppBarState(t, priorAppBarState); } catch { }
+                hasAppBarState = false;
+            }
             if (cloaked)
             {
                 CloakWindow(t, false);
@@ -2804,13 +2819,16 @@ public static class DesktopIcons
         var sw = Stopwatch.StartNew();
         NATIVE_RECT prev;
         bool havePrev = GetWindowRect(hwnd, out prev);
-        bool reshowed = false;
+        int nextReshow = 400;
         while (sw.ElapsedMilliseconds < budgetMs)
         {
             Pause(60);
             NATIVE_RECT cur;
             if (!GetWindowRect(hwnd, out cur)) continue;
-            bool docked = cur.Bottom >= screenH - 2 && cur.Top >= screenH - 200 && cur.Top >= 0;
+            int h = cur.Bottom - cur.Top;
+            // 必须真正贴住屏幕底边：自动隐藏的任务栏"只露 2px"时 Bottom=1670、Top=1598，
+            // 也满足 Bottom>=screenH，之前用宽松判断会把它当成已落定，点 y=1564 就落到桌面上。
+            bool docked = h >= 30 && Math.Abs(cur.Bottom - screenH) <= 2;
             bool same = havePrev
                 && cur.Left == prev.Left && cur.Top == prev.Top
                 && cur.Right == prev.Right && cur.Bottom == prev.Bottom;
@@ -2819,16 +2837,18 @@ public static class DesktopIcons
                 rect = cur;
                 return true;
             }
-            // 卡在半路（滑动动画停住 / shell 把任务栏又压下去了）：再叫它出来一次。
-            if (!reshowed && !docked && sw.ElapsedMilliseconds > 500)
+            // 卡在只露 2px / 滑动半路：重新压一次 autohide 位并再叫它出来（最多 4 次）。
+            if (!docked && sw.ElapsedMilliseconds >= nextReshow)
             {
                 try
                 {
+                    uint curState = GetAppBarState(hwnd);
+                    if ((curState & 1u) != 0) SetAppBarState(hwnd, curState & ~1u);
                     ShowWindowAsync(hwnd, SwShowNa);
                     SetForegroundWindow(hwnd);
                 }
                 catch { }
-                reshowed = true;
+                nextReshow += 500;
             }
             prev = cur;
             havePrev = true;
@@ -2871,6 +2891,39 @@ public static class DesktopIcons
         }
     }
 
+    /// <summary>
+    /// 任务栏的 UIA 只有在 shell 自己的浮层（搜索、开始菜单、右键菜单…）都收起来时才读得到。
+    /// 实测前台停着「搜索」（class=Windows.UI.Core.CoreWindow, title=搜索）时，
+    /// 任务栏哪怕可见，UIA 里也一个按钮都没有，native-tray open 会稳定报 NO_BUTTON。
+    /// 所以开弹层和读未读之前，先把这类 shell 浮层用 ESC 收掉（它们本来也是点别处就消失的）。
+    /// </summary>
+    private static bool DismissShellOverlay()
+    {
+        IntPtr fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero) return false;
+        var cls = new StringBuilder(256);
+        GetClassName(fg, cls, cls.Capacity);
+        string name = cls.ToString();
+        if (name.IndexOf("Windows.UI.", StringComparison.OrdinalIgnoreCase) < 0
+            && name.IndexOf("XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase) < 0
+            && name.IndexOf("TopLevelWindowForOverflowXamlIsland", StringComparison.OrdinalIgnoreCase) < 0)
+        {
+            return false;
+        }
+        // 弹层本身不归这里管（调用方有自己的 CloseFlyoutNow），别把它 ESC 掉。
+        IntPtr fly = FindTrayFlyout();
+        if (fly != IntPtr.Zero && fg == fly) return false;
+        for (int i = 0; i < 2; i++)
+        {
+            keybd_event(0x1B, 0, 0, UIntPtr.Zero);       // VK_ESCAPE
+            Pause(30);
+            keybd_event(0x1B, 0, 0x0002, UIntPtr.Zero);
+            Pause(150);
+            if (GetForegroundWindow() != fg) return true;
+        }
+        return false;
+    }
+
     /// <summary>native-tray open：让真任务栏显示并前台化，再真实鼠标点开「隐藏的图标」弹层。</summary>
     public static string NativeTray(string mode)
     {
@@ -2899,6 +2952,8 @@ public static class DesktopIcons
             // 上一次调用如果异常退出，弹层可能还停在可见状态；不清掉的话这一下会把弹层点「关」
             IntPtr stale = FindTrayFlyout();
             if (IsFlyoutVisible(stale)) { CloseFlyoutNow(stale, 500); Phase("stale", ph); }
+            // 搜索/开始菜单这类 shell 浮层开着时任务栏 UIA 是空的，先收掉再往下走。
+            if (DismissShellOverlay()) Phase("dismiss", ph);
             priorState = GetAppBarState(tray);
             // dock 模式下任务栏是「ABS_AUTOHIDE + SW_HIDE」。先清掉自动隐藏位，
             // 否则 shell 会在前台窗口变化后几百毫秒内把它重新藏起来。
@@ -2950,8 +3005,15 @@ public static class DesktopIcons
             // 任务栏从底部滑入的动画期间 GetWindowRect / UIA 矩形都在变，按途中坐标点会落空。
             // 先等窗口矩形连续两次（间隔 80ms）完全相同，最多等 800ms，再读箭头的 BoundingRectangle。
             NATIVE_RECT trayRect;
-            bool trayDocked = WaitTrayDocked(tray, 1500, out trayRect);
+            bool trayDocked = WaitTrayDocked(tray, 2200, out trayRect);
             Phase("stable", ph);
+            if (!trayDocked)
+            {
+                NativeTrayFailRestore(tray, fg, priorState, priorVisible, priorWork, hadWork);
+                return "{\"ok\":false,\"opened\":false,\"error\":\"NO_TRAY_DOCKED\",\"trayShown\":true"
+                    + ",\"trayRect\":\"" + Rect4(trayRect) + "\",\"ms\":" + sw.ElapsedMilliseconds
+                    + (nativeTrayDiag ? ",\"phases\":\"" + nativeTrayPhases + "\"" : "") + "}";
+            }
             System.Windows.Automation.AutomationElement arrow = null;
             waited = 0;
             while (waited < 500)
@@ -2992,7 +3054,7 @@ public static class DesktopIcons
                     // 第一击可能其实已经打开、只是轮询没赶上：先确认仍是关闭状态，绝不把已弹出的弹层再点关。
                     fly = FindTrayFlyout();
                     if (IsFlyoutVisible(fly)) { opened = true; break; }
-                    WaitTrayDocked(tray, 500, out trayRect);
+                    trayDocked = WaitTrayDocked(tray, 700, out trayRect);
                     try
                     {
                         var arrow2 = FindOverflowButton(tray);
@@ -3164,6 +3226,8 @@ public static class DesktopIcons
             return "{\"ok\":false,\"error\":\"NO_TRAY\",\"ms\":" + sw.ElapsedMilliseconds + "}";
 
         bool wasHidden = !IsWindowVisible(tray);
+        // 搜索框/开始菜单开着时任务栏 UIA 读不到按钮，会白白把任务栏请出来又藏回去（1~2 秒）。先收掉。
+        DismissShellOverlay();
         attentionFg = GetForegroundWindow();
         // 前台可能就是任务栏自己（上一轮 native-tray open 留下的）。此时代码收尾若「还焦点」给它，
         // FocusWindow 会对不可见窗口补 ShowWindow，把刚藏好的任务栏又显示出来（实测残留根因）。

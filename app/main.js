@@ -278,10 +278,16 @@ let trayFlyoutRect = null;
 let trayFlyoutOpen = false;
 let trayStateTimer = null;
 let nativeTraySession = null;
+let nativeTrayClosing = false;
 // open 正在跑（还没拿到会话）时也要挡住别的弹层操作，否则排队执行会把刚开好的弹层顶掉。
 let nativeTrayOpening = false;
 let attentionState = { at: 0, offUntil: 0, paths: [], failures: 0 };
-const ATTENTION_POLL_MS = 4000;
+// 读未读要先把任务栏请出来（隐藏状态下 UIA 树是空的），一次 0.3~2.3 秒。8 秒一轮是权衡：
+// 更密的话助手会被这条命令长期占住（托盘清单刷新、开原生弹层都要排队）。
+const ATTENTION_POLL_MS = 8000;
+// 读不到任务栏按钮（前台是全屏窗口）时退避这么久再试：那条命令要 1~2 秒，
+// 按 4 秒轮询会长期占着常驻助手，托盘清单刷新的命令只能排队。
+const ATTENTION_UNREADABLE_BACKOFF_MS = 10 * 1000;
 // 原生托盘/读未读这两件事都会让真任务栏短暂露出来；这段时间里“任务栏又出现了就重新藏起来”
 // 的自动纠错必须让路，否则我们刚请回来的任务栏会被自己一脚踹回去。
 let taskbarProbeBusy = false;
@@ -1223,17 +1229,20 @@ function startNativeTrayWatch() {
 }
 
 async function dismissNativeTraySession(reason) {
-  if (!nativeTraySession) return;
-  nativeTraySession = null;
+  if (!nativeTraySession || nativeTrayClosing) return;
+  nativeTrayClosing = true;
   trayFlyoutOpen = false;
   trayFlyoutRect = null;
   if (trayStateTimer) {
     clearInterval(trayStateTimer);
     trayStateTimer = null;
   }
+  // 关闭期间故意不清 nativeTraySession：读未读那条命令也会开关任务栏，两者同时动会互相踩
+  // （实测 close 之后任务栏又冒出来）。等 close 收工再清，pollAttention 自然被挡住。
   const res = await runDesktopIconsExe('native-tray', ['close'], 6000);
-  log('native tray closed:', reason, String(res.out || res.error || '').trim());
-  if (dockWin && !dockWin.isDestroyed()) {
+  nativeTraySession = null;
+  nativeTrayClosing = false;
+  log('native tray closed:', reason, String(res.out || res.error || '').trim());  if (dockWin && !dockWin.isDestroyed()) {
     dockLayoutKey = '';
     positionDock();
     // 不在这里 showDock()：光标可能早就离开底边了，让 watcher 按真实光标位置决定。
@@ -1254,6 +1263,12 @@ async function openNativeTray() {
   let res;
   let payload = null;
   try {
+    // 读未读（attention）那条命令也会把任务栏请出来再藏回去，而且要 1~2 秒。它还没收工时
+    // 就发 native-tray open，助手是串行的，等轮到我们时任务栏正处在它的中间状态里，
+    // 实测会稳定拿到 NO_BUTTON。先等它收工（上限 3 秒）。
+    for (let waited = 0; waited < 3000 && taskbarProbeBusy; waited += 80) {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    }
     // 实测「重启后的第一次」有约三分之一概率点不到任务栏的溢出箭头（那一刻任务栏刚被
     // ShowWindow 出来，Win11 的滑入动画会让箭头坐标还在变），第二次就稳。失败重试一次，
     // 比退回自绘面板要好——用户要的就是系统那个弹层。
@@ -1368,7 +1383,12 @@ async function pollAttention(force) {
   if (!payload || payload.ok === false) return;
   // 任务栏按钮一个都没读到时，说明这轮任务栏没被真正显示出来（全屏窗口占着前台），
   // 这不是“没有未读”，保持上一轮的红点，避免红点闪一下又消失。
-  if (Array.isArray(payload.buttons) && payload.buttons.length === 0 && !Array.isArray(payload.attentions)) return;
+  // 这种情况 helper 要把任务栏请出来再等一轮才放弃，单次 1~2 秒；所以退避 10 秒，
+  // 不然全屏办公时 helper 会被这条命令长期占住，拖慢托盘清单刷新。
+  if (payload.unreadable === true || (Array.isArray(payload.buttons) && payload.buttons.length === 0 && !Array.isArray(payload.attentions))) {
+    attentionState.offUntil = Date.now() + ATTENTION_UNREADABLE_BACKOFF_MS;
+    return;
+  }
   const entries = Array.isArray(payload.buttons) && payload.buttons.length
     ? payload.buttons.filter((button) => button && button.attention)
     : (Array.isArray(payload.attentions) ? payload.attentions : []);
