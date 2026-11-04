@@ -281,6 +281,9 @@ let nativeTraySession = null;
 let nativeTrayClosing = false;
 // open 正在跑（还没拿到会话）时也要挡住别的弹层操作，否则排队执行会把刚开好的弹层顶掉。
 let nativeTrayOpening = false;
+// 原生弹层开/关之后的一小段时间里，Windows 的任务栏/工作区还在阻尼动画中，
+// 这期间不要跑「任务栏被改回来了就重新隐藏」那段自愈，否则会和弹层互相拉扯。
+let taskbarSettleUntil = 0;
 let attentionState = { at: 0, offUntil: 0, paths: [], failures: 0 };
 // 读未读要先把任务栏请出来（隐藏状态下 UIA 树是空的），一次 0.3~2.3 秒。8 秒一轮是权衡：
 // 更密的话助手会被这条命令长期占住（托盘清单刷新、开原生弹层都要排队）。
@@ -900,9 +903,14 @@ async function applyTaskbarHidden(hidden, force) {
     log('taskbar toggle failed', result.error || result.out);
     return { ok: false, hidden: taskbarHidden, error: result.error || result.out };
   }
+  // 状态没变就不要动窗口：自动隐藏模式下 taskbar-query 会一直报 SHOWN，
+  // 自愈逻辑每 10 秒“重新隐藏”一次；每次都重排一遍的话 Dock 会跟着上下跳 48px。
+  const before = taskbarHidden;
   taskbarHidden = result.out === 'HIDDEN';
-  dockLayoutKey = '';
-  positionDock();
+  if (before !== taskbarHidden) {
+    dockLayoutKey = '';
+    positionDock();
+  }
   log(`taskbar -> ${result.out}`);
   updateTrayMenu();
   return { ok: true, hidden: taskbarHidden };
@@ -938,6 +946,12 @@ function dockDisplay() {
 
 function positionDock() {
   if (!dockWin || dockWin.isDestroyed()) return;
+  // 原生弹层全程在动任务栏和工作区，这期间窗口位置一律不动：跟着算会把 Dock
+  // 推上推下（任务栏出现时工作区矮 48px），用户看到的就是“整条 Dock 上下跳”。
+  if (nativeTrayOpening || nativeTraySession) {
+    dockLayoutKey = '';
+    return;
+  }
   const bounds = dockBounds(dockDisplay(), dockItems.length, settings.dockIconSize, taskbarHidden);
   // dockBounds 的 460 是“画布上限”，实际窗口高度由 dockWinHeight 决定（底边不动）。
   if (bounds.height !== dockWinHeight) {
@@ -969,7 +983,7 @@ async function pollTaskWindows() {
     const list = JSON.parse(result.out);
     if (!Array.isArray(list)) return;
     taskWindows = list;
-    if (!SAFE_MODE && settings.dockReplaceTaskbar && !trayFlyoutOpen && !taskbarProbeBusy && Date.now() - lastTaskbarCheckAt > 10000) {
+    if (!SAFE_MODE && settings.dockReplaceTaskbar && !trayFlyoutOpen && !taskbarProbeBusy && !nativeTrayOpening && !nativeTraySession && Date.now() > taskbarSettleUntil && Date.now() - lastTaskbarCheckAt > 10000) {
       lastTaskbarCheckAt = Date.now();
       const taskbar = await runDesktopIconsExe('taskbar-query', [], 2000);
       if (taskbar.ok && taskbar.out === 'SHOWN') await setTaskbarHidden(true, true);
@@ -1242,6 +1256,7 @@ async function dismissNativeTraySession(reason) {
   const res = await runDesktopIconsExe('native-tray', ['close'], 6000);
   nativeTraySession = null;
   nativeTrayClosing = false;
+  taskbarSettleUntil = Date.now() + 2500;
   log('native tray closed:', reason, String(res.out || res.error || '').trim());  if (dockWin && !dockWin.isDestroyed()) {
     dockLayoutKey = '';
     positionDock();
@@ -1284,6 +1299,8 @@ async function openNativeTray() {
     }
   } finally {
     nativeTrayOpening = false;
+    // 失败时任务栏可能停在中间状态，先把自愈压住 2.5 秒，别让两边互相拉扯。
+    taskbarSettleUntil = Date.now() + 2500;
   }
   if (!res.ok || !payload || payload.ok !== true) {
     const error = (payload && payload.error) || res.error || String(res.out || '').trim() || 'unknown';
