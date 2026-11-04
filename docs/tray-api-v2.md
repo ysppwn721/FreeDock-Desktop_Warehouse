@@ -1,0 +1,102 @@
+# 托盘接口 v2（DesktopIcons.exe）
+
+> 本文件是 app/tools/DesktopIcons.cs（C# 助手）、app/main.js（主进程）、app/renderer/dock.js（Dock 渲染）
+> 三方共用的接口契约。改动任一侧都必须先改本文件。
+
+## 背景事实（已在本机 Win11 26200 / 150% 实测，勿再推翻）
+
+1. Win11 22H2+ 没有 Win32 托盘工具栏：`Shell_TrayWnd\TrayNotifyWnd\SysPager\ToolbarWindow32`
+   不存在（`tray-probe` 打印 `SysPager=0 Toolbar=0`）。旧的 `TrayClickDirect()`（读
+   TBBUTTON/NOTIFYICONDATA）永远匹配不到，是死代码。
+2. 真实托盘图标的唯一权威来源是「隐藏的图标」溢出弹层（窗口类 `TopLevelWindowForOverflowXamlIsland`）：
+   每个图标是一个 Button，`AutomationId=NotifyItemIcon`、`ClassName=SystemTray.NormalButton`，
+   全部带 InvokePattern；60x59 网格、5 列，name 就是系统 tooltip（可能为空）。
+   实测数量在 16~19 之间浮动，取决于当时有哪些程序驻留托盘。
+3. 弹层关闭时**没有任何可枚举的内容**（UIA 树只有根 Pane），所以只能真的打开它。
+   任务栏隐藏时（Dock 模式）UIA 里也找不到「显示隐藏的图标」按钮。解决办法：
+   `ShowWindow(Shell_TrayWnd, SW_SHOWNOACTIVATE)` + `DwmSetWindowAttribute(DWMWA_CLOAK=13, TRUE)`
+   隐身（不渲染、不闪屏），操作完再 `ShowWindow(SW_HIDE)` 还原。
+4. 弹层被挪到屏幕外（-30000,-30000）后 UIA `InvokePattern.Invoke()` 仍有效，但**绝不能在那种位置做坐标点击**
+   （光标会被钳到屏幕边缘，点到别的东西——这就是老版本“点托盘图标却打开了别的程序”的根因）。
+   PostMessage 到托盘图标窗口也不行：Invoke 才是这些 WinUI 按钮认的路径。
+5. 注册表 `HKCU\Control Panel\NotifyIconSettings` 有 50+ 条，包含 explorer 的 3 条系统条目和
+   `IsPromoted=1`（被提升到任务栏可见区）的条目，**与弹层不是一回事**，只能当兜底/命名参考。
+6. 每次 spawn 一个新进程约 79ms（实测 10×task-windows=791ms）。因此所有高频调用必须走 `serve` 常驻进程。
+7. 弹层里可能有「幽灵格」：Button 存在、UIA 有 rect，但界面不画（截图里那格和相邻格像素完全相同）。
+   当前策略：C# 原样上报（`n=""`），主进程把「没有名字且图标与前面某项逐字节相同」的那条丢掉。
+8. 弹层打开后按钮数还会长：Invoke 溢出箭头后要轮询到「连续两次采样按钮数相同」再按序号取，
+   否则会出现 `index 7 NOTFOUND` 这种随机失败。
+
+## CLI 契约
+
+所有子命令都往 stdout 写**一行 JSON**（语义化错误也走 JSON），退出码 0；只有参数错误才非 0。
+字符串统一 UTF-8，不做 ANSI 转码。
+
+### 1. `tray-list [--diag] [-reg]`
+
+```
+{"ok":true,"ms":412,"src":"flyout","items":[
+  {"i":0,"n":"微信","t":"微信","x":25,"y":25,"w":60,"h":60,"icon":"data:image/png;base64,..."}, ...
+]}
+```
+
+* `ok` / `ms`（本命令耗时）/ `src`：`flyout`（首选）或 `registry`（弹层开不出来时的兜底）
+* `i`：序号，弹层内行优先顺序，0 起。**只在最近一次 `tray-list` 之后有效**
+* `n`：清洗过的展示名（只取第一行、折叠连续空白、去首尾空格），**可以为空字符串**
+* `t`：原始 UIA name（保真，可含 `\r\n`），主进程按名字匹配用
+* `x,y,w,h`：图标在**弹层客户区**内的坐标（不是屏幕坐标），仅用于诊断/核对
+* `icon`：48px PNG data URI，透明背景；取不到时是空字符串 `""`
+* `--diag`：JSON 之后再输出一行 `DIAG drop=... raw=... wr=... shot=...ms`（诊断，不是契约的一部分，
+  主进程解析时只看第一行 JSON）
+* `-reg`：跳过弹层，只用注册表（`src:"registry"`，`x/y/w/h` 全 0，名字来自 InitialTooltip 或 exe 名）
+* 无论成功失败，**退出前必须把任务栏恢复成调用前的可见性状态，并关闭弹层**
+
+### 2. `tray-click <index|name> [--dry] [--diag]`
+
+* `index`：纯数字 → 按序号取按钮（序号来自最近一次 `tray-list`）
+* 否则按名字匹配（`TrayNameMatches`：去空白、去省略号、前缀冒号、中英双语）
+* `--dry`：只匹配不点击，`how` 返回 `WOULD_INVOKE`（回归测试用）
+* 输出：`{"ok":true,"how":"INVOKED","ms":430,"i":4}`
+  `how` ∈ `INVOKED`（UIA Invoke，正常路径）/ `CLICKED`（弹层可见时的坐标点击兜底）/
+  `NOTFOUND`（没有这个按钮）/ `WOULD_INVOKE`（--dry）
+* 找不到时：`{"ok":false,"how":"NOTFOUND","ms":337}`
+* 目标耗时：命中名字 ≈250~600ms，按序号 ≈300~600ms
+
+### 3. `serve`（常驻进程）
+
+* 逐行读 stdin（UTF-8），每行按 shell 规则切分成 argv（支持双引号包裹带空格的路径），
+  等价于执行一次 CLI 子命令；把该子命令本来要输出到 stdout 的**全部内容**打印出来，
+  然后打印一行哨兵 `__DSH_END__` 并 flush。
+* 错误也要先输出错误文本再输出哨兵，**绝不因为单条命令失败退出**。
+* stdin 关闭（EOF）时退出。`watchdog`、`serve` 自身不允许在 serve 里递归执行。
+* 内层命令的输出通过 `Console.SetOut` 重定向到内存收集，不能被外层污染。
+* 进程内会缓存「上次成功的图标」（按 name 索引）与注册表条目，供图标回退链使用。
+
+### 4. 其它命令保持不变
+
+`windows <exe>`、`toggle-window <hwnd>`、`activate <exe>`、`focus <hwnd>`、`task-windows`、
+`taskbar-query`、`taskbar-hide`、`taskbar-show`、`workarea-query`、`anchor-dock ...`、
+`media ...`、`volume-*`、`battery`、`dock-state`、`tray-state`、`tray-popup`（返回 `OK,l,t,w,h`）、
+`hide`、`show`、`query`、`watchdog`、`system-action ...`、`start-menu`、`move`、`click`、
+`tray-probe`、`debug`。
+
+## main.js 侧约定
+
+* `collectTrayItems()` 调 `runDesktopIconsExe('tray-list', [], 12000)`，**不做按 exe 去重、不用
+  NOISE_NAME 过滤** electron/explorer/nvcontainer（弹层里本来就没有 explorer 的系统条目；
+  electron 应用是真实图标，例如 `桌面仓库`、`Better DSH Pet`、`DeepSeek Harness`）。
+* 唯一的过滤是幽灵格：`!t.trim() && icon && 与前面某项 icon 逐字节相同` → 丢弃。
+* 缓存 `trayListCache = {at, items}`，TTL 60s（`TRAYS_LIST_TTL`）；面板打开时先用缓存立即渲染，
+  再后台 `force` 刷新一次。
+* 渲染层拿到 `{ i, n, t, label, icon, exe, x, y, w, h }`，`label` 是 ≤14 字的短标签
+  （`trayItemLabel()`：虚拟机 / NVIDIA / QQ / 微信 特判，其它取首个分隔符前的 14 字，重名加序号）。
+  点击调用 `api.trayClick(item.i, item.n)`。
+* `dock:tray-click (first, second, third)` 的取值规则：
+  * 第一个参数是纯数字 → 序号模式（新协议 `trayClick(i, n)`）
+  * 否则按名字（旧协议 `trayClick(name, exe)` 仍兼容）
+  * `ref = (名字为空或是自动生成的「图标 N」) ? 序号 : 名字` —— **有名字就按名字点**，
+    这样即使序号因为托盘内容变化而偏移也不会点错；无名图标才退回序号
+  * 成功 → 若缓存条目带 exe 且存在：`/tray/i.test(basename)` 的直接告诉用户“只能通过系统托盘打开”，
+    其余尝试 `activate`（`ACTIVATED` 也算成功）
+* `restoreFromTrayIfHidden()` 先用 `findTrayNameForItem()` 判断这个应用**到底有没有托盘图标**，
+  没有就跳过托盘恢复（老版本在这里白等 3 秒 `NOTRAY`）；有则用解析出的托盘名 `tray-click`。

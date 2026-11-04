@@ -16,7 +16,7 @@ const {
 } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
-const { execFile, execFileSync } = require('node:child_process');
+const { execFile, execFileSync, spawn } = require('node:child_process');
 
 const ROOT = path.join(__dirname, '..');
 const INTEGRATION_TEST = process.argv.includes('--integration-test');
@@ -26,6 +26,17 @@ const STATE_ROOT = INTEGRATION_TEST && TEST_STATE_ARG ? path.resolve(TEST_STATE_
 if (INTEGRATION_TEST) {
   fs.mkdirSync(path.join(STATE_ROOT, 'electron-profile'), { recursive: true });
   app.setPath('userData', path.join(STATE_ROOT, 'electron-profile'));
+}
+// 诊断开关：DOCK_DEBUG_PORT 环境变量或命令行 --debug-port=9222 才开远程调试端口
+// （默认关闭，启动脚本里没有这个参数）。打开后可以用 CDP 连到「用户正在用的」这个
+// 实例量帧时间、托盘面板、regions 次数，不必再起第二个实例（第二个实例会和真身
+// 抢任务栏与托盘弹层）。
+//   $env:DOCK_DEBUG_PORT=9222; 启动.vbs
+//   或者用 WMI 启动时在命令行加 --debug-port=9222（WMI 不继承当前 shell 的环境变量）
+const DEBUG_PORT_ARG = process.argv.find((arg) => arg.startsWith('--debug-port='));
+const DEBUG_PORT = (DEBUG_PORT_ARG && DEBUG_PORT_ARG.split('=')[1]) || process.env.DOCK_DEBUG_PORT || '';
+if (DEBUG_PORT) {
+  app.commandLine.appendSwitch('remote-debugging-port', String(DEBUG_PORT));
 }
 const DATA_DIR = path.join(STATE_ROOT, 'data');
 const BACKUPS_DIR = path.join(STATE_ROOT, 'backups');
@@ -98,8 +109,48 @@ for (const dir of [DATA_DIR, BACKUPS_DIR, LOGS_DIR, TMP_DIR]) {
   try { fs.mkdirSync(dir, { recursive: true }); } catch (_) { /* ignore */ }
 }
 
+// 主进程里 fs.appendFileSync 会阻塞事件循环：Dock 交互期间日志和光标轮询撞在一起
+// 就是一次可感知的微卡。改成内存缓冲 + 异步批量落盘（退出时同步 flush）。
+let logQueue = [];
+let logFlushTimer = null;
+
+// 性能计数器：DOCK_PROFILE=1 或命令行 --profile-dock 时每 10 秒打一行，用来量化
+// “主进程侧”的开销（helper 进程 spawn 次数 / 条目推送次数 / moveTop 次数 / 区域消息次数）。
+// 命令行开关是给 WMI 启动路径用的：WMI 创建的进程不继承当前 shell 的环境变量。
+const DOCK_PROFILE = process.env.DOCK_PROFILE === '1' || process.argv.includes('--profile-dock');
+const perfCount = { spawn: 0, oneShot: 0, items: 0, raise: 0, regions: 0, taskPoll: 0, tick: 0 };
+if (DOCK_PROFILE) {
+  setInterval(() => {
+    logLine(`[perf 10s] helperSpawn=${perfCount.spawn} oneShot=${perfCount.oneShot} items=${perfCount.items} moveTop=${perfCount.raise} regions=${perfCount.regions} taskPoll=${perfCount.taskPoll} tick=${perfCount.tick}`);
+    perfCount.spawn = 0; perfCount.oneShot = 0; perfCount.items = 0;
+    perfCount.raise = 0; perfCount.regions = 0; perfCount.taskPoll = 0; perfCount.tick = 0;
+  }, 10000).unref();
+}
+
+function logFlush() {
+  logFlushTimer = null;
+  if (!logQueue.length) return;
+  const text = logQueue.join('');
+  logQueue = [];
+  try { fs.appendFile(path.join(LOGS_DIR, 'main.log'), text, () => {}); } catch (_) { /* ignore */ }
+}
+
 function logLine(line) {
-  try { fs.appendFileSync(path.join(LOGS_DIR, 'main.log'), line + '\n'); } catch (_) { /* ignore */ }
+  logQueue.push(line + '\n');
+  if (logQueue.length > 400) {
+    if (logFlushTimer) { clearTimeout(logFlushTimer); logFlushTimer = null; }
+    logFlush();
+    return;
+  }
+  if (!logFlushTimer) logFlushTimer = setTimeout(logFlush, 300);
+}
+
+function flushLogSync() {
+  if (logFlushTimer) { clearTimeout(logFlushTimer); logFlushTimer = null; }
+  const text = logQueue.join('');
+  logQueue = [];
+  if (!text) return;
+  try { fs.appendFileSync(path.join(LOGS_DIR, 'main.log'), text); } catch (_) { /* ignore */ }
 }
 
 function log(...args) {
@@ -169,7 +220,9 @@ let blurTimer = null;
 let dockWin = null;
 let dockVisible = false;
 let dockLiveDisplayId = null;
-// 托盘列表要唤起一次系统弹层（约 2.7 秒），短期内复用结果，避免每次打开面板都等
+// 托盘清单来自系统「隐藏的图标」弹层，枚举一次要真的把弹层打开再关掉。
+// 助手改常驻后单次只需百毫秒级，但弹层会闪一下，所以仍然给 60s 缓存。
+const TRAYS_LIST_TTL = 60 * 1000;
 let trayListCache = { at: 0, items: [] };
 // 自绘托盘面板读取列表时要短暂唤起系统托盘弹层，弹层会抢走焦点。
 // 这段时间里不要因为丢焦/光标判断把 Dock 收起来，否则面板一闪就没。
@@ -207,6 +260,7 @@ let dockHideTimer = null;
 let dockHoverTimer = null;
 let dockPopoverOpen = false;
 let popoverAwaySince = 0;
+let dockRaiseAt = 0;
 let dockMenuOpen = false;
 let dockBlurArmed = false;
 let dockBlurBound = false;
@@ -561,18 +615,251 @@ function panelSize() {
 }
 
 // 原生小工具：任务栏显隐（比每次起 PowerShell 快得多）
-function runDesktopIconsExe(mode, args, timeoutMs) {
+//
+// 每次 spawn 一个 .NET 进程要 ~79ms（进程创建 + CLR 启动 + JIT）。Dock 的
+// 高频调用（task-windows 每 1.2s、taskbar/workarea 每 10s、每次点击的
+// windows/toggle-window）原先全部按次启动，光进程开销就占掉单核 5%~8%，
+// 系统整体观感就是“卡”。这里改成常驻 serve 进程（stdin 逐行命令，
+// stdout 以 __DSH_END__ 分帧），单次往返 1~3ms；serve 不可用时自动退回一次性 spawn。
+const HELPER_END = '__DSH_END__';
+const HELPER_LINE_LIMIT = 60000;
+// 「切换」语义的命令不能重跑：跑两遍等于点两下（窗口又关上了 / 托盘菜单又收了）。
+const HELPER_NO_RETRY = new Set(['toggle-window', 'tray-click']);
+let helperProc = null;
+let helperBuf = '';
+let helperQueue = [];
+// 一次只让一条命令在飞：helper 是单线程按行处理的，如果同时塞三条进去，
+// 后面两条会在自己还没被处理时就开始计时（实测 taskbar-hide 要 2.7s，
+// 后面排队的 taskbar-query 只有 2s 预算 → 误判超时、连带把整批请求都判失败）。
+// 所以超时只统计“真正在等我这条回复”的时间。
+let helperInFlight = null;
+let helperStartAt = 0;
+let helperBootFailures = 0;
+let helperDisabledUntil = 0;
+// 只有确认过“这个 exe 支持 serve”才走常驻进程。旧版 exe 不认识 serve，
+// spawn 出来立刻退出，绝不能让它把每条命令都拖进超时。
+let helperVerified = false;
+let helperProbePromise = null;
+
+function helperAlive() {
+  return !!(helperProc && helperProc.exitCode === null && !helperProc.killed);
+}
+
+function helperQuoteArg(value) {
+  const text = value == null ? '' : String(value);
+  if (!text) return '""';
+  if (!/[\s"]/.test(text)) return text;
+  return '"' + text.replace(/"/g, '\\"') + '"';
+}
+
+function helperSettle(errorText, out) {
+  const entry = helperInFlight;
+  helperInFlight = null;
+  if (entry) {
+    clearTimeout(entry.timer);
+    const text = String(out == null ? '' : out).trim();
+    const ms = Date.now() - entry.startedAt;
+    if (ms > 500) log(`native helper slow: ${entry.mode} ${ms}ms`);
+    if (errorText) entry.resolve({ ok: false, error: errorText, out: text });
+    else entry.resolve({ ok: true, out: text });
+  }
+  if (!errorText) helperPump();
+}
+
+function helperFailAll(errorText, retry) {
+  const entries = [];
+  if (helperInFlight) {
+    entries.push(helperInFlight);
+    helperInFlight = null;
+  }
+  entries.push(...helperQueue.splice(0));
+  for (const entry of entries) {
+    clearTimeout(entry.timer);
+    entry.resolve({ ok: false, error: errorText, out: '', retry: !!retry });
+  }
+}
+
+// 把队头那条真正写进 stdin，并从这一刻开始算超时。
+function helperPump() {
+  if (helperInFlight) return;
+  const entry = helperQueue.shift();
+  if (!entry) return;
+  const proc = helperProc;
+  if (!proc || proc.exitCode !== null || proc.killed) {
+    helperQueue.unshift(entry);
+    helperFailAll('helper not running', true);
+    return;
+  }
+  helperInFlight = entry;
+  entry.startedAt = Date.now();
+  entry.timer = setTimeout(() => {
+    if (helperInFlight !== entry) return;
+    helperInFlight = null;
+    clearTimeout(entry.timer);
+    entry.resolve({ ok: false, error: `helper timeout: ${entry.mode}`, out: '', retry: true });
+    // 卡住的进程不能再用：重启，排队的请求退回一次性 spawn
+    helperStop(`timeout: ${entry.mode}`);
+  }, entry.timeoutMs);
+  try {
+    proc.stdin.write(entry.line + '\n');
+  } catch (error) {
+    clearTimeout(entry.timer);
+    helperInFlight = null;
+    entry.resolve({ ok: false, error: `helper write failed: ${error.message}`, out: '', retry: true });
+    helperStop(`write failed: ${error.message}`);
+  }
+}
+
+function helperStop(reason) {
+  const proc = helperProc;
+  helperProc = null;
+  helperBuf = '';
+  helperVerified = false;
+  if (reason) log('native helper stopped:', reason);
+  // 正在飞和排队中的请求都退回一次性 spawn（退出过程中不要再起新进程）。
+  // 注意这一步必须无条件执行：进程可能是被别处停掉的，队列里还压着没人叫醒的请求。
+  helperFailAll(`helper stopped: ${reason || 'restart'}`, !quitting);
+  if (!proc) return;
+  try { proc.stdin.end(); } catch (_) { /* ignore */ }
+  try { proc.kill(); } catch (_) { /* ignore */ }
+}
+
+function helperStart() {
+  if (helperAlive()) return true;
+  if (!fs.existsSync(DESKTOP_ICONS_EXE)) return false;
+  if (Date.now() < helperDisabledUntil) return false;
+  helperStartAt = Date.now();
+  let proc;
+  try {
+    perfCount.spawn += 1;
+    proc = spawn(DESKTOP_ICONS_EXE, ['serve'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  } catch (error) {
+    log('native helper spawn failed', error.message);
+    return false;
+  }
+  helperProc = proc;
+  helperBuf = '';
+  // 上一代进程可能还有请求悬着（被 kill 但 exit 事件还没到）：先让它们退回一次性 spawn
+  if (helperInFlight) helperFailAll('helper restarting', true);
+  helperInFlight = null;
+  helperVerified = false;
+  helperStartAt = Date.now();
+  log('native helper spawned', proc.pid);
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', (chunk) => {
+    if (proc !== helperProc) return;
+    helperBuf += chunk;
+    for (;;) {
+      const at = helperBuf.indexOf(HELPER_END);
+      if (at < 0) break;
+      const payload = helperBuf.slice(0, at).replace(/\r?\n$/, '');
+      helperBuf = helperBuf.slice(at + HELPER_END.length).replace(/^\r?\n/, '');
+      helperBootFailures = 0;
+      helperSettle(null, payload);
+    }
+    // 防御：协议错位时不要无限吃内存
+    if (helperBuf.length > 8 * 1024 * 1024) helperBuf = '';
+  });
+  proc.stderr.setEncoding('utf8');
+  proc.stderr.on('data', (chunk) => {
+    const text = String(chunk || '').trim();
+    if (text) log('native helper stderr:', text.slice(0, 300));
+  });
+  proc.on('error', (error) => {
+    log('native helper error', error.message);
+    if (proc !== helperProc) return;
+    helperProc = null;
+    helperBuf = '';
+    helperVerified = false;
+    helperFailAll(error.message, true);
+  });
+  proc.on('exit', (code) => {
+    if (proc !== helperProc) return;
+    helperProc = null;
+    helperBuf = '';
+    helperVerified = false;
+    helperFailAll(`helper exited (${code})`, !quitting);
+    // 旧版 exe 不认识 serve 会立刻退出：连续两次就别再试，5 分钟后再说。
+    if (Date.now() - helperStartAt < 500) {
+      helperBootFailures += 1;
+      if (helperBootFailures >= 2) {
+        helperDisabledUntil = Date.now() + 5 * 60 * 1000;
+        log('native helper serve unavailable, using one-shot spawns');
+      }
+    } else {
+      helperBootFailures = 0;
+    }
+  });
+  return true;
+}
+
+function helperRoundTrip(mode, args, timeoutMs) {
+  return new Promise((resolve) => {
+    if (!helperStart()) return resolve(null);
+    const argv = [mode].concat(Array.isArray(args) ? args : []);
+    const line = argv.map(helperQuoteArg).join(' ');
+    if (line.length > HELPER_LINE_LIMIT) return resolve(null);
+    helperQueue.push({ mode, line, timeoutMs: timeoutMs || 15000, timer: null, startedAt: 0, resolve });
+    helperPump();
+  });
+}
+
+function runDesktopIconsExeOnce(mode, args, timeoutMs) {
   return new Promise((resolve) => {
     if (!fs.existsSync(DESKTOP_ICONS_EXE)) {
       return resolve({ ok: false, error: '缺少 DesktopIcons.exe' });
     }
+    perfCount.oneShot += 1;
     const argv = [mode].concat(Array.isArray(args) ? args : []);
-    execFile(DESKTOP_ICONS_EXE, argv, { windowsHide: true, timeout: timeoutMs || 15000 }, (err, stdout) => {
-      const out = String(stdout || '').trim();
-      if (err) return resolve({ ok: false, error: err.message, out });
-      resolve({ ok: true, out });
-    });
+    execFile(DESKTOP_ICONS_EXE, argv,
+      { windowsHide: true, timeout: timeoutMs || 15000, maxBuffer: 32 * 1024 * 1024 },
+      (err, stdout) => {
+        const out = String(stdout || '').trim();
+        if (err) return resolve({ ok: false, error: err.message, out });
+        resolve({ ok: true, out });
+      });
   });
+}
+
+/**
+ * 确认常驻助手可用。首次调用才探活；探活失败就长期退回一次性 spawn。
+ * 探活用只读的 tray-state（旧版 exe 也有这条），它不会改动桌面状态。
+ */
+function ensureHelper() {
+  if (Date.now() < helperDisabledUntil) return Promise.resolve(false);
+  if (!helperAlive() && !helperStart()) return Promise.resolve(false);
+  if (helperVerified) return Promise.resolve(true);
+  if (!helperProbePromise) {
+    helperProbePromise = (async () => {
+      const probe = await helperRoundTrip('tray-state', [], 900);
+      if (probe && probe.ok) {
+        helperVerified = true;
+        return true;
+      }
+      helperStop(`serve probe failed: ${(probe && (probe.error || probe.out)) || 'no output'}`);
+      helperDisabledUntil = Date.now() + 30 * 60 * 1000;
+      log('native helper serve unavailable, using one-shot spawns');
+      return false;
+    })().finally(() => { helperProbePromise = null; });
+  }
+  return helperProbePromise;
+}
+
+async function runDesktopIconsExe(mode, args, timeoutMs) {
+  if (await ensureHelper()) {
+    const viaHelper = await helperRoundTrip(mode, args, timeoutMs);
+    if (viaHelper) {
+      // 常驻助手这一趟没成功（超时/退出/写失败）就用一次性进程再兜一次：
+      // 单次进程创建 ~80ms，比“让调用方拿到一个假的失败”划算得多。
+      // 例外是「切换」语义的命令，跑两遍等于点两下，宁可如实报错。
+      if (!viaHelper.ok && viaHelper.retry && !HELPER_NO_RETRY.has(mode)) {
+        log('native helper fell back to one-shot:', mode, viaHelper.error || '');
+      } else {
+        return viaHelper;
+      }
+    }
+  }
+  return runDesktopIconsExeOnce(mode, args, timeoutMs);
 }
 
 function setTaskbarHidden(hidden, force) {
@@ -600,6 +887,11 @@ async function applyTaskbarHidden(hidden, force) {
 // ---------------------------------------------------------------- Dock（替代任务栏）
 
 const DOCK_HEIGHT = 460;
+// Dock 窗口不是一个常驻 460px 的玻璃板：收起时只留“Dock 条 + 提示/放大余量”，
+// 弹层打开才长高。整块 1431×460 的透明置顶窗口每帧都要合成，砍掉 3/4 面积
+// 对桌面流畅度是实打实的收益。
+let dockWinHeight = DOCK_HEIGHT;
+let dockBarHeight = 98;
 
 function dockDisplay() {
   const displays = screen.getAllDisplays();
@@ -623,6 +915,11 @@ function dockDisplay() {
 function positionDock() {
   if (!dockWin || dockWin.isDestroyed()) return;
   const bounds = dockBounds(dockDisplay(), dockItems.length, settings.dockIconSize, taskbarHidden);
+  // dockBounds 的 460 是“画布上限”，实际窗口高度由 dockWinHeight 决定（底边不动）。
+  if (bounds.height !== dockWinHeight) {
+    bounds.y += bounds.height - dockWinHeight;
+    bounds.height = dockWinHeight;
+  }
   const key = JSON.stringify(bounds);
   if (key === dockLayoutKey) return;
   dockLayoutKey = key;
@@ -641,6 +938,7 @@ function positionDock() {
 async function pollTaskWindows() {
   if (taskPollBusy || quitting) return;
   taskPollBusy = true;
+  perfCount.taskPoll += 1;
   try {
     const result = await runDesktopIconsExe('task-windows', [], 4000);
     if (!result.ok) return;
@@ -670,15 +968,32 @@ async function pollTaskWindows() {
   finally { taskPollBusy = false; }
 }
 
+/**
+ * 任务栏窗口轮询：可见时才用 1s（点 Dock 后反应更快），
+ * Dock 收起且无人交互时退到 2.6s，避免空闲时每秒都去枚举窗口。
+ */
+function scheduleTaskPoll(delay) {
+  clearTimeout(taskPollTimer);
+  taskPollTimer = setTimeout(async () => {
+    taskPollTimer = null;
+    if (quitting) return;
+    await pollTaskWindows();
+    const busy = dockVisible || dockPopoverOpen || dockMenuOpen || trayFlyoutOpen;
+    scheduleTaskPoll(busy ? 1000 : 2600);
+  }, delay == null ? 1200 : delay);
+}
+
 function createDockWindow() {
   if (dockWin && !dockWin.isDestroyed()) return;
   const area = dockDisplay().bounds;
   const width = Math.min(1000, area.width - 40);
+  const height = dockCollapsedHeight();
+  dockWinHeight = height;
   dockWin = new BrowserWindow({
     width,
-    height: DOCK_HEIGHT,
+    height,
     x: area.x + Math.round((area.width - width) / 2),
-    y: area.y + area.height - DOCK_HEIGHT,
+    y: area.y + area.height - height,
     show: false,
     frame: false,
     type: 'toolbar',
@@ -713,6 +1028,24 @@ function createDockWindow() {
     positionDock();
     if (win && !win.isDestroyed() && win.isVisible()) showDock();
   });
+  // 渲染层的显隐只认 'dock:visibility' 这一条消息，而主进程只记“发过没”
+  // （dockVisibilitySent）。只要窗口被系统/别的流程 hide 了一次而消息没补上，
+  // 两边就会脱钩：主进程以为 Dock 在，渲染层 body 还挂着 hidden —— 表现就是
+  // “Dock 不见了，但鼠标到底边又没反应”。这里直接以窗口真实事件为准做同步。
+  dockWin.on('show', () => {
+    dockVisible = true;
+    dockVisibilitySent = true;
+    if (dockWin && !dockWin.isDestroyed()) {
+      try { dockWin.webContents.send('dock:visibility', true); } catch (_) { /* ignore */ }
+    }
+  });
+  dockWin.on('hide', () => {
+    dockVisible = false;
+    dockVisibilitySent = false;
+    if (dockWin && !dockWin.isDestroyed()) {
+      try { dockWin.webContents.send('dock:visibility', false); } catch (_) { /* ignore */ }
+    }
+  });
   dockWin.on('closed', () => { dockWin = null; dockVisible = false; });
 }
 
@@ -731,13 +1064,28 @@ function computeDockItems() {
   }, dockItems).map((item) => ({ ...item, icon: item.icon || dockIconCache.get(item.path) || dockIconCache.get(item.exe) || FALLBACK_ICON }));
 }
 
+// Dock 内容变更比对：只比“看得见”的字段。整条 JSON.stringify 会把每个条目的
+// 10~30KB 图标 base64 一起序列化（17 条 ≈ 200~500KB），每 1.2s 一次纯属浪费。
+function dockItemsKey(items) {
+  let out = '';
+  for (const item of items) {
+    out += (item.path || '') + '\u0001'
+      + (item.pinned ? 'p' : '') + (item.running ? 'r' : '') + (item.active ? 'a' : '')
+      + '|' + (item.windows ? item.windows.length : 0)
+      + '|' + (item.icon ? `${item.icon.length}:${item.icon.slice(-20)}` : '0')
+      + '\u0002';
+  }
+  return out;
+}
+
 function refreshDock() {
   if (!dockWin || dockWin.isDestroyed()) return;
   dockItems = computeDockItems();
   positionDock();
-  const key = JSON.stringify(dockItems);
+  const key = dockItemsKey(dockItems);
   if (key !== dockContentKey) {
     dockContentKey = key;
+    perfCount.items += 1;
     dockWin.webContents.send('dock:items-changed', dockItems);
   }
 }
@@ -753,7 +1101,14 @@ function showDock() {
   if (dockWin.isVisible()) {
     dockVisible = true;
     if (dockTall && !dockPopoverOpen) resizeDockForPopover(false);
-    try { dockWin.moveTop(); } catch (_) { /* ignore */ }
+    // moveTop() = SetWindowPos(HWND_TOPMOST)。watcher 每次 tick 都调 showDock()，
+    // 于是鼠标停在底部时会以 6~12Hz 持续重排窗口 Z 序，DWM 合成器跟着重建，
+    // 这是“Dock 一出来整机就发飘”的主因之一。改成节流到 1.2s 一次。
+    if (Date.now() - dockRaiseAt > 1200) {
+      dockRaiseAt = Date.now();
+      perfCount.raise += 1;
+      try { dockWin.moveTop(); } catch (_) { /* ignore */ }
+    }
     if (!dockVisibilitySent) {
       dockVisibilitySent = true;
       dockWin.webContents.send('dock:visibility', true);
@@ -764,6 +1119,7 @@ function showDock() {
   dockVisible = false;
   positionDock();
   dockWin.showInactive();
+  dockRaiseAt = Date.now();
   try { dockWin.moveTop(); } catch (_) { /* ignore */ }
   dockLayoutKey = '';
   positionDock();
@@ -779,22 +1135,25 @@ function showDock() {
 
 let dockTall = false;
 
+// 收起状态下窗口要留的高度：Dock 条本身 + 上方 tooltip（bottom:100%+10px）、
+// 放大镜最多 ~1.55 倍溢出、以及 .dock-status 提示条（bottom:140px）的余量。
+function dockCollapsedHeight() {
+  const bar = Number(dockBarHeight) > 40 ? Number(dockBarHeight) : 98;
+  return Math.max(190, Math.min(DOCK_HEIGHT, Math.ceil(bar) + 100));
+}
+
 function resizeDockForPopover(open) {
-  // Popovers use the same transparent surface. Resizing here caused vertical jumps.
-  positionDock();
   // 系统控制面板内容变多（9 个快捷块 + 媒体 + 亮度 + 音量 + 底栏），460px 画布装不下。
-  // 弹层打开时把画布往上加高，窗口底边保持不动，Dock 条位置不变；关闭后恢复。
+  // 弹层打开时把画布往上加高，窗口底边保持不动，Dock 条位置不变；关闭后收回收起高度。
   const want = !!open && dockVisible;
-  if (!dockWin || dockWin.isDestroyed() || want === dockTall) return;
-  try {
-    const b = dockWin.getBounds();
-    const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
-    const height = want ? Math.min(720, Math.max(DOCK_HEIGHT, area.height - 24)) : DOCK_HEIGHT;
-    dockTall = want;
-    dockWin.setBounds({ x: b.x, y: b.y + b.height - height, width: b.width, height }, false);
-  } catch (error) {
-    log('resize dock for popover failed', error.message);
-  }
+  if (!dockWin || dockWin.isDestroyed()) return;
+  const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+  const height = want ? Math.min(720, Math.max(DOCK_HEIGHT, area.height - 24)) : dockCollapsedHeight();
+  dockTall = want;
+  if (height === dockWinHeight) return;
+  dockWinHeight = height;
+  dockLayoutKey = '';
+  positionDock();
 }
 
 function startTrayStateWatch() {
@@ -846,6 +1205,7 @@ function startDockWatcher() {
   clearInterval(dockPollTimer);
   dockPollTimer = setInterval(() => {
     if (!dockWin || dockWin.isDestroyed()) return;
+    perfCount.tick += 1;
     const panelOpen = !!(win && !win.isDestroyed() && win.isVisible());
     const pt = screen.getCursorScreenPoint();
     // 触发判定按“光标所在显示器”的底边算，多显示器各屏都能呼出。
@@ -907,7 +1267,9 @@ function startDockWatcher() {
         hideDock();
       }, 320);
     }
-  }, 150);
+    // 从 150ms 提到 80ms：光标贴到底边到 Dock 弹出的延迟原来最多 150ms，
+    // 加上这段轮询的粗糙粒度就是“鼠标到底了 Dock 才慢慢出来”的来源。
+  }, 80);
 }
 
 function createWindow() {
@@ -1429,6 +1791,50 @@ function keepWindowUp(exe) {
 }
 
 /** 应用有窗口但全部隐藏时，点托盘图标让应用自己把窗口恢复出来；成功返回 true */
+/** 由“快捷方式名”找出托盘里对应图标的真实名字；找不到返回空串（别去猜） */
+function findTrayNameForItem(name) {
+  const items = trayListCache.items || [];
+  if (!items.length) return '';
+  const norm = (value) => String(value || '').toLowerCase().replace(/\s+/g, '');
+  const wanted = norm(name);
+  if (!wanted) return '';
+  const aliases = [
+    [/weixin|wechat|微信/, ['微信', 'weixin', 'wechat']],
+    [/^qq|qq/, ['qq']],
+    [/火绒|huorong|hips/, ['火绒']],
+    [/bilibili|哔哩/, ['哔哩', 'bilibili']],
+    [/baidu|网盘/, ['百度']],
+    [/dingtalk|钉钉/, ['钉钉']],
+    [/chatgpt|codex/, ['chatgpt']],
+    [/rustdesk/, ['rustdesk']],
+    [/claude/, ['claude']],
+    [/harness/, ['harness']],
+    [/nvidia|geforce/, ['nvidia']],
+    [/vmware|虚拟机/, ['虚拟机', 'vmware']],
+    [/wps|云盘/, ['wps']],
+  ];
+  for (const item of items) {
+    const candidates = [item.t, item.n, item.label].map(norm).filter(Boolean);
+    // 先精确匹配，再前缀匹配（快捷方式名常是托盘 tooltip 的开头）
+    for (const candidate of candidates) {
+      if (candidate === wanted) return item.n || item.t || item.label;
+    }
+    for (const candidate of candidates) {
+      if (wanted.length >= 2 && (candidate.startsWith(wanted) || wanted.startsWith(candidate))) {
+        return item.n || item.t || item.label;
+      }
+    }
+  }
+  for (const [pattern, words] of aliases) {
+    if (!pattern.test(wanted)) continue;
+    for (const item of items) {
+      const text = norm([item.t, item.n, item.label].filter(Boolean).join(' '));
+      if (words.some((word) => text.includes(word))) return item.n || item.t || item.label;
+    }
+  }
+  return '';
+}
+
 async function restoreFromTrayIfHidden(itemPath, exe) {
   const listed = await runDesktopIconsExe('windows', [exe], 1500);
   if (!listed.ok || !listed.out) return false;
@@ -1438,10 +1844,19 @@ async function restoreFromTrayIfHidden(itemPath, exe) {
   if (wins.some(isUsableWindow)) return false; // 还有用户看得见的窗口，走 activate
   const name = path.basename(itemPath, path.extname(itemPath)).trim();
   if (!name) return false;
-  const res = await runDesktopIconsExe('tray-click', [name], 6000);
+  // 托盘里根本没有这个应用的图标时不要硬点：旧逻辑拿“快捷方式名字”当托盘名去匹配，
+  // 匹配不到也要等满 3 秒才失败，DevEco Studio 这类压根没有托盘图标的应用每次
+  // 点击都要白等一轮。现在先用托盘清单确认它确实在托盘里。
+  const trayName = findTrayNameForItem(name);
+  if (!trayName) {
+    log('no tray icon for', name, '— skip tray restore');
+    return false;
+  }
+  const res = await runDesktopIconsExe('tray-click', [trayName], 6000);
   const out = String((res && res.out) || '');
-  if (!res || !res.ok || !/^(INVOKED|CLICKED)/.test(out)) {
-    log('tray-click failed for', name, out || (res && res.error));
+  const delivered = res && res.ok && (/^(INVOKED|CLICKED)/.test(out) || (out.startsWith('{') && /"ok"\s*:\s*true/.test(out)));
+  if (!delivered) {
+    log('tray-click failed for', trayName, out || (res && res.error));
     return false;
   }
   // 点完托盘图标要确认窗口真的出来了：有些应用（如魔戒）左键点托盘只弹自己的菜单，
@@ -1479,6 +1894,20 @@ function registerIpc() {
       log('dock regions:', next.length, next.map((r) => [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)]).map((a) => a.join(',')).join(' | '));
     }
     dockHitRegions = next;
+    perfCount.regions += 1;
+    // 收起高度按渲染层报上来的 Dock 条真实高度算（图标尺寸/缩放变了也跟着变）。
+    const bar = next.length ? Number(next[0].height) : 0;
+    if (bar > 40 && Math.abs(bar - dockBarHeight) > 1) {
+      dockBarHeight = bar;
+      if (!dockTall) {
+        const want = dockCollapsedHeight();
+        if (Math.abs(want - dockWinHeight) > 4) {
+          dockWinHeight = want;
+          dockLayoutKey = '';
+          positionDock();
+        }
+      }
+    }
   });
   handle('dock:pin', async (itemPath, pinned) => {
     const item = dockItems.find((i) => i.path === itemPath);
@@ -1526,7 +1955,7 @@ function registerIpc() {
         }
       }
       const targets = liveRead ? live : item.windows;
-      log('dock open:', item.name, 'live', live.length, 'read', liveRead, 'targets', targets.length);
+      log('dock open:', item.name, 'path', itemPath, 'exe', exe || '-', 'live', live.length, 'read', liveRead, 'targets', targets.length);
       if (targets.length > 1) {
         // Keep the Dock alive while its chooser is open, but dismiss the full-screen overlay.
         if (win && !win.isDestroyed() && win.isVisible()) win.hide();
@@ -1613,60 +2042,120 @@ function registerIpc() {
     return { ok: false, out: res.out, error: '系统托盘未能呼出，已保留 Windows 任务栏入口；可从任务栏访问托盘图标。' };
   });
   handle('dock:tray-list', async (force) => {
-    // 清单来自注册表和当前运行进程，默认不会唤起 Windows 原生弹层；
-    // 缓存只负责避免重复扫描，面板打开时可以立即显示。
-    if (!force && trayListCache.items.length && Date.now() - trayListCache.at < 30 * 60 * 1000) {
-      return { ok: true, items: trayListCache.items, cached: true };
+    // 权威清单来自 Windows 的「隐藏的图标」溢出弹层（DesktopIcons.exe tray-list 新实现）：
+    // 系统在弹层里放了哪些图标，面板就显示哪些，图标也是从弹层截图裁出来的。
+    // 旧实现读 HKCU\Control Panel\NotifyIconSettings 再按 exe 去重，结果是
+    // electron 应用（桌面仓库/Better DSH Pet）、nvcontainer 被当成噪音过滤掉，
+    // 同一个 exe 的多个托盘项（QQ×2、火绒×2）被折叠成一个 —— 这就是“图标不全”。
+    if (!force && trayListCache.items.length && Date.now() - trayListCache.at < TRAYS_LIST_TTL) {
+      return { ok: true, items: trayListCache.items, cached: true, at: trayListCache.at };
+    }
+    // 集成测试专用：data/tray-fixture.json 存在时用它喂面板。真实实例在跑的时候，
+    // 第二份实例去开系统弹层会跟它抢任务栏，测出来的东西不可信。
+    if (INTEGRATION_TEST) {
+      const fixtureItems = readTrayFixture();
+      if (fixtureItems) {
+        trayListCache = { at: Date.now(), items: fixtureItems };
+        return { ok: true, items: fixtureItems, src: 'fixture', at: trayListCache.at };
+      }
     }
     const res = await collectTrayItems();
-    if (!res.ok) return res;
+    if (!res.ok) {
+      // 刷新失败时宁可继续用旧清单，也别把面板清空
+      if (trayListCache.items.length) return { ok: true, items: trayListCache.items, cached: true, stale: true, error: res.error };
+      return res;
+    }
     trayListCache = { at: Date.now(), items: res.items };
     return res;
   });
+  // 集成测试用托盘夹具：只认 data/tray-fixture.json，且只在 --integration-test 下生效。
+  // 每项可以直接写 {i,n,t,icon,e}；也能写 {n,icon} 由这里补下标。
+  function readTrayFixture() {
+    if (!INTEGRATION_TEST) return null;
+    const file = path.join(DATA_DIR, 'tray-fixture.json');
+    if (!fs.existsSync(file)) return null;
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.items) ? raw.items : null);
+      if (!list || !list.length) return null;
+      return list.map((entry, index) => {
+        const item = entry || {};
+        const clean = String(item.n == null ? '' : item.n).split(/[\r\n]/)[0].trim();
+        return {
+          i: Number.isFinite(Number(item.i)) ? Number(item.i) : index,
+          n: clean || `图标 ${index + 1}`,
+          t: String(item.t || item.n || ''),
+          label: trayItemLabel(clean) || clean || `图标 ${index + 1}`,
+          name: clean || `图标 ${index + 1}`,
+          icon: String(item.icon || ''),
+          exe: String(item.e || item.exe || ''),
+          x: 0, y: 0, w: 0, h: 0
+        };
+      });
+    } catch (error) {
+      log('tray fixture invalid', error.message);
+      return null;
+    }
+  }
+
   async function collectTrayItems() {
-    const res = await runDesktopIconsExe('tray-list', [], 20000);
+    const fixture = readTrayFixture();
+    if (fixture) return { ok: true, items: fixture, src: 'fixture' };
+    const res = await runDesktopIconsExe('tray-list', [], 12000);
     const out = String(res.out || '').trim();
     if (!res.ok) return { ok: false, error: res.error || '调用托盘失败' };
-    if (out === 'NO_FLYOUT' || !out.startsWith('[')) return { ok: false, error: '系统托盘弹层没有打开' };
-    let list;
-    try { list = JSON.parse(out); } catch (_) { return { ok: false, error: '托盘数据解析失败' }; }
-    const seen = new Map();
-    const items = [];
-    // 注册表里混着大量“非托盘”的常驻进程（Explorer、nvcontainer、wpscloudsvr、
-    // electron 宿主）以及同一 exe 的多条状态项；面板只保留用户真正认识的那一个。
-    const NOISE_NAME = /^(electron|explorer|nvcontainer|nvdisplay|wpscloudsvr|textinputhost|searchhost|startmenuexperiencehost)/i;
-    const NOISE_EXE = /^(explorer|nvcontainer|wpscloudsvr)\.exe$/i;
-    const byExe = new Map();
-    for (const entry of list) {
-      const full = String((entry && entry.n) || '').trim();
-      if (!full) continue;
-      const exe = String((entry && entry.e) || '').trim();
-      if (NOISE_NAME.test(full) || (exe && NOISE_EXE.test(path.basename(exe)))) continue;
-      if (/没有正在运行/.test(full)) continue;
-      const preLabel = String((entry && entry.l) || '').trim();
-      let short = preLabel || full.split(/[\r\n]/)[0].split(/[:：·]/)[0].trim();
-      if (short.length > 12) short = short.slice(0, 12);
-      if (!short) short = '托盘';
-      const key = exe ? exe.toLowerCase() : short.toLowerCase();
-      const previous = byExe.get(key);
-      // 同一 exe 有多条（火绒：U盘防护 + 安全软件），保留名字更完整的那个
-      if (previous) {
-        const helperName = /(U盘|防护|拦截)/;
-        const shorter = short.length < previous.short.length;
-        const sameLengthHelper = short.length === previous.short.length && helperName.test(short) && !helperName.test(previous.short);
-        if (shorter || sameLengthHelper) continue;
-        const index = items.indexOf(previous.item);
-        if (index >= 0) items.splice(index, 1);
-      }
-      const count = (seen.get(short) || 0) + 1;
-      seen.set(short, count);
-      const label = count > 1 ? `${short} ${count}` : short;
-      const mappedIcon = trayMappedIcon(entry, full, label);
-      const item = { name: full, label, icon: mappedIcon || String((entry && entry.i) || ''), exe, x: entry.x, y: entry.y, w: entry.w, h: entry.h };
-      items.push(item);
-      byExe.set(key, { short, item });
+    let payload = null;
+    if (out.startsWith('{')) {
+      try { payload = JSON.parse(out); } catch (_) { return { ok: false, error: '托盘数据解析失败' }; }
+    } else if (out.startsWith('[')) {
+      // 兼容旧版助手（注册表清单）的输出
+      try { payload = { ok: true, src: 'registry', items: JSON.parse(out).map((entry, index) => ({ i: index, n: entry.n, t: entry.n, icon: entry.i, e: entry.e })) }; } catch (_) { return { ok: false, error: '托盘数据解析失败' }; }
+    } else {
+      return { ok: false, error: out === 'NO_FLYOUT' ? '系统托盘弹层没有打开' : '托盘数据缺失' };
     }
-    return { ok: true, items };
+    if (payload.ok === false) return { ok: false, error: payload.error || '系统托盘没有响应' };
+    const collected = [];
+    const usedLabels = new Map();
+    for (const entry of Array.isArray(payload.items) ? payload.items : []) {
+      const index = Number.isFinite(Number(entry && entry.i)) ? Number(entry.i) : collected.length;
+      const raw = String((entry && entry.t) || (entry && entry.n) || '').replace(/\s+$/, '');
+      const clean = String((entry && entry.n) || '').split(/[\r\n]/)[0].trim().replace(/\s{2,}/g, ' ');
+      const icon = String((entry && entry.icon) || '');
+      const exe = String((entry && entry.e) || '');
+      // 名字可以为空（系统里有 2 个），仍然要显示：图标本身就是信息
+      const name = clean || `图标 ${index + 1}`;
+      let label = trayItemLabel(clean) || name;
+      const seen = (usedLabels.get(label) || 0) + 1;
+      usedLabels.set(label, seen);
+      if (seen > 1) label = `${label} ${seen}`;
+      collected.push({ i: index, n: name, t: raw || clean, label, name, icon, exe, x: Number(entry && entry.x) || 0, y: Number(entry && entry.y) || 0, w: Number(entry && entry.w) || 0, h: Number(entry && entry.h) || 0 });
+    }
+    // 弹层里偶尔有「幽灵格」：UIA 里有元素但界面不画图标，截到的像素是上一格的残留
+    // （实测那个空名条目和 QQ 的图标逐字节相同，点下去等于点 QQ）。这类条目留着只是
+    // 重复，去掉；空名但有自己图标的条目保留，图标本身就是信息。
+    const seenIcons = new Set();
+    const items = collected.filter((item) => {
+      const ghost = !String(item.t || '').trim() && item.icon && seenIcons.has(item.icon);
+      if (!ghost && item.icon) seenIcons.add(item.icon);
+      return !ghost;
+    });
+    if (!items.length) return { ok: false, error: '系统托盘里没有图标' };
+    log(`tray list: ${items.length} icons from ${payload.src || 'flyout'} in ${payload.ms || '?'}ms`);
+    return { ok: true, items, src: payload.src || '', ms: payload.ms || 0 };
+  }
+
+  // 弹层里的 tooltip 往往很长（QQ 带号码、NVIDIA 带显卡型号、火绒带版本号），
+  // Dock 面板只放得下一行短标签，这里压成 4~14 个字。
+  function trayItemLabel(name) {
+    const text = String(name || '').trim();
+    if (!text) return '';
+    if (/没有正在运行|vmware|虚拟机/i.test(text)) return '虚拟机';
+    if (/geforce|nvidia/i.test(text)) return 'NVIDIA';
+    if (/^(腾讯|tim|qq)/i.test(text)) return 'QQ';
+    if (/^(微信|weixin|wechat)/i.test(text)) return '微信';
+    const head = text.split(/[:：·（(|]/)[0].trim();
+    const short = (head || text).slice(0, 14).trim();
+    return short;
   }
 
   let trayIconMapCache = { stamp: '', values: {} };
@@ -1718,7 +2207,7 @@ function registerIpc() {
   function warmTrayCache() {
     clearTimeout(trayWarmTimer);
     if (SAFE_MODE) return;
-    if (trayListCache.items.length && Date.now() - trayListCache.at < 30 * 60 * 1000) return;
+    if (trayListCache.items.length && Date.now() - trayListCache.at < TRAYS_LIST_TTL) return;
     trayWarmTimer = setTimeout(() => {
       collectTrayItems().then((res) => {
         if (!res.ok) return;
@@ -1727,60 +2216,95 @@ function registerIpc() {
       }).catch(() => {});
     }, 4000);
   }
-  handle('dock:tray-click', async (name, exe) => {
-    const target = String(name || '').trim();
-    if (!target) return { ok: false, error: '空托盘条目' };
-    const executable = String(exe || '').trim();
-    if (executable && fs.existsSync(executable)) {
-      // Multi-window clients (QQ/WeChat and similar) must receive their own
-      // tray callback. A generic SetForegroundWindow can leave a Chromium UI
-      // visually present but unable to accept mouse input.
-      let nativeWindows = [];
-      try {
-        const listed = await runDesktopIconsExe('windows', [executable], 2200);
-        if (listed.ok && listed.out) nativeWindows = JSON.parse(listed.out) || [];
-      } catch (_) { /* activation fallback below */ }
-      const multiWindow = Array.isArray(nativeWindows) && nativeWindows.length > 1;
-      const multiThreadClient = /(?:^|[\\/])(QQ|Weixin|微信)(?:\.exe)?$/i.test(executable);
-      // 托盘图标的点击本来就该交给应用自己处理：火绒、微信这类点托盘图标是
-      // “打开主界面/恢复窗口”，而 SetForegroundWindow 只会把背后的进程窗口
-      // 顶上来（火绒的 HipsTray 根本没有可见窗口，看起来就是没反应）。
-      // 所以所有条目都先走原生托盘回调，失败再退回普通激活。
-      const trayResult = await runDesktopIconsExe('tray-click', [target], 15000);
-      const trayOut = String(trayResult.out || '').trim();
-      if (trayResult.ok && /^(DIRECT|INVOKED|CLICKED)$/.test(trayOut)) {
-        log('tray callback delivered:', executable, trayOut);
-        return { ok: true, out: trayOut };
+  handle('dock:tray-click', async (first, second, third) => {
+    // 新协议 trayClick(index, name)；兼容旧协议 trayClick(name, exe)。
+    const arg1 = String(first == null ? '' : first).trim();
+    let index = '';
+    let name = '';
+    let exe = '';
+    if (/^\d+$/.test(arg1)) {
+      index = arg1;
+      name = String(second || '').trim();
+      exe = String(third || '').trim();
+    } else {
+      name = arg1;
+      exe = String(second || '').trim();
+    }
+    if (!index && name) {
+      const hit = trayListCache.items.find((it) => it.n === name || it.t === name || it.label === name);
+      if (hit) index = String(hit.i);
+    }
+    if (!exe && index) {
+      const hit = trayListCache.items.find((it) => String(it.i) === index);
+      if (hit && hit.exe) exe = hit.exe;
+    }
+    // 名字可靠就按名字点（和弹层里的排列顺序无关）；系统里有 2 个图标没有名字，
+    // 这类只能用枚举时记下的序号，所以序号必须一路带到这里。
+    const placeholder = !name || /^图标\s*\d+$/.test(name);
+    const ref = placeholder ? index : name;
+    if (!ref) return { ok: false, error: '空托盘条目' };
+    const startedAt = Date.now();
+    // 一次调用 + 一条解析路径：失败后可以换另一种身份（名字 ↔ 序号）再试一次。
+    async function tryTrayClick(reference) {
+      const res = await runDesktopIconsExe('tray-click', [reference], 8000);
+      const out = String(res.out || '').trim();
+      let parsed = null;
+      if (out.startsWith('{')) {
+        try { parsed = JSON.parse(out); } catch (_) { parsed = null; }
       }
-      log('tray callback failed, trying activation:', executable, trayOut || trayResult.error, multiWindow ? 'multi' : '');
-      // Registry-backed entries carry the owning executable. Prefer the
-      // normal application activation path so a click never opens the native
-      // flyout on modern XAML taskbars.
-      // HipsTray.exe 这类“托盘宿主”进程没有用户可见窗口，激活只会把隐藏的
-      // 辅助窗口拉出来（看起来就是没反应），所以这类条目只走托盘回调。
-      const trayHost = /tray/i.test(path.basename(executable));
-      if (trayHost) {
-        log('tray host needs native callback:', executable, trayOut || trayResult.error);
+      const how = parsed ? String(parsed.how || '') : out;
+      // 托盘图标的点击本来就该交给应用自己处理：火绒、微信这类点托盘图标是
+      // “打开主界面/恢复窗口”，SetForegroundWindow 只会把背后的进程窗口顶上来
+      // （火绒的 HipsTray 根本没有可见窗口，看起来就是没反应）。
+      const delivered = res.ok && (parsed ? parsed.ok === true : /^(DIRECT|INVOKED|CLICKED)$/.test(out));
+      return {
+        delivered,
+        how,
+        out,
+        reason: parsed ? String(parsed.error || parsed.how || '') : (res.error || out)
+      };
+    }
+    let result = await tryTrayClick(ref);
+    // 名字匹配失败但枚举时记过序号：弹层里的顺序变了/同名了，用序号再试一次。
+    // 只有失败才付这一次额外的弹层开销，正常路径不受影响。
+    if (!result.delivered && ref !== index && index) {
+      const retryName = name;
+      result = await tryTrayClick(index);
+      if (result.delivered) log('tray callback retried by index:', `${index} (${retryName})`);
+    }
+    const { how, out, reason } = result;
+    if (result.delivered) {
+      log('tray callback delivered:', name || `#${index}`, how, `${Date.now() - startedAt}ms`);
+      return { ok: true, how: how || 'INVOKED', out };
+    }
+    log('tray callback failed:', name || `#${index}`, reason, `${Date.now() - startedAt}ms`);
+    // 旧版注册表清单会带上 exe：先试托盘回调，再退化到“激活已运行实例”。
+    if (exe && fs.existsSync(exe)) {
+      // HipsTray.exe 这类“托盘宿主”没有用户可见窗口，激活只会把隐藏的辅助
+      // 窗口拉出来（看起来就是没反应），而且直接启动会弹系统错误框。
+      if (/tray/i.test(path.basename(exe))) {
         return { ok: false, error: '这个托盘图标只能通过系统托盘打开' };
       }
-      const activated = await runDesktopIconsExe('activate', [executable], 3000);
-      if (activated.ok && activated.out === 'ACTIVATED') {
-        log('tray app activated without flyout:', executable);
-        return { ok: true, out: 'ACTIVATED' };
+      const activated = await runDesktopIconsExe('activate', [exe], 3000);
+      if (activated.ok && String(activated.out || '').trim() === 'ACTIVATED') {
+        log('tray app activated without flyout:', exe, `${Date.now() - startedAt}ms`);
+        return { ok: true, how: 'ACTIVATED', out: 'ACTIVATED' };
       }
-      // 千万不要直接 shell.openPath 托盘 exe：HipsTray.exe 这类辅助进程不接受
-      // 直接启动，会弹“Windows 无法访问指定设备/路径”的系统错误框。
-      log('tray entry could not be opened:', executable, trayOut || activated.out || activated.error);
-      return { ok: false, error: '这个托盘图标只能通过系统托盘打开' };
     }
-    const res = await runDesktopIconsExe('tray-click', [target], 15000);
-    const out = String(res.out || '').trim();
-    const ok = res.ok && (out === 'DIRECT' || out === 'INVOKED' || out === 'CLICKED');
-    if (!ok) log('tray click failed:', out || res.error);
-    return { ok, out, error: ok ? '' : (out || res.error || '托盘图标没有响应') };
+    if (reason === 'NOTFOUND') return { ok: false, error: '系统托盘里找不到这个图标' };
+    return { ok: false, error: '托盘图标没有响应', out };
   });
   handle('dock:keyboard-exit', () => { exitDockKeyboard(); return { ok: true }; });
-  handle('dock:busy', (_event, on) => { dockBusy = !!on; return { ok: true }; });
+  // 注意：handle() 的回调拿到的是「去掉 event 之后的参数」，所以这里直接是 (on)。
+  // 老写法 `(_event, on) => ...` 把 true 接进了 _event，on 永远是 undefined，
+  // 于是 dockBusy 恒为 false —— setBusy() 事实上失效，窗口列表/音量面板打开时
+  // 主进程仍会按“鼠标离开 320ms”把 Dock 收起来，观感就是“面板一闪就没了”。
+  handle('dock:busy', (on) => {
+    dockBusy = !!on;
+    log('dock busy ->', dockBusy, 'visible', dockWin ? dockWin.isVisible() : false,
+      'state', dockVisible, 'sent', dockVisibilitySent);
+    return { ok: true };
+  });
   ipcMain.on('dock:popover', (_event, open, focus) => {
     dockPopoverOpen = !!open;
     if (dockPopoverOpen) {
@@ -2206,7 +2730,7 @@ function registerIpc() {
 
   handle('vault:snap:open-dir', () => { shell.openPath(BACKUPS_DIR); });
 
-  handle('vault:log:tail', (_event, lines) => {
+  handle('vault:log:tail', (lines) => {
     const count = Math.max(20, Math.min(2000, Number(lines) || 240));
     const file = path.join(LOGS_DIR, 'main.log');
     try {
@@ -2403,7 +2927,7 @@ async function boot() {
       // 后续 pollTaskWindows 不执行 → Dock 只剩固定项、变得很短）。
       if (typeof warmTrayCache === 'function') warmTrayCache();
       pollTaskWindows();
-      taskPollTimer = setInterval(pollTaskWindows, 1200);
+      scheduleTaskPoll(1200);
       if (!settings.dockAutoHide) showDock();
     })
     .catch((err) => log('initial scan failed', err));
@@ -2444,6 +2968,8 @@ if (!gotLock) {
     clearInterval(trayStateTimer);
     clearTimeout(dockHideTimer);
     clearTimeout(dockHoverTimer);
+    helperStop('quit');
+    flushLogSync();
     try { if (dockWin && !dockWin.isDestroyed()) dockWin.destroy(); } catch (_) { /* ignore */ }
     try { saveIconCache(); } catch (_) { /* ignore */ }
     // 退出时务必把任务栏还回来（防止隐藏状态被留下）

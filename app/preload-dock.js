@@ -46,7 +46,9 @@ contextBridge.exposeInMainWorld('dock', {
   volumeMute: () => ipcRenderer.invoke('dock:volume-mute'),
   battery: () => ipcRenderer.invoke('dock:battery'),
   trayList: (force) => ipcRenderer.invoke('dock:tray-list', !!force),
-  trayClick: (name, exe) => ipcRenderer.invoke('dock:tray-click', String(name || ''), String(exe || '')),
+  // 新协议 trayClick(序号, 名字)：序号直接对应系统弹层里的图标位置，
+  // 名字用于同名图标与“序号失效”时的兜底；老调用 trayClick(名字, exe) 继续兼容。
+  trayClick: (a, b, c) => ipcRenderer.invoke('dock:tray-click', a == null ? '' : String(a), b == null ? '' : String(b), c == null ? '' : String(c)),
   media: (action) => ipcRenderer.invoke('dock:media', String(action || '')),
   displaySwitch: () => ipcRenderer.invoke('dock:display-switch'),
   screenClip: () => ipcRenderer.invoke('dock:screen-clip'),

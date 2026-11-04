@@ -20,5 +20,17 @@ tools/_*.mjs
 tools/_*.ps1
 tools/_*.json
 
+# 探针/排错临时产物（顺手存的截图与命令输出，不入库）
+/_shot*.png
+/_screen*.png
+/_t*.txt
+/_acc*.txt
+/app/tools/_*.txt
+/app/tools/_*.ps1
+/tools/_*.txt
+/tools/probe/out/
+
 # 构建中间产物
 app/bin/DesktopIcons-next.exe
+/_icon_*.png
+/_verify-list.json

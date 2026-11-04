@@ -868,126 +868,733 @@ public static class DesktopIcons
         return "OK," + rect.Left + "," + rect.Top + "," + width + "," + height;
     }
 
-    /// <summary>
-    /// 按名字点系统托盘里的图标，让应用自己把窗口恢复出来。
-    /// QQ/微信这类应用隐藏到托盘后再被外部 ShowWindow 强行显示，窗口会变成一张点不动的静态页面，
-    /// 只有走它自己的托盘回调才会恢复正常。返回 INVOKED / CLICKED / NOTRAY / NO_FLYOUT。
-    /// </summary>
-    public static string TrayClick(string appName)
+    // ================================================================ 系统托盘弹层 v2
+    //
+    // Win11 没有 Win32 托盘工具栏（SysPager=0 / Toolbar=0），TrayClickDirect 永远匹配不到，
+    // 所以托盘操作只能走「隐藏的图标」溢出弹层：
+    //   隐身显示任务栏 → UIA Invoke 溢出箭头 → 等弹层可见（≤800ms）
+    //   →（要藏就挪出屏外）→ 枚举 / Invoke 按钮 → 关闭弹层 → 还原任务栏可见性
+    // 实测要点：
+    //   * 任务栏被 Dock 隐藏时 UIA 树里没有箭头，必须先 ShowWindow；用 4(SW_SHOWNOACTIVATE)
+    //     而不是 5(SW_SHOW)，后者会把焦点从用户正在打字的窗口抢走。
+    //   * 显示任务栏后立刻 DwmSetWindowAttribute(DWMWA_CLOAK=13) 隐身，用户看不到任务栏闪现；
+    //     收尾先 SW_HIDE 再解 cloak，同样是为了不闪。
+    //   * 弹层是独立顶层窗口（TopLevelWindowForOverflowXamlIsland），WinUI 打开后会自己摆回
+    //     右下角，所以「挪出屏外」必须在它摆好之后做，并回读确认没被拉回去。
+    //   * 挪到 -30000 之后 UIA InvokePattern 依然有效，PrintWindow(PW_RENDERFULLCONTENT=2) 也
+    //     还能取到画面（但窗口被挪到别的显示器 DPI 时会按 100% 渲染，图标会小一圈）。
+    //   * 关闭用 WM_CLOSE，必须轮询等 IsWindowVisible 变 false（实测有 .2s 级延迟），
+    //     预算用完再补一刀 SW_HIDE（此时弹层已在屏外，用户无感）。
+
+    private const string TrayFlyoutClass = "TopLevelWindowForOverflowXamlIsland";
+    private const string TrayWindowClass = "Shell_TrayWnd";
+    private const string TrayNotifyClass = "TrayNotifyWnd";
+    private const string TrayIconAutomationId = "NotifyItemIcon";
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpNoMove = 0x0002;
+    private const uint SwpNoZorder = 0x0004;
+    private const uint SwpNoActivate = 0x0010;
+    private const int DwmwaCloak = 13;
+    private const int SwShowNoActivate = 4;
+    private const int SwHide = 0;
+    private const int TrayOffscreenCoord = -30000;
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+    // 默认定时器精度 15.6ms：Pause(8) 实际睡 15.6ms，短轮询会整体慢一倍以上。
+    [DllImport("winmm.dll")]
+    private static extern uint timeBeginPeriod(uint periodMs);
+
+    [DllImport("winmm.dll")]
+    private static extern uint timeEndPeriod(uint periodMs);
+
+    private struct NATIVE_POINT
     {
-        if (string.IsNullOrWhiteSpace(appName)) return "BADARGS";
-        // NotifyIcon buttons are still hosted by Explorer's toolbar even when
-        // the overflow flyout is closed. Send the icon's callback directly so
-        // clicking the custom Dock does not flash the native tray UI.
-        string direct = TrayClickDirect(appName);
-        if (direct == "DIRECT") return direct;
-        CloseStaleFlyout();
-        trayPopupHidden = true;
-        string popup;
-        try { popup = TrayPopup(); }
-        finally { trayPopupHidden = false; }
-        if (popup != "OK" && !popup.StartsWith("OK,")) return "NO_FLYOUT";
-        IntPtr flyHwnd = WaitFlyout(2200);
-        if (flyHwnd == IntPtr.Zero) return "NO_FLYOUT";
-        // 立刻挪出屏幕：用户看不到原生弹层，但 UIA 仍能操作它
-        SetWindowPos(flyHwnd, IntPtr.Zero, -30000, -30000, 0, 0, 0x0001 | 0x0004 | 0x0010);
-        System.Threading.Thread.Sleep(300);
-        var fly = System.Windows.Automation.AutomationElement.FromHandle(flyHwnd);
-        if (fly == null) { CloseFlyout(flyHwnd); return "NO_FLYOUT"; }
-
-        var btnCond = new System.Windows.Automation.PropertyCondition(
-            System.Windows.Automation.AutomationElement.ControlTypeProperty,
-            System.Windows.Automation.ControlType.Button);
-        var buttons = fly.FindAll(System.Windows.Automation.TreeScope.Descendants, btnCond);
-        string target = NormalizeTrayName(appName);
-        System.Windows.Automation.AutomationElement match = null;
-        foreach (System.Windows.Automation.AutomationElement b in buttons)
-        {
-            if (TrayNameMatches(b.Current.Name, target)) { match = b; break; }
-        }
-        if (match == null)
-        {
-            CloseFlyout(flyHwnd);
-            return "NOTRAY";
-        }
-
-        object pat;
-        if (match.TryGetCurrentPattern(System.Windows.Automation.InvokePattern.Pattern, out pat))
-        {
-            ((System.Windows.Automation.InvokePattern)pat).Invoke();
-            System.Threading.Thread.Sleep(260);
-            CloseFlyout(flyHwnd);
-            return "INVOKED";
-        }
-        var r = match.Current.BoundingRectangle;
-        if (r.IsEmpty || r.Width <= 0) { CloseFlyout(flyHwnd); return "NORECT"; }
-        SetCursorPos((int)(r.Left + r.Width / 2), (int)(r.Top + r.Height / 2));
-        System.Threading.Thread.Sleep(150);
-        mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
-        System.Threading.Thread.Sleep(70);
-        mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
-        CloseFlyout(flyHwnd);
-        return "CLICKED";
+        public int X;
+        public int Y;
     }
 
-    private static string TrayClickDirect(string appName)
+    [DllImport("user32.dll")]
+    private static extern bool ClientToScreen(IntPtr hwnd, ref NATIVE_POINT point);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out NATIVE_POINT point);
+
+    private static void CloakWindow(IntPtr hwnd, bool on)
     {
-        IntPtr tray = FindWindow("Shell_TrayWnd", null);
-        if (tray == IntPtr.Zero) return "NOTFOUND";
-        IntPtr notify = FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null);
-        IntPtr pager = FindWindowEx(notify, IntPtr.Zero, "SysPager", null);
-        IntPtr toolbar = FindWindowEx(pager, IntPtr.Zero, "ToolbarWindow32", null);
-        if (toolbar == IntPtr.Zero) toolbar = FindWindowEx(notify, IntPtr.Zero, "ToolbarWindow32", null);
-        if (toolbar == IntPtr.Zero) toolbar = FindWindowEx(tray, IntPtr.Zero, "ToolbarWindow32", null);
-        if (toolbar == IntPtr.Zero) return "NOTFOUND";
-        int count = SendMessage(toolbar, 0x0418, IntPtr.Zero, IntPtr.Zero).ToInt32(); // TB_BUTTONCOUNT
-        if (count <= 0) return "NOTFOUND";
-        uint toolbarPid;
-        GetWindowThreadProcessId(toolbar, out toolbarPid);
-        IntPtr process = OpenProcess(0x0008 | 0x0010 | 0x0020 | 0x0400, false, toolbarPid);
-        if (process == IntPtr.Zero) return "NOTFOUND";
-        IntPtr remote = IntPtr.Zero;
+        if (hwnd == IntPtr.Zero) return;
         try
         {
-            remote = VirtualAllocEx(process, IntPtr.Zero, (UIntPtr)512, 0x1000 | 0x2000, 0x04);
-            if (remote == IntPtr.Zero) return "NOTFOUND";
-            string target = NormalizeTrayName(appName);
-            for (int index = 0; index < count; index++)
-            {
-                SendMessage(toolbar, 0x0417, new IntPtr(index), remote); // TB_GETBUTTON
-                byte[] button = new byte[64];
-                UIntPtr read;
-                if (!ReadProcessMemory(process, remote, button, (UIntPtr)button.Length, out read)) continue;
-                long data = BitConverter.ToInt64(button, 16); // TBBUTTON64.dwData
-                if (data == 0) continue;
-                byte[] notifyData = new byte[512];
-                if (!ReadProcessMemory(process, new IntPtr(data), notifyData, (UIntPtr)notifyData.Length, out read)) continue;
-                long ownerValue = BitConverter.ToInt64(notifyData, 0);
-                uint uid = BitConverter.ToUInt32(notifyData, 8);
-                uint callback = BitConverter.ToUInt32(notifyData, 12);
-                if (ownerValue == 0 || callback == 0) continue;
-                string tip = Encoding.Unicode.GetString(notifyData, 32, 256).TrimEnd('\0');
-                if (!TrayNameMatches(tip, target)) continue;
-                IntPtr owner = new IntPtr(ownerValue);
-                // The shell sends the registered callback message back to the
-                // owner window; left-up is the standard NotifyIcon click event.
-                PostMessage(owner, callback, new IntPtr(uid), new IntPtr(0x0201));
-                PostMessage(owner, callback, new IntPtr(uid), new IntPtr(0x0202));
-                System.Threading.Thread.Sleep(120);
-                return "DIRECT";
-            }
-            return "NOTFOUND";
+            int value = on ? 1 : 0;
+            DwmSetWindowAttribute(hwnd, DwmwaCloak, ref value, sizeof(int));
         }
+        catch { }
+    }
+
+    private static IntPtr FindTrayFlyout()
+    {
+        return FindWindow(TrayFlyoutClass, null);
+    }
+
+    private static bool IsFlyoutVisible(IntPtr flyout)
+    {
+        return flyout != IntPtr.Zero && IsWindowVisible(flyout);
+    }
+
+    private static void Pause(int ms)
+    {
+        System.Threading.Thread.Sleep(ms);
+    }
+
+    private static string TrayNameOf(System.Windows.Automation.AutomationElement element)
+    {
+        if (element == null) return "";
+        try { return element.Current.Name ?? ""; } catch { return ""; }
+    }
+
+    /// <summary>
+    /// 清洗 UIA name 成给用户看的名字：只取第一行、把连续空白（含全角空格）折成一个空格、去首尾。
+    /// 契约允许返回 ""（托盘里有几个图标自己就没有 tooltip）。
+    /// </summary>
+    private static string TrayDisplayName(string raw)
+    {
+        if (string.IsNullOrEmpty(raw)) return "";
+        string first = raw;
+        int cut = first.IndexOfAny(new char[] { '\r', '\n' });
+        if (cut >= 0) first = first.Substring(0, cut);
+        var sb = new StringBuilder(first.Length);
+        bool pendingSpace = false;
+        for (int i = 0; i < first.Length; i++)
+        {
+            char c = first[i];
+            if (c == '\u00a0' || c == '\u3000' || char.IsWhiteSpace(c))
+            {
+                pendingSpace = sb.Length > 0;
+                continue;
+            }
+            if (pendingSpace) { sb.Append(' '); pendingSpace = false; }
+            sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>托盘条目（飞层和注册表兜底共用同一形状）</summary>
+    private sealed class TrayEntry
+    {
+        public int Index;
+        public string Name = "";      // 清洗名 n
+        public string Raw = "";       // 原始 UIA name t
+        public int X;
+        public int Y;
+        public int W;
+        public int H;
+        public string Icon = "";
+    }
+
+    /// <summary>UIA Invoke；只认 InvokePattern（物理点击会劫持用户的鼠标，不做兜底）</summary>
+    private static bool InvokeElement(System.Windows.Automation.AutomationElement element)
+    {
+        if (element == null) return false;
+        try
+        {
+            object pattern;
+            if (!element.TryGetCurrentPattern(System.Windows.Automation.InvokePattern.Pattern, out pattern)) return false;
+            ((System.Windows.Automation.InvokePattern)pattern).Invoke();
+            return true;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// 拿不到 InvokePattern 时的兜底：在弹层**真实可见位置**上点按钮中心，点完把光标还原。
+    /// 绝不能在 -30000 的隐藏位置上点（会落到 (0,0)），所以调用前必须先 MoveOnScreen()。
+    /// </summary>
+    private static bool ClickElementOnScreen(System.Windows.Automation.AutomationElement element)
+    {
+        System.Windows.Rect r = ElementRect(element);
+        if (!IsUsableRect(r)) return false;
+        NATIVE_POINT old;
+        bool hadCursor = GetCursorPos(out old);
+        try
+        {
+            SetCursorPos((int)Math.Round(r.Left + r.Width / 2), (int)Math.Round(r.Top + r.Height / 2));
+            Pause(12);
+            mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);   // LEFTDOWN
+            mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);   // LEFTUP
+            return true;
+        }
+        catch { return false; }
         finally
         {
-            if (remote != IntPtr.Zero) VirtualFreeEx(process, remote, UIntPtr.Zero, 0x8000);
-            CloseHandle(process);
+            if (hadCursor) { try { SetCursorPos(old.X, old.Y); } catch { } }
         }
     }
 
-    /// <summary>从注册表读取托盘图标清单（名称 + 原始图标），全程不打开系统托盘弹层</summary>
-    public static string TrayListRegistry()
+    /// <summary>任务栏上的「显示隐藏的图标」溢出箭头</summary>
+    private static System.Windows.Automation.AutomationElement FindOverflowButton(IntPtr tray)
     {
+        if (tray == IntPtr.Zero) return null;
+        try
+        {
+            System.Windows.Automation.AutomationElement root =
+                System.Windows.Automation.AutomationElement.FromHandle(tray);
+            if (root == null) return null;
+            var buttons = root.FindAll(
+                System.Windows.Automation.TreeScope.Descendants,
+                new System.Windows.Automation.PropertyCondition(
+                    System.Windows.Automation.AutomationElement.ControlTypeProperty,
+                    System.Windows.Automation.ControlType.Button));
+            System.Windows.Automation.AutomationElement loose = null;
+            foreach (System.Windows.Automation.AutomationElement b in buttons)
+            {
+                string name = TrayNameOf(b);
+                if (name.IndexOf("隐藏的图标", StringComparison.Ordinal) >= 0) return b;
+                if (name.IndexOf("hidden icon", StringComparison.OrdinalIgnoreCase) >= 0) return b;
+                if (loose == null
+                    && name.IndexOf("图标", StringComparison.Ordinal) >= 0
+                    && (name.IndexOf("显示", StringComparison.Ordinal) >= 0
+                        || name.IndexOf("show", StringComparison.OrdinalIgnoreCase) >= 0)) loose = b;
+            }
+            return loose;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>Win+B / Enter 键盘退路（UIA 拿不到箭头时用；只在这一步用键盘）</summary>
+    private static void TrayKeyboardFallback()
+    {
+        try
+        {
+            keybd_event(0x5B, 0, 0, UIntPtr.Zero);
+            keybd_event(0x42, 0, 0, UIntPtr.Zero);
+            keybd_event(0x42, 0, 2, UIntPtr.Zero);
+            keybd_event(0x5B, 0, 2, UIntPtr.Zero);
+            Pause(70);
+            keybd_event(0x0D, 0, 0, UIntPtr.Zero);
+            keybd_event(0x0D, 0, 2, UIntPtr.Zero);
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// 关闭弹层，按代价从低到高依次尝试：ESC → WM_CLOSE → 直接 SW_HIDE。
+    /// 实测 WM_CLOSE 对这个 WinUI 弹层基本是空操作（等满预算也不可见），所以 ESC 放第一。
+    /// 返回是否确认已不可见。
+    /// </summary>
+    private static bool CloseFlyoutNow(IntPtr flyout, int budgetMs)
+    {
+        if (flyout == IntPtr.Zero) return true;
+        if (!IsWindowVisible(flyout)) return true;
+
+        PostKeyToWindow(flyout, 0x1B);   // VK_ESCAPE
+        if (WaitInvisible(flyout, 60)) return true;
+
+        // 实测 WM_CLOSE / ESC 对这个 WinUI 弹层都没效果（等满预算仍可见），
+        // 直接 SW_HIDE 最快；explorer 的「已打开」状态实测不影响下一次 Open。
+        try { ShowWindowAsync(flyout, SwHide); } catch { }
+        WaitInvisible(flyout, 60);
+        return !IsWindowVisible(flyout);
+    }
+
+    private static bool WaitInvisible(IntPtr hwnd, int budgetMs)
+    {
+        int waited = 0;
+        while (waited < budgetMs)
+        {
+            if (!IsWindowVisible(hwnd)) return true;
+            Pause(4);
+            waited += 4;
+        }
+        return !IsWindowVisible(hwnd);
+    }
+
+    private static void PostKeyToWindow(IntPtr hwnd, int vk)
+    {
+        try
+        {
+            PostMessage(hwnd, 0x0100, new IntPtr(vk), IntPtr.Zero);   // WM_KEYDOWN
+            PostMessage(hwnd, 0x0101, new IntPtr(vk), IntPtr.Zero);   // WM_KEYUP
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// 托盘弹层会话：负责「隐身显示任务栏 → 打开弹层」和「关闭弹层 → 还原任务栏可见性」。
+    /// 必须用 using 包住：任何异常路径都会还原，绝不把用户任务栏留在可见状态。
+    /// </summary>
+    private sealed class TrayFlyoutSession : IDisposable
+    {
+        public IntPtr Handle = IntPtr.Zero;
+        public string Error = "";
+        public long OpenMs;
+        public long CloseMs;      // 关闭弹层 + 还原任务栏的耗时（diag 用）
+        public bool TrayWasHidden;
+        private IntPtr tray;
+        private bool cloaked;
+        private bool finished;
+        private NATIVE_RECT homePosition;   // 弹层在屏幕内的正常位置，收尾时摆回去
+        private bool hasHome;
+
+        public bool Opened
+        {
+            get { return Handle != IntPtr.Zero && IsWindowVisible(Handle); }
+        }
+
+        public static TrayFlyoutSession Open(int timeoutMs)
+        {
+            var session = new TrayFlyoutSession();
+            var sw = Stopwatch.StartNew();
+            try { session.OpenCore(timeoutMs); }
+            catch (Exception ex) { session.Error = "ERR:" + ex.GetType().Name; }
+            session.OpenMs = sw.ElapsedMilliseconds;
+            if (!session.Opened && session.Error.Length == 0) session.Error = "NO_FLYOUT";
+            return session;
+        }
+
+        private void OpenCore(int timeoutMs)
+        {
+            // 上次调用被强杀/超时可能留下一个可见弹层：先收掉，否则箭头 Invoke 会变成「关」
+            IntPtr stale = FindTrayFlyout();
+            if (IsFlyoutVisible(stale))
+            {
+                CloseFlyoutNow(stale, 500);
+                if (IsFlyoutVisible(FindTrayFlyout())) { Error = "STALE_FLYOUT"; return; }
+            }
+
+            tray = FindWindow(TrayWindowClass, null);
+            if (tray == IntPtr.Zero) { Error = "NOTRAY"; return; }
+
+            if (!IsWindowVisible(tray))
+            {
+                TrayWasHidden = true;
+                ShowWindow(tray, SwShowNoActivate);
+                CloakWindow(tray, true);
+                IntPtr notify = FindWindowEx(tray, IntPtr.Zero, TrayNotifyClass, null);
+                if (notify != IntPtr.Zero) CloakWindow(notify, true);
+                cloaked = true;
+            }
+
+            // 任务栏刚显示时 UIA 树要过几十毫秒才挂上按钮
+            System.Windows.Automation.AutomationElement arrow = null;
+            int waited = 0;
+            while (waited < 300)
+            {
+                arrow = FindOverflowButton(tray);
+                if (arrow != null) break;
+                Pause(40);
+                waited += 40;
+            }
+            if (arrow == null) { Error = "NO_ARROW"; return; }
+
+            // 关键：在弹层还隐藏时就把窗口拉高。WinUI 会按当前窗口尺寸一次性布局全部图标；
+            // 等它按 291px（只够 3 行）显示完再拉高，第 4 行是「回收容器」，会残留上一次的旧图标
+            // 或者干脆不重绘（截图里是空白），这就是图标时有时无/张冠李戴的根因。
+            PreGrowFlyout();
+
+            bool invoked = InvokeElement(arrow);
+            if (!invoked)
+            {
+                TrayKeyboardFallback();
+                Pause(80);
+            }
+            if (WaitVisible(invoked ? timeoutMs : 400))
+            {
+                Handle = FindTrayFlyout();
+                SettleFlyout();
+                EnsureOnScreen();
+                return;
+            }
+            // 失败也带上现场信息：排「偶尔 NO_FLYOUT」时要能区分是箭头没点到还是弹层没出来
+            Error = (invoked ? "NO_FLYOUT" : "NO_ARROW_INVOKE")
+                + "(arrow=" + (arrow != null ? 1 : 0)
+                + ",h=" + (FindTrayFlyout() != IntPtr.Zero ? 1 : 0)
+                + ",vis=" + (IsFlyoutVisible(FindTrayFlyout()) ? 1 : 0)
+                + ",trayvis=" + (IsWindowVisible(tray) ? 1 : 0) + ")";
+        }
+
+        /// <summary>弹层还隐藏时就把它拉高到能装下 4 行图标，让 WinUI 一次性按新尺寸布局（避免显示后再拉高出现回收容器残留）。</summary>
+        private void PreGrowFlyout()
+        {
+            try
+            {
+                IntPtr flyout = FindTrayFlyout();
+                if (flyout == IntPtr.Zero || IsWindowVisible(flyout)) return;
+                NATIVE_RECT wr;
+                if (!GetWindowRect(flyout, out wr)) return;
+                int w = wr.Right - wr.Left;
+                if (w < 200) w = 351;
+                int h = 420;
+                if (wr.Bottom - wr.Top >= h) return;
+                SetWindowPos(flyout, IntPtr.Zero, 0, 0, w, h, SwpNoMove | SwpNoZorder | SwpNoActivate);
+            }
+            catch { }
+        }
+
+        private bool WaitVisible(int timeoutMs)
+        {
+            bool sawHidden = false;
+            int waited = 0;
+            while (waited < timeoutMs)
+            {
+                IntPtr flyout = FindTrayFlyout();
+                if (IsFlyoutVisible(flyout)) return true;
+                if (flyout != IntPtr.Zero) sawHidden = true;
+                Pause(10);
+                waited += 10;
+            }
+            // 句柄在但不可见 = explorer 以为弹层「已经打开」了，这次箭头其实把它关了：再点一次
+            if (sawHidden)
+            {
+                System.Windows.Automation.AutomationElement again = FindOverflowButton(tray);
+                if (again != null && InvokeElement(again))
+                {
+                    waited = 0;
+                    while (waited < 600)
+                    {
+                        if (IsFlyoutVisible(FindTrayFlyout())) return true;
+                        Pause(10);
+                        waited += 10;
+                    }
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// 等 WinUI 的打开动画收敛：窗口矩形连续两次完全一致且宽度正常才算稳定。
+        /// 不等的话枚举时按钮还在缩放，BoundingRectangle 会给 0/极小值，序号就会漏。
+        /// </summary>
+        private void SettleFlyout()
+        {
+            int waited = 0;
+            NATIVE_RECT prev;
+            bool hasPrev = GetWindowRect(Handle, out prev);
+            while (waited < 240)
+            {
+                Pause(8);
+                waited += 8;
+                NATIVE_RECT now;
+                if (!GetWindowRect(Handle, out now) || !IsWindowVisible(Handle)) continue;
+                if (hasPrev
+                    && now.Left == prev.Left && now.Top == prev.Top
+                    && now.Right == prev.Right && now.Bottom == prev.Bottom
+                    && (now.Right - now.Left) >= 300)
+                    return;
+                prev = now;
+                hasPrev = true;
+            }
+        }
+
+        /// <summary>
+        /// 保证弹层落在屏幕内再枚举。上一次会话把它挪到 -30000 后，explorer/WinUI 有时会
+        /// 直接复用那个位置重新显示，动画期间再慢慢挪回来——这段窗口里读到的按钮矩形是
+        /// -29975 附近或 60x2 的残废值，枚举就会少项、截图也对不上。所以：
+        /// 已经在屏内 → 记下原位（收尾时摆回去）；等不到 → 主动摆到工作区右下角。
+        /// </summary>
+        private void EnsureOnScreen()
+        {
+            NATIVE_RECT r = new NATIVE_RECT();
+            int waited = 0;
+            while (waited < 400)
+            {
+                if (GetWindowRect(Handle, out r) && r.Right > 0 && r.Left > -1000
+                    && (r.Right - r.Left) >= 300 && (r.Bottom - r.Top) >= 200)
+                {
+                    homePosition = r;
+                    hasHome = true;
+                    return;
+                }
+                Pause(10);
+                waited += 10;
+            }
+            if (!GetWindowRect(Handle, out r)) return;
+            int w = Math.Max(300, r.Right - r.Left);
+            int h = Math.Max(200, r.Bottom - r.Top);
+            int screenW = GetSystemMetrics(0);
+            int screenH = GetSystemMetrics(1);
+            SetWindowPos(Handle, IntPtr.Zero,
+                Math.Max(0, screenW - w - 16), Math.Max(0, screenH - h - 56), 0, 0,
+                SwpNoSize | SwpNoZorder | SwpNoActivate);
+            Pause(40);
+            SettleFlyout();
+            if (GetWindowRect(Handle, out r)) { homePosition = r; hasHome = true; }
+        }
+
+        /// <summary>把弹层摆回屏幕内的原位（点击兜底需要真实坐标时用）</summary>
+        public bool MoveOnScreen()
+        {
+            if (!Opened || !hasHome) return false;
+            SetWindowPos(Handle, IntPtr.Zero, homePosition.Left, homePosition.Top, 0, 0,
+                SwpNoSize | SwpNoZorder | SwpNoActivate);
+            Pause(30);
+            NATIVE_RECT r;
+            return GetWindowRect(Handle, out r) && r.Left > -1000;
+        }
+
+        /// <summary>
+        /// 等按钮全部完成布局再返回：展开动画期间最后一行按钮的 BoundingRectangle 是
+        /// Int32.MinValue（Rect.Empty）。**永远不丢按钮**——矩形拿不到的照样返回，
+        /// 由调用方把坐标写 0，否则 tray-click 的序号会和 tray-list 错位。
+        /// </summary>
+        public List<System.Windows.Automation.AutomationElement> WaitButtons(int budgetMs, out int rawCount)
+        {
+            int waited = 0;
+            while (true)
+            {
+                int raw = 0;
+                var list = FlyoutButtonList(Handle, out raw);
+                rawCount = raw;
+                int usable = 0;
+                foreach (var b in list)
+                    if (IsUsableRect(ElementRect(b))) usable++;
+                if (raw > 0 && usable >= raw) return list;
+                if (waited >= budgetMs) return list;
+                Pause(16);
+                waited += 16;
+            }
+        }
+
+        /// <summary>
+        /// 按序号点击专用：UIA 里的按钮数是逐帧长出来的（WinUI 虚拟化），刚 Invoke 完箭头时
+        /// 只能看到十几项，index 落在「还没生成」的位置会误报 NOTFOUND。这里必须等数量稳定
+        /// （连续两次采样相同且 > 目标序号）再取；预算用完再补一次 150ms 的观察。
+        /// </summary>
+        public List<System.Windows.Automation.AutomationElement> WaitStableButtons(
+            int needIndex, int budgetMs, out int rawCount)
+        {
+            rawCount = 0;
+            List<System.Windows.Automation.AutomationElement> list = null;
+            int prev = -1;
+            int waited = 0;
+            while (true)
+            {
+                int raw;
+                list = FlyoutButtonList(Handle, out raw);
+                rawCount = raw;
+                bool enough = needIndex < 0 || list.Count > needIndex;
+                if (list.Count > 0 && enough && list.Count == prev) return list;
+                prev = list.Count;
+                if (waited >= budgetMs) break;
+                Pause(25);
+                waited += 25;
+            }
+            Pause(150);
+            int raw2;
+            list = FlyoutButtonList(Handle, out raw2);
+            rawCount = raw2;
+            return list;
+        }
+
+        /// <summary>把弹层挪出屏幕，用户看不到。返回 true = 已确认在屏外</summary>
+        public bool MoveOffscreen()
+        {
+            if (!Opened) return false;
+            IntPtr flyout = Handle;
+            // 先等 WinUI 把它摆到右下角（有屏内坐标才说明摆好了），再挪
+            int waited = 0;
+            NATIVE_RECT probe;
+            while (waited < 200)
+            {
+                if (GetWindowRect(flyout, out probe) && probe.Right > 0) break;
+                Pause(10);
+                waited += 10;
+            }
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                SetWindowPos(flyout, IntPtr.Zero, TrayOffscreenCoord, TrayOffscreenCoord, 0, 0,
+                    SwpNoSize | SwpNoZorder | SwpNoActivate);
+                Pause(attempt == 0 ? 24 : 16);
+                NATIVE_RECT after;
+                if (GetWindowRect(flyout, out after) && after.Right < 0) return true;
+            }
+            return false;
+        }
+
+        public void Dispose()
+        {
+            if (finished) return;
+            finished = true;
+            var sw = Stopwatch.StartNew();
+            bool closed = false;
+            try
+            {
+                IntPtr flyout = Handle != IntPtr.Zero ? Handle : FindTrayFlyout();
+                if (IsFlyoutVisible(flyout)) closed = CloseFlyoutNow(flyout, 700);
+                else closed = true;
+            }
+            catch { }
+            long closeMs = sw.ElapsedMilliseconds;
+            // 摆回原位再收尾：留在 -30000 的话，下次打开 WinUI 会从屏外慢慢挪回来，
+            // 那段动画里读到的按钮矩形是 -29975/60x2 这种残废值（图标缺、序号少）。
+            if (hasHome && Handle != IntPtr.Zero && !IsWindowVisible(Handle))
+            {
+                try
+                {
+                    SetWindowPos(Handle, IntPtr.Zero, homePosition.Left, homePosition.Top, 0, 0,
+                        SwpNoSize | SwpNoZorder | SwpNoActivate);
+                }
+                catch { }
+            }
+            RestoreTray();
+            if (trayDiag != null)
+                trayDiag.Append("cf=").Append(closeMs).Append("ms")
+                    .Append(closed ? "[closed]" : "[STILL]")
+                    .Append(" restore=").Append(sw.ElapsedMilliseconds - closeMs).Append("ms ");
+            CloseMs = sw.ElapsedMilliseconds;
+        }
+
+        private void RestoreTray()
+        {
+            IntPtr t = tray != IntPtr.Zero ? tray : FindWindow(TrayWindowClass, null);
+            if (t == IntPtr.Zero) return;
+            // 先隐藏再解 cloak：反过来的话任务栏会闪现一帧
+            if (TrayWasHidden && IsWindowVisible(t)) ShowWindow(t, SwHide);
+            if (cloaked)
+            {
+                CloakWindow(t, false);
+                IntPtr notify = FindWindowEx(t, IntPtr.Zero, TrayNotifyClass, null);
+                if (notify != IntPtr.Zero) CloakWindow(notify, false);
+                cloaked = false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 点托盘图标。target 是序号（0 起、对应 tray-list 的 i）或名字；
+    /// dry=true 只走到「匹配到第几个按钮」就返回，不真点（自测/排错用）。
+    /// 输出 {"ok":..,"how":"INVOKED|NOTFOUND","ms":..}，dry 时附带 i/n/t。
+    /// </summary>
+    public static string TrayClick(string target, bool dry)
+    {
+        var sw = Stopwatch.StartNew();
+        if (string.IsNullOrWhiteSpace(target))
+            return TrayClickResult(false, "NOTFOUND", sw, "BADARGS", -1, "", "", dry);
+
+        int wanted = -1;
+        bool byIndex = int.TryParse(target.Trim(), out wanted) && wanted >= 0;
+        string name = byIndex ? "" : NormalizeTrayName(target);
+        string err = "";
+        string how = "";
+        bool hit = false;
+        int hitIndex = -1;
+        string hitName = "";
+        string hitRaw = "";
+
+        try
+        {
+            using (var session = TrayFlyoutSession.Open(800))
+            {
+                if (!session.Opened) err = session.Error;
+                else
+                {
+                    // 枚举必须在屏内做（挪到屏外后 UIA 会把底行矩形裁成 2px、按钮直接消失）；
+                    // 读完立刻把弹层挪出屏幕，后面的匹配和 Invoke 用户都看不到。
+                    int rawButtons = 0;
+                    var buttons = session.WaitStableButtons(byIndex ? wanted : -1, byIndex ? 900 : 300, out rawButtons);
+                    session.MoveOffscreen();
+                    if (trayDiag != null) trayDiag.Append("btn=").Append(buttons.Count).Append('/').Append(rawButtons).Append(' ');
+                    if (buttons.Count == 0) err = "NO_BUTTONS";
+                    else
+                    {
+                        int match = byIndex ? (wanted < buttons.Count ? wanted : -1)
+                                            : FindTrayButtonIndex(buttons, name);
+                        if (byIndex && match < 0) err = "OUT_OF_RANGE:" + buttons.Count;
+                        else if (match < 0) err = "NOTFOUND";
+                        else
+                        {
+                            hitIndex = match;
+                            hitRaw = TrayNameOf(buttons[match]);
+                            hitName = TrayDisplayName(hitRaw);
+                            if (dry) hit = true;
+                            else
+                            {
+                                // 优先 UIA InvokePattern（这时弹层已在屏外，不闪、不碰光标）
+                                hit = InvokeElement(buttons[match]);
+                                if (hit) how = "INVOKED";
+                                else if (session.MoveOnScreen() && ClickElementOnScreen(buttons[match]))
+                                {
+                                    // 兜底坐标点击：必须先把弹层摆回屏幕内，否则点会落到 (0,0)
+                                    hit = true;
+                                    how = "CLICKED";
+                                }
+                                else err = "NO_INVOKE";
+                                if (hit) Pause(30);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex) { err = "ERR:" + ex.GetType().Name; }
+
+        if (!hit) how = "NOTFOUND";
+        else if (dry) how = "WOULD_INVOKE";
+        else if (how.Length == 0) how = "INVOKED";
+        return TrayClickResult(hit, how, sw, err, hitIndex, hitName, hitRaw, dry);
+    }
+
+    private static string TrayClickResult(bool ok, string how, Stopwatch sw, string err,
+        int index, string name, string raw, bool dry)
+    {
+        var sb = new StringBuilder();
+        sb.Append("{\"ok\":").Append(ok ? "true" : "false");
+        sb.Append(",\"how\":\"").Append(how).Append('"');
+        sb.Append(",\"ms\":").Append(sw.ElapsedMilliseconds);
+        if (dry) sb.Append(",\"dry\":true");
+        if (index >= 0)
+        {
+            sb.Append(",\"i\":").Append(index);
+            if (dry)
+            {
+                sb.Append(",\"n\":\"").Append(JsonEscape(name)).Append('"');
+                sb.Append(",\"t\":\"").Append(JsonEscape(raw)).Append('"');
+            }
+        }
+        if (!string.IsNullOrEmpty(err)) sb.Append(",\"err\":\"").Append(JsonEscape(err)).Append('"');
+        sb.Append('}');
+        return sb.ToString();
+    }
+
+    /// <summary>两段式匹配：先强匹配（全等 / 首行全等 / 分隔符前缀 / 双语微信），再退旧宽松规则</summary>
+    private static int FindTrayButtonIndex(
+        List<System.Windows.Automation.AutomationElement> buttons, string target)
+    {
+        if (buttons.Count == 0 || string.IsNullOrEmpty(target)) return -1;
+        for (int i = 0; i < buttons.Count; i++)
+            if (TrayNameStrongMatch(TrayNameOf(buttons[i]), target)) return i;
+        for (int i = 0; i < buttons.Count; i++)
+            if (TrayNameMatches(TrayNameOf(buttons[i]), target)) return i;
+        return -1;
+    }
+
+    private static bool TrayNameStrongMatch(string buttonName, string target)
+    {
+        string t = NormalizeTrayName(target);
+        if (t.Length == 0) return false;
+        // tooltip 首行就是干净名字（"火绒安全软件\r\n版本号：..." → "火绒安全软件"），
+        // 这一条能把「火绒安全软件」和「火绒安全-弹窗拦截」分开，不会被旧的火绒特例带偏。
+        if (string.Equals(NormalizeTrayName(TrayDisplayName(buttonName)), t, StringComparison.OrdinalIgnoreCase)) return true;
+        string full = NormalizeTrayName(buttonName);
+        if (string.Equals(full, t, StringComparison.OrdinalIgnoreCase)) return true;
+        string stripped = full.TrimEnd('.', '。', '…');
+        if (stripped.Length > 0 && string.Equals(stripped, t, StringComparison.OrdinalIgnoreCase)) return true;
+        if (full.Length > t.Length && full.StartsWith(t, StringComparison.OrdinalIgnoreCase))
+        {
+            char next = full[t.Length];
+            if (next == ':' || next == '：' || next == '(' || next == '（'
+                || next == '·' || next == '-' || next == '—' || next == ' ') return true;
+        }
+        if (t == "Weixin" || t == "Wechat")
+            return full.StartsWith("微信", StringComparison.Ordinal)
+                || string.Equals(full, "WeChat", StringComparison.OrdinalIgnoreCase);
+        return false;
+    }
+
+    /// <summary>注册表兜底清单：弹层打不开时用，坐标全 0（契约 src=registry 的形状）</summary>
+    private static List<TrayEntry> TrayListRegistryEntries()
+    {
+        var list = new List<TrayEntry>();
         var running = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var p in Process.GetProcesses())
         {
@@ -1003,14 +1610,11 @@ public static class DesktopIcons
             catch { }
             finally { p.Dispose(); }
         }
-        var sb = new StringBuilder();
-        sb.Append('[');
-        int n = 0;
         try
         {
             using (var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\NotifyIconSettings"))
             {
-                if (key == null) return "NO_REGISTRY";
+                if (key == null) return list;
                 foreach (var subName in key.GetSubKeyNames())
                 {
                     using (var sub = key.OpenSubKey(subName))
@@ -1020,37 +1624,29 @@ public static class DesktopIcons
                         if (exe.Length == 0) continue;
                         try { exe = Environment.ExpandEnvironmentVariables(exe); } catch { }
                         string resolvedExe = exe;
-                        string fileKey = Path.GetFileName(exe);
                         if (!File.Exists(resolvedExe))
                         {
                             string candidate;
-                            if (!running.TryGetValue(fileKey, out candidate)) continue;
+                            if (!running.TryGetValue(Path.GetFileName(exe), out candidate)) continue;
                             resolvedExe = candidate;
                         }
                         if (!running.ContainsKey(Path.GetFileName(resolvedExe))) continue;
-                        string tip = (Convert.ToString(sub.GetValue("InitialTooltip")) ?? "").Trim();
-                        string line = tip.Length > 0 ? tip.Split('\r', '\n')[0].Trim() : Path.GetFileNameWithoutExtension(resolvedExe);
-                        string shortName = line.Split(':', '：')[0].Trim();
-                        if (shortName.Length == 0) shortName = Path.GetFileNameWithoutExtension(resolvedExe);
-                        if (shortName.Length > 16) shortName = shortName.Substring(0, 16);
+                        string tip = Convert.ToString(sub.GetValue("InitialTooltip")) ?? "";
                         string icon = IconDataUri(resolvedExe);
                         if (icon.Length == 0) icon = SnapshotDataUri(sub.GetValue("IconSnapshot") as byte[]);
-                        if (n > 0) sb.Append(',');
-                        // Keep the full tooltip as the activation key. The
-                        // short label is only for display; truncating it here
-                        // makes tray-click unable to find the UIA button.
-                        sb.Append("{\"n\":\"").Append(JsonEscape(line))
-                          .Append("\",\"l\":\"").Append(JsonEscape(shortName))
-                          .Append("\",\"i\":\"").Append(icon)
-                          .Append("\",\"x\":0,\"y\":0,\"w\":0,\"h\":0,\"e\":\"").Append(JsonEscape(resolvedExe)).Append("\"}");
-                        n++;
+                        var entry = new TrayEntry();
+                        entry.Index = list.Count;
+                        entry.Raw = tip;
+                        entry.Name = TrayDisplayName(tip);
+                        if (entry.Name.Length == 0) entry.Name = Path.GetFileNameWithoutExtension(resolvedExe);
+                        entry.Icon = icon;
+                        list.Add(entry);
                     }
                 }
             }
         }
-        catch { return "NO_REGISTRY"; }
-        sb.Append(']');
-        return n == 0 ? "NO_REGISTRY" : sb.ToString();
+        catch { return list; }
+        return list;
     }
 
     private static string IconDataUri(string exe)
@@ -1101,185 +1697,618 @@ public static class DesktopIcons
         return "data:image/png;base64," + Convert.ToBase64String(bytes);
     }
 
-    /// <summary>列出托盘弹层里的按钮（名称 + 真实图标）；全程把弹层放在屏幕外，用户看不到</summary>
+    /// <summary>诊断用：非 null 时托盘函数把分阶段耗时追加进来（tray-list --diag 专用）</summary>
+    private static StringBuilder trayDiag;
+
+    /// <summary>把弹层临时拉高到装得下全部按钮；--nogrow 可以关掉（A/B 对比用）</summary>
+    private static bool trayGrowFlyout = true;
+
+    /// <summary>注册表清单缓存：每次枚举进程要 300~500ms，serve 常驻时必须缓存（30s 过期）</summary>
+    private static List<TrayEntry> trayRegistryCache;
+    private static int trayRegistryCacheAt;
+    private static readonly object trayRegistryLock = new object();
+
+    /// <summary>
+    /// 进程内图标缓存：同一个托盘项（按名字，空名按序号）这一次裁图失败时，
+    /// 直接复用本进程上一次成功抓到的图 —— 单次抓图受动画/裁切影响有随机性，
+    /// 但绝不该在「同一台机器、同一个托盘」上给出时有时无的图标。
+    /// </summary>
+    private static readonly Dictionary<string, string> trayIconCache =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    private static readonly object trayIconCacheLock = new object();
+
+    private static List<TrayEntry> TrayListRegistryEntriesCached()
+    {
+        lock (trayRegistryLock)
+        {
+            int now = Environment.TickCount;
+            if (trayRegistryCache != null && unchecked(now - trayRegistryCacheAt) < 30000)
+                return trayRegistryCache;
+            trayRegistryCache = TrayListRegistryEntries();
+            trayRegistryCacheAt = now;
+            return trayRegistryCache;
+        }
+    }
+
+    /// <summary>
+    /// 弹层窗口高度被「任务栏上方可用空间」卡住了，图标超过 3 行时最后一排会被裁掉，
+    /// 那一排的图标在截图里根本不存在。把窗口临时拉高（内容要多少给多少），WinUI 会重新
+    /// 布局，抓完图之后窗口马上就被挪到屏外，用户看不到。
+    /// </summary>
+    private static bool GrowFlyoutToContent(IntPtr flyout, List<System.Windows.Automation.AutomationElement> buttons)
+    {
+        NATIVE_RECT wr;
+        if (!GetWindowRect(flyout, out wr)) return false;
+        int h = wr.Bottom - wr.Top;
+        // 用「行首 y + 正常格高 60」算需要的高度：被裁掉的格子 UIA 只报 24px 高，
+        // 按 Top+Height 算会误判成「装得下」，这正是底行图标抓不到的原因。
+        int needBottom = 0;
+        foreach (var b in buttons)
+        {
+            System.Windows.Rect r = ElementRect(b);
+            if (!IsUsableRect(r)) continue;
+            int top = (int)Math.Round(r.Top) - wr.Top;
+            if (top + 60 > needBottom) needBottom = top + 60;
+        }
+        if (needBottom <= h + 2) return false;
+        int newH = Math.Min(needBottom + 12, 1400);
+        int w = wr.Right - wr.Left;
+        SetWindowPos(flyout, IntPtr.Zero, 0, 0, w, newH, SwpNoMove | SwpNoZorder | SwpNoActivate);
+        return true;
+    }
+
+    /// <summary>诊断用：非 null 时把弹层截图存到这个路径，方便肉眼核对抠图效果（tray-list --shot 专用）</summary>
+    private static string trayShotSavePath;
+
+    private static bool IsUsableRect(System.Windows.Rect r)
+    {
+        return !r.IsEmpty && r.Width > 0 && r.Height > 0
+            && !double.IsNaN(r.Left) && !double.IsNaN(r.Top)
+            && !double.IsInfinity(r.Left) && !double.IsInfinity(r.Top);
+    }
+
+    /// <summary>
+    /// 列出托盘弹层里的图标（名称 + 真实图标）。全程把弹层藏到屏幕外，用户看不到。
+    /// 输出 v2 契约的一行 JSON：{"ok":true,"ms":412,"src":"flyout","items":[{i,n,t,x,y,w,h,icon}]}
+    /// 弹层打不开时退回注册表清单（src=registry，坐标全 0）。
+    /// </summary>
     public static string TrayList()
     {
-        // 进程默认是 DPI 无关的：UIA 给的是物理像素，取图却按虚拟像素算，会截错地方。
-        try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
-        CloseStaleFlyout();
-        string popup = TrayPopup();
-        if (popup != "OK" && !popup.StartsWith("OK,")) return "NO_FLYOUT";
-        IntPtr flyHwnd = WaitFlyout(2200);
-        if (flyHwnd == IntPtr.Zero) return "NO_FLYOUT";
-        // 立刻挪出屏幕：取名字、取图标都在离屏状态下完成（PrintWindow 仍能渲染内容）
-        SetWindowPos(flyHwnd, IntPtr.Zero, -30000, -30000, 0, 0, 0x0001 | 0x0004 | 0x0010);
-        System.Drawing.Bitmap shot = null;
+        var sw = Stopwatch.StartNew();
+        var items = new List<TrayEntry>();
+        string src = "flyout";
+        string err = "";
+        long openMs = 0;
+        TrayFlyoutSession session = null;
         try
         {
-            System.Threading.Thread.Sleep(700);
-            var fly = System.Windows.Automation.AutomationElement.FromHandle(flyHwnd);
-            if (fly == null) return "NO_ELEMENT";
-            var btnCond = new System.Windows.Automation.PropertyCondition(
-                System.Windows.Automation.AutomationElement.ControlTypeProperty,
-                System.Windows.Automation.ControlType.Button);
-            var buttons = fly.FindAll(System.Windows.Automation.TreeScope.Descendants, btnCond);
-            NATIVE_RECT wr;
-            if (!GetWindowRect(flyHwnd, out wr)) return "NORECT";
-            shot = PrintWindowBitmap(flyHwnd, wr);
-            var sb = new StringBuilder();
-            sb.Append('[');
-            int n = 0;
-            foreach (System.Windows.Automation.AutomationElement b in buttons)
+            session = TrayFlyoutSession.Open(800);
+            openMs = session.OpenMs;
+            if (!session.Opened) err = session.Error;
+            else items = ReadFlyoutEntries(session);
+        }
+        catch (Exception ex) { err = "ERR:" + ex.GetType().Name; }
+        finally
+        {
+            if (session != null)
             {
-                string name;
-                try { name = (b.Current.Name ?? "").Trim(); } catch { continue; }
-                var r = b.Current.BoundingRectangle;
-                if (name.Length == 0 || r.IsEmpty || r.Width < 12 || r.Height < 12) continue;
-                if (n > 0) sb.Append(',');
-                sb.Append('{').Append("\"n\":\"").Append(JsonEscape(name)).Append("\",")
-                  .Append("\"x\":").Append((int)r.Left).Append(',')
-                  .Append("\"y\":").Append((int)r.Top).Append(',')
-                  .Append("\"w\":").Append((int)r.Width).Append(',')
-                  .Append("\"h\":").Append((int)r.Height).Append(',')
-                  .Append("\"i\":\"").Append(shot == null ? "" : IconFromShot(shot, wr, r)).Append("\"}");
-                n++;
+                try { session.Dispose(); } catch { }
+                if (trayDiag != null) trayDiag.Append("close=").Append(session.CloseMs).Append("ms ");
             }
-            sb.Append(']');
-            return sb.ToString();
+        }
+
+        if (items.Count == 0)
+        {
+            var fallback = TrayListRegistryEntries();
+            if (fallback.Count > 0) { items = fallback; src = "registry"; }
+        }
+        if (trayDiag != null)
+            trayDiag.Append("open=").Append(openMs).Append(' ');
+        return TrayListJson(items.Count > 0, src, sw.ElapsedMilliseconds, items, err);
+    }
+
+    private static List<TrayEntry> ReadFlyoutEntries(TrayFlyoutSession session)
+    {
+        var entries = new List<TrayEntry>();
+        IntPtr flyout = session.Handle;
+        var sw = Stopwatch.StartNew();
+
+        // 弹层还在展开动画时最后一行按钮的 BoundingRectangle 是空的（Rect.Empty），
+        // 必须等布局完成再枚举，否则 18 个图标会少掉底行。
+        int rawCount = 0;
+        var buttons = session.WaitButtons(240, out rawCount);
+        long waitMs = sw.ElapsedMilliseconds;
+        sw.Restart();
+        if (buttons.Count == 0) return entries;
+
+        // 弹层高度只够 3 行多一点：第 4 行的按钮会被窗口底边裁掉（UIA 只给 60x24，
+        // 截图里干脆没有）。先把窗口拉高到装得下全部按钮，让 WinUI 重新布局再抓图。
+        long growMs = 0;
+        if (trayGrowFlyout && GrowFlyoutToContent(flyout, buttons))
+        {
+            growMs = sw.ElapsedMilliseconds;
+            Pause(220);
+            sw.Restart();
+        }
+
+        NATIVE_RECT wr;
+        if (!GetWindowRect(flyout, out wr)) return entries;
+        int shotW = wr.Right - wr.Left;
+        int shotH = wr.Bottom - wr.Top;
+        // 抓图必须在弹层还在原位（按 150% 渲染）时做：挪到屏外后按 100% 渲染，图标会小一圈。
+        // 并且要等它真的画完（两帧指纹一致），否则底行会抓成空白。
+        System.Drawing.Bitmap shot = CaptureStable(flyout, ref wr);
+        shotW = wr.Right - wr.Left;
+        shotH = wr.Bottom - wr.Top;
+        if (shot != null && trayShotSavePath != null)
+        {
+            try { shot.Save(trayShotSavePath, System.Drawing.Imaging.ImageFormat.Png); } catch { }
+        }
+        long shotMs = sw.ElapsedMilliseconds;
+        sw.Restart();
+
+        // 枚举也必须在屏内做：窗口挪到 -30000 后 UIA 会把超出屏幕的矩形裁成 2px 高。
+        var rects = new List<System.Windows.Rect>();
+        foreach (System.Windows.Automation.AutomationElement button in buttons)
+            rects.Add(ElementRect(button));
+        NATIVE_POINT origin = new NATIVE_POINT();
+        ClientToScreen(flyout, ref origin);
+        long enumMs = sw.ElapsedMilliseconds;
+        sw.Restart();
+
+        // 图和矩形都到手了，现在才把弹层挪出屏幕（之后只剩本地计算 + 关闭）
+        bool offscreen = session.MoveOffscreen();
+        long moveMs = sw.ElapsedMilliseconds;
+        sw.Restart();
+
+        try
+        {
+            ShotPixels pixels = shot == null ? null : LockShot(shot);
+            for (int i = 0; i < buttons.Count; i++)
+            {
+                var entry = new TrayEntry();
+                entry.Index = i;
+                entry.Raw = TrayNameOf(buttons[i]);
+                entry.Name = TrayDisplayName(entry.Raw);
+                System.Windows.Rect r = rects[i];
+                if (IsUsableRect(r))
+                {
+                    entry.X = (int)Math.Round(r.Left) - origin.X;
+                    entry.Y = (int)Math.Round(r.Top) - origin.Y;
+                    entry.W = (int)Math.Round(r.Width);
+                    entry.H = (int)Math.Round(r.Height);
+                    entry.Icon = pixels == null ? "" : IconFromPixels(pixels, wr, r);
+                }
+                // 拿不到矩形的条目照样输出，坐标给 0：序号不能和 tray-click 错位
+                entries.Add(entry);
+            }
+
+            // 1) 裁剪失败先用本进程上一次成功的图（serve 常驻时最有效，且是纯确定性的）
+            foreach (var e in entries) RecallTrayIcon(e);
+
+            // 2) 再退回注册表图标（按名字匹配），保证尽量每个 icon 都非空
+            int shotIconN = 0;
+            foreach (var e in entries) if (!string.IsNullOrEmpty(e.Icon)) shotIconN++;
+            if (shotIconN < entries.Count)
+            {
+                var registry = TrayListRegistryEntriesCached();
+                if (registry.Count > 0)
+                {
+                    foreach (var e in entries)
+                    {
+                        if (!string.IsNullOrEmpty(e.Icon)) continue;
+                        // 空名字的按钮（托盘里有几个自己没 tooltip）没法按名字回退，
+                        // 强行跑一遍注册表只会白花 450ms。直接跳过。
+                        string key = NormalizeTrayName(e.Name);
+                        if (key.Length == 0) continue;
+                        foreach (var reg in registry)
+                        {
+                            string regName = NormalizeTrayName(reg.Name);
+                            if (regName.Length == 0 || string.IsNullOrEmpty(reg.Icon)) continue;
+                            if (string.Equals(regName, key, StringComparison.OrdinalIgnoreCase)
+                                || (key.Length > 0 && regName.StartsWith(key, StringComparison.OrdinalIgnoreCase)))
+                            {
+                                e.Icon = reg.Icon;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3) 这次成功的图记进进程内缓存，下一次同一项抓图失败时直接复用
+            foreach (var e in entries) RememberTrayIcon(e);
+
+            if (trayDiag != null)
+            {
+                trayDiag.Append("raw=").Append(rawCount).Append(' ')
+                    .Append("wr=").Append(wr.Left).Append(',').Append(wr.Top).Append(',')
+                    .Append(shotW).Append('x').Append(shotH).Append(' ')
+                    .Append("wait=").Append(waitMs).Append("ms grow=").Append(growMs)
+                    .Append("ms shot=").Append(shotMs)
+                    .Append("ms enum=").Append(enumMs).Append("ms")
+                    .Append(" move=").Append(moveMs).Append(offscreen ? "[off]" : "[ONSCREEN]")
+                    .Append(" build=").Append(sw.ElapsedMilliseconds).Append("ms n=").Append(entries.Count)
+                    .Append(" shotNull=").Append(shot == null ? 1 : 0)
+                    .Append(" pixNull=").Append(pixels == null ? 1 : 0)
+                    .Append(" shotIconN=").Append(shotIconN);
+                int iconOk = 0;
+                foreach (var e in entries) if (!string.IsNullOrEmpty(e.Icon)) iconOk++;
+                trayDiag.Append(" iconN=").Append(iconOk).Append(' ');
+            }
         }
         finally
         {
             if (shot != null) shot.Dispose();
-            CloseFlyout(flyHwnd);
         }
+        return entries;
     }
 
-    private static void CloseStaleFlyout()
+    /// <summary>
+    /// 弹层里的 18 个图标按钮，按行优先树序返回。
+    /// tray-list 的 i 和 tray-click 的序号必须是同一份顺序，所以两边都只走这个函数。
+    /// </summary>
+    private static List<System.Windows.Automation.AutomationElement> FlyoutButtonList(IntPtr flyout)
     {
-        IntPtr stale = FindWindow("TopLevelWindowForOverflowXamlIsland", null);
-        if (stale == IntPtr.Zero || !IsWindowVisible(stale)) return;
-        try { PostMessage(stale, 0x0010, IntPtr.Zero, IntPtr.Zero); } catch { }
-        System.Threading.Thread.Sleep(220);
-        if (IsWindowVisible(stale)) SetWindowPos(stale, IntPtr.Zero, -30000, -30000, 0, 0, 0x0001 | 0x0004 | 0x0010);
+        int ignored = 0;
+        return FlyoutButtonList(flyout, out ignored);
     }
 
-    private static IntPtr WaitFlyout(int timeoutMs)
+    private static List<System.Windows.Automation.AutomationElement> FlyoutButtonList(IntPtr flyout, out int rawCount)
     {
-        // 16ms 轮询：弹层一创建就拿到句柄，尽量在它画出第一帧之前挪走
-        int waited = 0;
-        while (waited < timeoutMs)
+        rawCount = 0;
+        var list = new List<System.Windows.Automation.AutomationElement>();
+        if (flyout == IntPtr.Zero) return list;
+        try
         {
-            IntPtr h = FindWindow("TopLevelWindowForOverflowXamlIsland", null);
-            if (h != IntPtr.Zero) return h;
-            System.Threading.Thread.Sleep(16);
-            waited += 16;
+            System.Windows.Automation.AutomationElement root =
+                System.Windows.Automation.AutomationElement.FromHandle(flyout);
+            if (root == null) return list;
+            var condition = new System.Windows.Automation.AndCondition(
+                new System.Windows.Automation.PropertyCondition(
+                    System.Windows.Automation.AutomationElement.ControlTypeProperty,
+                    System.Windows.Automation.ControlType.Button),
+                new System.Windows.Automation.PropertyCondition(
+                    System.Windows.Automation.AutomationElement.AutomationIdProperty,
+                    TrayIconAutomationId));
+            var found = root.FindAll(System.Windows.Automation.TreeScope.Descendants, condition);
+            rawCount = found.Count;
+            // 不再按矩形大小过滤：矩形异常只是坐标拿不到，序号必须保留（否则 tray-click 会错位）
+            foreach (System.Windows.Automation.AutomationElement button in found) list.Add(button);
         }
-        return IntPtr.Zero;
+        catch { }
+        return list;
     }
 
-    private static void CloseFlyout(IntPtr hwnd)
+    /// <summary>读元素矩形；拿不到给 Rect.Empty</summary>
+    private static System.Windows.Rect ElementRect(System.Windows.Automation.AutomationElement element)
     {
-        if (hwnd == IntPtr.Zero) return;
-        try { PostMessage(hwnd, 0x0010, IntPtr.Zero, IntPtr.Zero); } catch { }
-        System.Threading.Thread.Sleep(140);
-        try { if (IsWindowVisible(hwnd)) ShowWindowAsync(hwnd, 0); } catch { }
+        if (element == null) return System.Windows.Rect.Empty;
+        try { return element.Current.BoundingRectangle; }
+        catch { return System.Windows.Rect.Empty; }
+    }
+
+    private static string TrayListJson(bool ok, string src, long ms, List<TrayEntry> items, string err)
+    {
+        var sb = new StringBuilder();
+        sb.Append("{\"ok\":").Append(ok ? "true" : "false");
+        sb.Append(",\"ms\":").Append(ms);
+        sb.Append(",\"src\":\"").Append(JsonEscape(src)).Append('"');
+        if (!string.IsNullOrEmpty(err)) sb.Append(",\"err\":\"").Append(JsonEscape(err)).Append('"');
+        sb.Append(",\"items\":[");
+        for (int i = 0; i < items.Count; i++)
+        {
+            TrayEntry it = items[i];
+            if (i > 0) sb.Append(',');
+            sb.Append("{\"i\":").Append(it.Index)
+              .Append(",\"n\":\"").Append(JsonEscape(it.Name == null ? "" : it.Name))
+              .Append("\",\"t\":\"").Append(JsonEscape(it.Raw == null ? "" : it.Raw))
+              .Append("\",\"x\":").Append(it.X)
+              .Append(",\"y\":").Append(it.Y)
+              .Append(",\"w\":").Append(it.W)
+              .Append(",\"h\":").Append(it.H)
+              .Append(",\"icon\":\"").Append(JsonEscape(it.Icon == null ? "" : it.Icon))
+              .Append("\"}");
+        }
+        sb.Append("]");
+        // 诊断信息放进 JSON 字段：stdout 在哨兵之前必须是「一行纯 JSON」，main.js 直接 JSON.parse
+        if (trayDiag != null && trayDiag.Length > 0)
+            sb.Append(",\"diag\":\"").Append(JsonEscape(trayDiag.ToString().Trim())).Append('"');
+        sb.Append('}');
+        return sb.ToString();
     }
 
     private static System.Drawing.Bitmap PrintWindowBitmap(IntPtr hwnd, NATIVE_RECT wr)
     {
-        int w = wr.Right - wr.Left, h = wr.Bottom - wr.Top;
-        if (w < 8 || h < 8) return null;
-        var bmp = new System.Drawing.Bitmap(w, h);
-        using (var g = System.Drawing.Graphics.FromImage(bmp))
-        {
-            IntPtr hdc = g.GetHdc();
-            bool ok = PrintWindow(hwnd, hdc, 2);
-            g.ReleaseHdc(hdc);
-            if (!ok) { bmp.Dispose(); return null; }
-        }
-        return bmp;
-    }
-
-    // 从离屏渲染的弹层图里，按按钮位置裁出图标，并把弹层底色抠成透明
-    private static string IconFromShot(System.Drawing.Bitmap shot, NATIVE_RECT wr, System.Windows.Rect r)
-    {
+        int w = wr.Right - wr.Left;
+        int h = wr.Bottom - wr.Top;
+        if (w <= 0 || h <= 0) return null;
         try
         {
-            int x = (int)Math.Round(r.Left) - wr.Left;
-            int y = (int)Math.Round(r.Top) - wr.Top;
-            int w = (int)Math.Round(r.Width), h = (int)Math.Round(r.Height);
-            if (x < 0) { w += x; x = 0; }
-            if (y < 0) { h += y; y = 0; }
-            if (x + w > shot.Width) w = shot.Width - x;
-            if (y + h > shot.Height) h = shot.Height - y;
-            // 按钮四周有一圈焦点描边/圆角，往里收一点再取，避免描边被当成图标内容
-            int inset = Math.Max(4, (int)Math.Round(Math.Min(w, h) * 0.12));
-            x += inset; y += inset; w -= inset * 2; h -= inset * 2;
-            if (w < 8 || h < 8) return "";
-            using (var crop = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            var bmp = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (var g = System.Drawing.Graphics.FromImage(bmp))
             {
-                using (var g = System.Drawing.Graphics.FromImage(crop))
+                IntPtr hdc = g.GetHdc();
+                bool ok;
+                try { ok = PrintWindow(hwnd, hdc, 2); }   // PW_RENDERFULLCONTENT
+                finally { g.ReleaseHdc(hdc); }
+                if (!ok) { bmp.Dispose(); return null; }
+            }
+            return bmp;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>
+    /// 截图指纹：连抓两帧比对，用来确认 WinUI 已经把弹层画完（动画中途抓图会缺底行图标）。
+    /// </summary>
+    private static int ShotHash(System.Drawing.Bitmap shot)
+    {
+        ShotPixels px = LockShot(shot);
+        if (px == null || px.Data == null) return 0;
+        unchecked
+        {
+            int hash = (int)2166136261u;
+            for (int i = 0; i < px.Data.Length; i += 7)
+                hash = (hash ^ px.Data[i]) * 16777619;
+            return hash;
+        }
+    }
+
+    /// <summary>
+    /// 抓一张「画完」的弹层截图：连续两帧指纹一致、且窗口尺寸没变才算稳定，最多试 3 轮。
+    /// 这是图标时有时无的另一半成因 —— 抓图抢在 WinUI 重排之前，裁出来的格子是空的。
+    /// </summary>
+    private static System.Drawing.Bitmap CaptureStable(IntPtr flyout, ref NATIVE_RECT wr)
+    {
+        System.Drawing.Bitmap shot = null;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            if (shot != null) shot.Dispose();
+            shot = PrintWindowBitmap(flyout, wr);
+            if (shot == null) return null;
+            if (attempt == 2) break;
+            int h1 = ShotHash(shot);
+            Pause(24);
+            NATIVE_RECT wr2;
+            if (!GetWindowRect(flyout, out wr2)) break;
+            var probe = PrintWindowBitmap(flyout, wr2);
+            if (probe == null) break;
+            int h2 = ShotHash(probe);
+            bool sameSize = (wr2.Right - wr2.Left) == (wr.Right - wr.Left)
+                && (wr2.Bottom - wr2.Top) == (wr.Bottom - wr.Top);
+            probe.Dispose();
+            if (h1 == h2 && sameSize) break;
+            wr = wr2;   // 尺寸/内容变了：按新矩形重抓
+        }
+        return shot;
+    }
+
+    private sealed class ShotPixels
+    {
+        public int Width;
+        public int Height;
+        public int Stride;
+        public byte[] Data;    // BGRA
+    }
+
+    /// <summary>整张弹层截图 LockBits 一次，后面 18 个图标都从这块内存里裁（旧实现逐像素 GetPixel 太慢）</summary>
+    private static ShotPixels LockShot(System.Drawing.Bitmap shot)
+    {
+        if (shot == null) return null;
+        System.Drawing.Imaging.BitmapData data = null;
+        try
+        {
+            data = shot.LockBits(
+                new System.Drawing.Rectangle(0, 0, shot.Width, shot.Height),
+                System.Drawing.Imaging.ImageLockMode.ReadOnly,
+                System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            var pixels = new ShotPixels();
+            pixels.Width = shot.Width;
+            pixels.Height = shot.Height;
+            pixels.Stride = data.Stride;
+            pixels.Data = new byte[data.Stride * shot.Height];
+            Marshal.Copy(data.Scan0, pixels.Data, 0, pixels.Data.Length);
+            return pixels;
+        }
+        catch { return null; }
+        finally
+        {
+            if (data != null) { try { shot.UnlockBits(data); } catch { } }
+        }
+    }
+
+    /// <summary>图标缓存的键：优先用清洗后的名字（同名图标就是同一个程序），空名退回序号</summary>
+    private static string TrayIconKey(TrayEntry entry)
+    {
+        string k = NormalizeTrayName(entry.Name);
+        return k.Length == 0 ? "#" + entry.Index : k;
+    }
+
+    private static void RememberTrayIcon(TrayEntry entry)
+    {
+        if (string.IsNullOrEmpty(entry.Icon)) return;
+        string k = TrayIconKey(entry);
+        lock (trayIconCacheLock) trayIconCache[k] = entry.Icon;
+    }
+
+    private static bool RecallTrayIcon(TrayEntry entry)
+    {
+        if (!string.IsNullOrEmpty(entry.Icon)) return true;
+        string k = TrayIconKey(entry);
+        string icon;
+        lock (trayIconCacheLock)
+        {
+            if (!trayIconCache.TryGetValue(k, out icon) || string.IsNullOrEmpty(icon)) return false;
+        }
+        entry.Icon = icon;
+        return true;
+    }
+
+    /// <summary>
+    /// 从一个按钮矩形的截图里抠出图标：四边泛洪抠掉弹层底色 + 去掉四周空白 + 缩放到 48~64px。
+    /// 返回 PNG data URI；抠不出东西返回 ""。
+    /// </summary>
+    private static string IconFromPixels(ShotPixels shot, NATIVE_RECT shotRect, System.Windows.Rect r)
+    {
+        if (shot == null || shot.Data == null || !IsUsableRect(r)) return "";
+        try
+        {
+            int bx = (int)Math.Round(r.Left) - shotRect.Left;
+            int by = (int)Math.Round(r.Top) - shotRect.Top;
+            int bw = (int)Math.Round(r.Width);
+            int bh = (int)Math.Round(r.Height);
+            if (bw < 16 || bh < 16) return "";
+
+            // 往里收一圈：按钮四周有圆角和高亮描边
+            int inset = Math.Max(4, (int)Math.Round(Math.Min(bw, bh) * 0.12));
+            int sx = Math.Max(0, bx + inset);
+            int sy = Math.Max(0, by + inset);
+            int ex = Math.Min(shot.Width, bx + bw - inset);
+            int ey = Math.Min(shot.Height, by + bh - inset);
+            int w = ex - sx;
+            int h = ey - sy;
+            if (w < 8 || h < 8) return "";
+
+            byte[] crop = new byte[w * h * 4];
+            for (int y = 0; y < h; y++)
+                Buffer.BlockCopy(shot.Data, (sy + y) * shot.Stride + sx * 4, crop, y * w * 4, w * 4);
+
+            // 底色采样：左上角 + 上边中点（弹层是纯色卡片，两处采样足够）
+            int midIndex = ((h > 1 ? 1 : 0) * w + w / 2) * 4;
+            int[] bgA = new int[] { crop[0], crop[1], crop[2] };
+            int[] bgB = new int[] { crop[midIndex], crop[midIndex + 1], crop[midIndex + 2] };
+
+            bool[] isBackground = new bool[w * h];
+            var queue = new Queue<int>();
+            // 只从四条边泛洪：图标中间被前景包住的同色区域（字母 e 的孔）要保留，
+            // 否则会在图标上打出透明的洞。
+            for (int y = 0; y < h; y++)
+            {
+                for (int x = 0; x < w; x++)
                 {
-                    g.DrawImage(shot, new System.Drawing.Rectangle(0, 0, w, h),
-                        new System.Drawing.Rectangle(x, y, w, h), System.Drawing.GraphicsUnit.Pixel);
-                }
-                // 两种底色都要抠：窗口外的白底（圆角外）与按钮的深色瓦片底（圆角内）
-                var bgOuter = crop.GetPixel(Math.Min(1, w - 1), Math.Min(1, h - 1));
-                var bgTile = crop.GetPixel(w / 2, Math.Min(2, h - 1));
-                // 从边界开始泛洪抠底：只把与底色连通的部分变透明，图标内部的深色像素不会被误删
-                var transparent = new bool[w * h];
-                var queue = new System.Collections.Generic.Queue<int>();
-                for (int xx = 0; xx < w; xx++)
-                {
-                    queue.Enqueue(xx);
-                    queue.Enqueue((h - 1) * w + xx);
-                }
-                for (int yy = 0; yy < h; yy++)
-                {
-                    queue.Enqueue(yy * w);
-                    queue.Enqueue(yy * w + w - 1);
-                }
-                while (queue.Count > 0)
-                {
-                    int idx = queue.Dequeue();
-                    if (transparent[idx]) continue;
-                    int xx = idx % w, yy = idx / w;
-                    var p = crop.GetPixel(xx, yy);
-                    bool nearOuter = Math.Abs(p.R - bgOuter.R) + Math.Abs(p.G - bgOuter.G) + Math.Abs(p.B - bgOuter.B) <= 45;
-                    bool nearTile = Math.Abs(p.R - bgTile.R) + Math.Abs(p.G - bgTile.G) + Math.Abs(p.B - bgTile.B) <= 45;
-                    transparent[idx] = true;
-                    if (!nearOuter && !nearTile) continue;   // 前景像素：不再向外扩散
-                    crop.SetPixel(xx, yy, System.Drawing.Color.Transparent);
-                    if (xx > 0) queue.Enqueue(idx - 1);
-                    if (xx < w - 1) queue.Enqueue(idx + 1);
-                    if (yy > 0) queue.Enqueue(idx - w);
-                    if (yy < h - 1) queue.Enqueue(idx + w);
-                }
-                // 按 alpha 重新算包围盒
-                int minX = w, minY = h, maxX = -1, maxY = -1;
-                for (int yy = 0; yy < h; yy++)
-                {
-                    for (int xx = 0; xx < w; xx++)
+                    if (x != 0 && y != 0 && x != w - 1 && y != h - 1) continue;
+                    int p = y * w + x;
+                    int i = p * 4;
+                    if (crop[i + 3] == 0 || IsTrayBackdrop(crop, i, bgA, bgB))
                     {
-                        if (crop.GetPixel(xx, yy).A == 0) continue;
-                        if (xx < minX) minX = xx;
-                        if (yy < minY) minY = yy;
-                        if (xx > maxX) maxX = xx;
-                        if (yy > maxY) maxY = yy;
+                        isBackground[p] = true;
+                        queue.Enqueue(p);
                     }
                 }
-                if (maxX < minX || maxY < minY) return "";
-                int cw = maxX - minX + 1, ch = maxY - minY + 1;
-                using (var trimmed = crop.Clone(new System.Drawing.Rectangle(minX, minY, cw, ch),
-                    System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            }
+            while (queue.Count > 0)
+            {
+                int p = queue.Dequeue();
+                int px = p % w;
+                int py = p / w;
+                if (px > 0) VisitBackground(crop, isBackground, queue, p - 1, w, bgA, bgB);
+                if (px < w - 1) VisitBackground(crop, isBackground, queue, p + 1, w, bgA, bgB);
+                if (py > 0) VisitBackground(crop, isBackground, queue, p - w, w, bgA, bgB);
+                if (py < h - 1) VisitBackground(crop, isBackground, queue, p + w, w, bgA, bgB);
+            }
+
+            int minX = w, minY = h, maxX = -1, maxY = -1;
+            for (int y = 0; y < h; y++)
+            {
+                for (int x = 0; x < w; x++)
+                {
+                    if (isBackground[y * w + x]) continue;
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                }
+            }
+            if (maxX < minX || maxY < minY) return "";
+            int cw = maxX - minX + 1;
+            int ch = maxY - minY + 1;
+
+            // 契约要求 48~64px：太小的按比例放大
+            float k = 1f;
+            if (Math.Min(cw, ch) < 48)
+            {
+                k = 48f / Math.Min(cw, ch);
+                if (Math.Max(cw, ch) * k > 64f) k = 64f / Math.Max(cw, ch);
+                if (k < 1f) k = 1f;
+            }
+            int ow = Math.Max(1, (int)Math.Round(cw * k));
+            int oh = Math.Max(1, (int)Math.Round(ch * k));
+
+            using (var small = new System.Drawing.Bitmap(cw, ch, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                System.Drawing.Imaging.BitmapData target = small.LockBits(
+                    new System.Drawing.Rectangle(0, 0, cw, ch),
+                    System.Drawing.Imaging.ImageLockMode.WriteOnly,
+                    System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                try
+                {
+                    byte[] outBuf = new byte[target.Stride * ch];
+                    for (int y = 0; y < ch; y++)
+                    {
+                        for (int x = 0; x < cw; x++)
+                        {
+                            int src = (minY + y) * w + (minX + x);
+                            int si = src * 4;
+                            int di = y * target.Stride + x * 4;
+                            outBuf[di] = crop[si];
+                            outBuf[di + 1] = crop[si + 1];
+                            outBuf[di + 2] = crop[si + 2];
+                            outBuf[di + 3] = isBackground[src] ? (byte)0 : (byte)255;
+                        }
+                    }
+                    Marshal.Copy(outBuf, 0, target.Scan0, outBuf.Length);
+                }
+                finally { small.UnlockBits(target); }
+
                 using (var ms = new MemoryStream())
                 {
-                    trimmed.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                    if (ow == cw && oh == ch)
+                    {
+                        small.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                    else
+                    {
+                        using (var big = new System.Drawing.Bitmap(ow, oh, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                        {
+                            using (var g = System.Drawing.Graphics.FromImage(big))
+                            {
+                                g.Clear(System.Drawing.Color.Transparent);
+                                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                                g.DrawImage(small, new System.Drawing.Rectangle(0, 0, ow, oh));
+                            }
+                            big.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                        }
+                    }
                     return "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
                 }
             }
         }
         catch { return ""; }
+    }
+
+    private static bool IsTrayBackdrop(byte[] crop, int index, int[] bgA, int[] bgB)
+    {
+        return ColorClose(crop, index, bgA, 45) || ColorClose(crop, index, bgB, 45);
+    }
+
+    private static bool ColorClose(byte[] crop, int index, int[] bg, int tolerance)
+    {
+        int db = Math.Abs(crop[index] - bg[0]);
+        int dg = Math.Abs(crop[index + 1] - bg[1]);
+        int dr = Math.Abs(crop[index + 2] - bg[2]);
+        return db + dg + dr <= tolerance;
+    }
+
+    private static void VisitBackground(byte[] crop, bool[] isBackground, Queue<int> queue,
+        int p, int w, int[] bgA, int[] bgB)
+    {
+        if (isBackground[p]) return;
+        int i = p * 4;
+        if (crop[i + 3] != 0 && !IsTrayBackdrop(crop, i, bgA, bgB)) return;
+        isBackground[p] = true;
+        queue.Enqueue(p);
     }
 
     // 测试：把托盘弹层移到屏幕外后用 PrintWindow 离屏渲染，验证能否不打扰用户地取图。
@@ -1392,6 +2421,12 @@ public static class DesktopIcons
         if (string.IsNullOrEmpty(target)) return false;
         string n = NormalizeTrayName(buttonName);
         if (n.Length == 0) return false;
+        // NotifyIconSettings keeps the executable's English product name,
+        // while the Win11 XAML flyout exposes the localized display name.
+        // Match the known bilingual clients before applying prefix rules.
+        if (target.Equals("Weixin", StringComparison.OrdinalIgnoreCase) && n.StartsWith("微信", StringComparison.OrdinalIgnoreCase)) return true;
+        if (target.Equals("Wechat", StringComparison.OrdinalIgnoreCase) && n.StartsWith("微信", StringComparison.OrdinalIgnoreCase)) return true;
+        if (target.StartsWith("火绒", StringComparison.OrdinalIgnoreCase) && n.StartsWith("火绒", StringComparison.OrdinalIgnoreCase)) return true;
         if (string.Equals(n, target, StringComparison.OrdinalIgnoreCase)) return true;
         // 原生托盘按钮名经常用省略号收尾（"火绒安全软件..."），去掉后再比一次
         string trimmed = n.TrimEnd('.', '…', '⋯', '。');
@@ -1633,57 +2668,198 @@ public static class DesktopIcons
         return false;
     }
 
+    /// <summary>常驻模式的帧分隔符：main.js 按这个哨兵切分每条子命令的输出</summary>
+    private const string HelperEndMarker = "__DSH_END__";
+
     public static int Main(string[] args)
     {
         try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
         try { Console.OutputEncoding = System.Text.Encoding.UTF8; } catch { /* ignore */ }
-        string mode = args.Length > 0 ? args[0].ToLowerInvariant() : "query";
-        if (mode == "task-windows") { Console.WriteLine(TaskWindows()); return 0; }
-        if (mode == "workarea-query") { Console.WriteLine(WorkAreaState()); return 0; }
-        if (mode == "toggle-window") { Console.WriteLine(ToggleTaskWindow(args.Length > 1 ? args[1] : "")); return 0; }
-        if (mode == "anchor-dock") { Console.WriteLine(AnchorDock(args)); return 0; }
-        if (mode == "system-action") { Console.WriteLine(SystemAction(args.Length > 1 ? args[1] : "")); return 0; }
-        if (mode == "media") { Console.WriteLine(MediaKey(args.Length > 1 ? args[1] : "")); return 0; }
-        if (mode == "watchdog") { Console.WriteLine(Watchdog(args.Length > 1 ? args[1] : "", args.Length > 2 ? args[2] : "")); return 0; }
-        if (mode == "debug") { Console.WriteLine(Diagnose()); return 0; }
-        if (mode == "start-menu") { Console.WriteLine(ToggleStartMenu()); return 0; }
-        if (mode == "tray-probe") { Console.WriteLine(TrayProbe()); return 0; }
-        if (mode == "volume-get") { Console.WriteLine(VolumeGet()); return 0; }
-        if (mode == "volume-set") { Console.WriteLine(VolumeSet(args.Length > 1 ? args[1] : "")); return 0; }
-        if (mode == "volume-mute") { Console.WriteLine(VolumeMute(args.Length > 1 ? args[1] : "toggle")); return 0; }
-        if (mode == "battery") { Console.WriteLine(Battery()); return 0; }
-        if (mode == "dock-state") { Console.WriteLine(DockState()); return 0; }
-        if (mode == "tray-popup") { Console.WriteLine(TrayPopup()); return 0; }
-        if (mode == "tray-state") { Console.WriteLine(TrayState()); return 0; }
-        if (mode == "tray-click") { Console.WriteLine(TrayClick(args.Length > 1 ? args[1] : "")); return 0; }
-        if (mode == "tray-list")
+        try { timeBeginPeriod(1); } catch { }   // 短轮询要 1ms 精度，见 timeBeginPeriod 注释
+        try
         {
-            // The registry contains the tray inventory without opening the
-            // Windows flyout. Use it by default; -flyout is an explicit
-            // diagnostic fallback for systems that do not publish it.
-            if (args.Length <= 1 || args[1] == "-reg")
-            {
-                string reg = TrayListRegistry();
-                Console.WriteLine(reg == "NO_REGISTRY" ? "[]" : reg);
-            }
-            else
-            {
-                // Explicit diagnostic mode only. Normal Dock refreshes never
-                // call this path and therefore never flash the native flyout.
-                Console.WriteLine(TrayList());
-            }
+            if (args.Length > 0 && string.Equals(args[0], "serve", StringComparison.OrdinalIgnoreCase))
+                return Serve();
+            RunCommand(args);
             return 0;
         }
-        if (mode == "tray-shot") { Console.WriteLine(TrayShot(args.Length > 1 ? args[1] : "shot.png", args.Length > 2 ? args[2] : "0")); return 0; }
-        if (mode == "move") { Console.WriteLine(MoveCursor(args.Length > 1 ? args[1] : "", args.Length > 2 ? args[2] : "")); return 0; }
-        if (mode == "click") { Console.WriteLine(ClickPoint(args.Length > 1 ? args[1] : "", args.Length > 2 ? args[2] : "")); return 0; }
-        if (mode == "activate") { Console.WriteLine(Activate(args.Length > 1 ? args[1] : "")); return 0; }
-        if (mode == "windows") { Console.WriteLine(ListWindows(args.Length > 1 ? args[1] : "")); return 0; }
-        if (mode == "focus") { Console.WriteLine(FocusWindow(args.Length > 1 ? args[1] : "")); return 0; }
-        if (mode == "close-window") { Console.WriteLine(CloseWindow(args.Length > 1 ? args[1] : "")); return 0; }
-        if (mode.StartsWith("taskbar-")) { Console.WriteLine(ApplyTaskbar(mode.Substring(8))); return 0; }
-        if (mode.StartsWith("workarea-")) { Console.WriteLine(ApplyWorkArea(mode.Substring(9))); return 0; }
+        finally { try { timeEndPeriod(1); } catch { } }
+    }
+
+    /// <summary>执行一条子命令。一次性进程和 serve 常驻进程共用这一份分发。</summary>
+    public static void RunCommand(string[] args)
+    {
+        string mode = args.Length > 0 ? args[0].ToLowerInvariant() : "query";
+        if (mode == "task-windows") { Console.WriteLine(TaskWindows()); return; }
+        if (mode == "workarea-query") { Console.WriteLine(WorkAreaState()); return; }
+        if (mode == "toggle-window") { Console.WriteLine(ToggleTaskWindow(args.Length > 1 ? args[1] : "")); return; }
+        if (mode == "anchor-dock") { Console.WriteLine(AnchorDock(args)); return; }
+        if (mode == "system-action") { Console.WriteLine(SystemAction(args.Length > 1 ? args[1] : "")); return; }
+        if (mode == "media") { Console.WriteLine(MediaKey(args.Length > 1 ? args[1] : "")); return; }
+        if (mode == "watchdog") { Console.WriteLine(Watchdog(args.Length > 1 ? args[1] : "", args.Length > 2 ? args[2] : "")); return; }
+        if (mode == "debug") { Console.WriteLine(Diagnose()); return; }
+        if (mode == "start-menu") { Console.WriteLine(ToggleStartMenu()); return; }
+        if (mode == "tray-probe") { Console.WriteLine(TrayProbe()); return; }
+        if (mode == "volume-get") { Console.WriteLine(VolumeGet()); return; }
+        if (mode == "volume-set") { Console.WriteLine(VolumeSet(args.Length > 1 ? args[1] : "")); return; }
+        if (mode == "volume-mute") { Console.WriteLine(VolumeMute(args.Length > 1 ? args[1] : "toggle")); return; }
+        if (mode == "battery") { Console.WriteLine(Battery()); return; }
+        if (mode == "dock-state") { Console.WriteLine(DockState()); return; }
+        if (mode == "tray-popup") { Console.WriteLine(TrayPopup()); return; }
+        if (mode == "tray-state") { Console.WriteLine(TrayState()); return; }
+        if (mode == "tray-click")
+        {
+            // tray-click <index|name> [--dry]：--dry 只匹配不点（自测/排错）
+            string target = "";
+            bool dry = false;
+            for (int i = 1; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], "--dry", StringComparison.OrdinalIgnoreCase)) dry = true;
+                else if (target.Length == 0) target = args[i];
+            }
+            Console.WriteLine(TrayClick(target, dry));
+            return;
+        }
+        if (mode == "tray-list")
+        {
+            // 默认走 UIA 弹层（契约 v2）；-reg 是只读注册表兜底的诊断开关，--diag 追加分阶段耗时
+            bool wantRegistry = false;
+            bool diag = false;
+            trayShotSavePath = null;
+            for (int i = 1; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], "-reg", StringComparison.OrdinalIgnoreCase)) wantRegistry = true;
+                else if (string.Equals(args[i], "--diag", StringComparison.OrdinalIgnoreCase)) diag = true;
+                else if (string.Equals(args[i], "--nogrow", StringComparison.OrdinalIgnoreCase)) trayGrowFlyout = false;
+                else if (string.Equals(args[i], "--shot", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    trayShotSavePath = args[i + 1];
+                    i++;
+                }
+            }
+            if (wantRegistry)
+            {
+                var reg = TrayListRegistryEntries();
+                Console.WriteLine(TrayListJson(reg.Count > 0, "registry", 0, reg, reg.Count > 0 ? "" : "NO_REGISTRY"));
+                return;
+            }
+            if (diag) trayDiag = new StringBuilder();
+            string json = TrayList();
+            Console.WriteLine(json);
+            trayDiag = null;
+            return;
+        }
+        if (mode == "tray-shot") { Console.WriteLine(TrayShot(args.Length > 1 ? args[1] : "shot.png", args.Length > 2 ? args[2] : "0")); return; }
+        if (mode == "move") { Console.WriteLine(MoveCursor(args.Length > 1 ? args[1] : "", args.Length > 2 ? args[2] : "")); return; }
+        if (mode == "click") { Console.WriteLine(ClickPoint(args.Length > 1 ? args[1] : "", args.Length > 2 ? args[2] : "")); return; }
+        if (mode == "activate") { Console.WriteLine(Activate(args.Length > 1 ? args[1] : "")); return; }
+        if (mode == "windows") { Console.WriteLine(ListWindows(args.Length > 1 ? args[1] : "")); return; }
+        if (mode == "focus") { Console.WriteLine(FocusWindow(args.Length > 1 ? args[1] : "")); return; }
+        if (mode == "close-window") { Console.WriteLine(CloseWindow(args.Length > 1 ? args[1] : "")); return; }
+        if (mode.StartsWith("taskbar-")) { Console.WriteLine(ApplyTaskbar(mode.Substring(8))); return; }
+        if (mode.StartsWith("workarea-")) { Console.WriteLine(ApplyWorkArea(mode.Substring(9))); return; }
         Console.WriteLine(Apply(mode));
+    }
+
+    /// <summary>
+    /// 常驻模式：逐行读 stdin(UTF-8)，按 shell 规则切 argv 后等价执行子命令，
+    /// 把该子命令本该写 stdout 的内容打出来后补一行 __DSH_END__ 哨兵。
+    /// 单条失败绝不退出（先输出错误文本再哨兵），读不到输入（EOF）才退出。
+    /// 每次 spawn 进程约 79ms，Dock 频繁刷新托盘时这个常驻进程是刚需。
+    /// </summary>
+    private static int Serve()
+    {
+        var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
+        var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
+        output.AutoFlush = true;
+        output.NewLine = "\n";
+        while (true)
+        {
+            string line;
+            try { line = input.ReadLine(); }
+            catch { break; }
+            if (line == null) break;
+
+            var collected = new StringBuilder();
+            TextWriter previous = Console.Out;
+            try
+            {
+                Console.SetOut(new StringWriter(collected));
+                string[] argv = SplitCommandLine(line);
+                if (argv.Length == 0)
+                {
+                    // 空行：什么都不做，只回哨兵，调用方的心跳不会被打破
+                }
+                else if (string.Equals(argv[0], "serve", StringComparison.OrdinalIgnoreCase)
+                      || string.Equals(argv[0], "watchdog", StringComparison.OrdinalIgnoreCase))
+                {
+                    collected.Append("REFUSED: ").Append(argv[0]).Append(" is not allowed inside serve");
+                }
+                else
+                {
+                    RunCommand(argv);
+                }
+            }
+            catch (Exception ex)
+            {
+                collected.Append("ERROR ").Append(ex.GetType().Name).Append(": ").Append(ex.Message);
+            }
+            finally
+            {
+                Console.SetOut(previous);
+            }
+
+            string text = collected.ToString();
+            if (text.Length > 0)
+            {
+                output.Write(text.TrimEnd('\r', '\n'));
+                output.Write('\n');
+            }
+            output.Write(HelperEndMarker);
+            output.Write('\n');
+            output.Flush();
+        }
         return 0;
+    }
+
+    /// <summary>按 shell 规则切 argv：支持 "双引号包裹带空格路径"，内部 \" 反转义</summary>
+    private static string[] SplitCommandLine(string line)
+    {
+        var parts = new List<string>();
+        if (line == null) return parts.ToArray();
+        var sb = new StringBuilder();
+        bool inQuotes = false;
+        bool hasToken = false;
+        for (int i = 0; i < line.Length; i++)
+        {
+            char c = line[i];
+            if (c == '\\' && i + 1 < line.Length && line[i + 1] == '"')
+            {
+                sb.Append('"');
+                hasToken = true;
+                i++;
+                continue;
+            }
+            if (c == '"')
+            {
+                inQuotes = !inQuotes;
+                hasToken = true;
+                continue;
+            }
+            if (!inQuotes && (c == ' ' || c == '\t'))
+            {
+                if (hasToken)
+                {
+                    parts.Add(sb.ToString());
+                    sb.Length = 0;
+                    hasToken = false;
+                }
+                continue;
+            }
+            sb.Append(c);
+            hasToken = true;
+        }
+        if (hasToken) parts.Add(sb.ToString());
+        return parts.ToArray();
     }
 }

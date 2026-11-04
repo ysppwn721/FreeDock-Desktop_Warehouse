@@ -55,30 +55,55 @@ body.hidden #dock {
   background: transparent;
   padding: 0 0 2px;
   transform-origin: 50% 92%;
-  transform: translateY(calc(var(--dock-lift, 0px) * -1)) scale(var(--dock-scale, 1));
+  /* 只走 transform（合成器动画）；缓存布局/样式/绘制，条目内部变化不牵连整条 Dock。 */
+  transform: translate3d(0, calc(var(--dock-lift, 0px) * -1), 0) scale(var(--dock-scale, 1));
   transition: transform .09s linear;
+  contain: layout style paint;
   outline: none;
 }
 
-.dock-item:hover .dock-icon {
-  background: rgba(255, 255, 255, 0.62);
-  border-color: color-mix(in srgb, var(--dock-accent, #4aa3ff) 55%, #ffffff);
-  box-shadow: inset 0 1px 0 #fff, 0 8px 18px color-mix(in srgb, var(--dock-accent, #4aa3ff) 26%, transparent);
+/* 悬停光晕：原来挂在 .dock-icon 的 box-shadow 上（每项都要重新光栅化），
+   现在收敛到条目自己的伪元素，只过渡 opacity，交给合成器；
+   contain:paint 只会裁到条目边界，也裁不到正在过渡的阴影。 */
+.dock-item::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 16px;
+  background: radial-gradient(54% 58% at 50% 70%,
+    color-mix(in srgb, var(--dock-accent, #4aa3ff) 34%, transparent),
+    color-mix(in srgb, var(--dock-accent, #4aa3ff) 10%, transparent) 58%,
+    transparent 80%);
+  opacity: 0;
+  transition: opacity 140ms ease;
+  pointer-events: none;
+  z-index: 0;
 }
 
-.dock-item:active { transform: translateY(-2px) scale(0.94); }
+.dock-item:hover::before { opacity: 1; }
+
+.dock-item:hover .dock-icon {
+  /* 只换颜色，不碰 box-shadow/背景图，过渡成本最低。 */
+  background-image: none;
+  background-color: rgba(255, 255, 255, 0.62);
+  border-color: color-mix(in srgb, var(--dock-accent, #4aa3ff) 55%, #ffffff);
+}
+
+.dock-item:active { transform: translate3d(0, -2px, 0) scale(0.94); }
 
 .dock-icon {
   position: relative;
+  z-index: 1;
   width: var(--icon-size);
   height: var(--icon-size);
   display: grid;
   place-items: center;
   border-radius: 15px;
-  background: linear-gradient(160deg, rgba(255, 255, 255, 0.66), rgba(233, 249, 253, 0.34));
+  background-color: transparent;
+  background-image: linear-gradient(160deg, rgba(255, 255, 255, 0.66), rgba(233, 249, 253, 0.34));
   border: 1px solid rgba(255, 255, 255, 0.8);
   box-shadow: inset 0 1px 0 #fff, 0 4px 10px rgba(36, 64, 107, 0.1);
-  transition: background 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+  transition: background-color 140ms ease, border-color 140ms ease;
 }
 
 .dock-icon img {
@@ -302,7 +327,7 @@ body.hidden #dock {
 .dock-status { display: none; position: absolute; bottom: 140px; left: 50%; transform: translateX(-50%); padding: 10px 16px; border-radius: 10px; background: #243e60; color: white; font-size: 12px; max-width: 80vw; }
 .dock-status.open { display: block; }
 @media (max-width: 760px) { .dock-battery { display: none !important; } .sys-btn { width: 30px; } #dock { padding-inline: 8px; gap: 0; } .dock-sep { margin-inline: 3px; } }
-@media (prefers-reduced-motion: reduce) { #dock, .dock-icon, .sys-btn { transition: none; } .dock-item { transform: none; } }
+@media (prefers-reduced-motion: reduce) { #dock, .dock-icon, .sys-btn, .dock-item::before { transition: none; } .dock-item { transform: none; } }
 
 /* ---------- 自绘托盘面板 ---------- */
 .tray-panel {
@@ -364,9 +389,8 @@ body.hidden #dock {
 /* 选中态：不要实体描边（像被框住），只用柔光和下方一条小横杠 */
 .dock-item.kbd-sel .dock-icon {
   border-color: color-mix(in srgb, var(--dock-accent, #4aa3ff) 45%, #fff);
-  box-shadow: inset 0 1px 0 #fff,
-    0 10px 26px color-mix(in srgb, var(--dock-accent, #4aa3ff) 42%, transparent);
 }
+.dock-item.kbd-sel::before { opacity: 1; }
 .dock-item.kbd-sel::after {
   content: "";
   position: absolute;
