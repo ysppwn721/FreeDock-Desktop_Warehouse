@@ -1399,6 +1399,19 @@ async function tryActivateShortcut(itemPath) {
  * 激活后再守两秒：有的应用（如魔戒）被系统短暂夺焦后会把窗口自己缩回托盘，
  * 用户看到的是“点了一下又没了”。这里复查窗口状态，没顶住就再前置一次。
  */
+/**
+ * 判断一个窗口是不是“用户眼里的窗口”。
+ * QQ/微信这类应用会常驻一些 48×56 之类的小助手窗口，它们可见但用户根本看不见；
+ * 只要它们还活着，就不能算“应用已经打开”，否则会误判成无需恢复。
+ */
+function isUsableWindow(w) {
+  if (!w || !w.t) return false;
+  if (w.m) return true;
+  const width = Number(w.w) || 0;
+  const height = Number(w.h2) || 0;
+  return !!w.v && width >= 80 && height >= 60;
+}
+
 function keepWindowUp(exe) {
   [700, 1600].forEach((delay) => {
     setTimeout(() => {
@@ -1407,7 +1420,7 @@ function keepWindowUp(exe) {
           const res = await runDesktopIconsExe('windows', [exe], 1200);
           if (!res.ok || !res.out) return;
           const list = JSON.parse(res.out);
-          const shown = Array.isArray(list) && list.some((w) => w && w.v && !w.m);
+          const shown = Array.isArray(list) && list.some((w) => isUsableWindow(w) && w.v);
           if (!shown) await runDesktopIconsExe('activate', [exe], 2500);
         } catch (_) { /* ignore */ }
       })();
@@ -1422,7 +1435,7 @@ async function restoreFromTrayIfHidden(itemPath, exe) {
   let wins;
   try { wins = JSON.parse(listed.out); } catch (_) { return false; }
   if (!Array.isArray(wins) || !wins.length) return false;
-  if (wins.some((w) => w && (w.v || w.m))) return false; // 还有正常窗口，走 activate
+  if (wins.some(isUsableWindow)) return false; // 还有用户看得见的窗口，走 activate
   const name = path.basename(itemPath, path.extname(itemPath)).trim();
   if (!name) return false;
   const res = await runDesktopIconsExe('tray-click', [name], 6000);
@@ -1492,7 +1505,13 @@ function registerIpc() {
   handle('dock:items', () => dockItems);
   handle('dock:open', async (itemPath, newInstance) => {
     const item = dockItems.find((i) => i.path === itemPath);
-    if (!item) return { ok: false, error: '条目已失效' };
+    // 条目可能刚被任务栏快照清掉（应用隐藏到托盘后 Dock 里就不再有它），
+    // 但用户点的路径依然有效——直接按普通条目打开，别报“条目已失效”。
+    if (!item) {
+      const fallback = String(itemPath || '');
+      if (fallback && fs.existsSync(fallback)) return openItemPath(fallback);
+      return { ok: false, error: '条目已失效' };
+    }
     if (!newInstance) {
       const exe = item.exe || resolveAppExe(itemPath);
       let live = [];
@@ -1501,8 +1520,7 @@ function registerIpc() {
         const result = await runDesktopIconsExe('windows', [exe], 2500);
         if (result.ok && result.out) {
           try {
-            live = JSON.parse(result.out).filter((w) => w && w.t && (w.v || w.m) &&
-              (w.m || (Number(w.w) >= 80 && Number(w.h2) >= 60)));
+            live = JSON.parse(result.out).filter(isUsableWindow);
             liveRead = true;
           } catch (_) { /* use the current taskbar snapshot */ }
         }
@@ -1542,9 +1560,8 @@ function registerIpc() {
     try {
       const list = JSON.parse(res.out);
       if (!Array.isArray(list)) return [];
-      // 只列真实可见/最小化的窗口：隐藏窗口多是应用的内部/辅助窗口，强行显示会把应用卡住
-      const shown = list.filter((w) => w && w.t && (w.v || w.m) &&
-        (w.m || (Number(w.w) >= 80 && Number(w.h2) >= 60)));
+      // 只列真实可见/最小化的窗口：隐藏窗口和 48×56 之类的小助手窗口都不算
+      const shown = list.filter(isUsableWindow);
       return preview ? windowPreviews(shown) : shown;
     } catch (error) { if (fresh) throw error; return []; }
   });
@@ -1615,18 +1632,39 @@ function registerIpc() {
     try { list = JSON.parse(out); } catch (_) { return { ok: false, error: '托盘数据解析失败' }; }
     const seen = new Map();
     const items = [];
+    // 注册表里混着大量“非托盘”的常驻进程（Explorer、nvcontainer、wpscloudsvr、
+    // electron 宿主）以及同一 exe 的多条状态项；面板只保留用户真正认识的那一个。
+    const NOISE_NAME = /^(electron|explorer|nvcontainer|nvdisplay|wpscloudsvr|textinputhost|searchhost|startmenuexperiencehost)/i;
+    const NOISE_EXE = /^(explorer|nvcontainer|wpscloudsvr)\.exe$/i;
+    const byExe = new Map();
     for (const entry of list) {
       const full = String((entry && entry.n) || '').trim();
       if (!full) continue;
+      const exe = String((entry && entry.e) || '').trim();
+      if (NOISE_NAME.test(full) || (exe && NOISE_EXE.test(path.basename(exe)))) continue;
+      if (/没有正在运行/.test(full)) continue;
       const preLabel = String((entry && entry.l) || '').trim();
       let short = preLabel || full.split(/[\r\n]/)[0].split(/[:：·]/)[0].trim();
       if (short.length > 12) short = short.slice(0, 12);
       if (!short) short = '托盘';
+      const key = exe ? exe.toLowerCase() : short.toLowerCase();
+      const previous = byExe.get(key);
+      // 同一 exe 有多条（火绒：U盘防护 + 安全软件），保留名字更完整的那个
+      if (previous) {
+        const helperName = /(U盘|防护|拦截)/;
+        const shorter = short.length < previous.short.length;
+        const sameLengthHelper = short.length === previous.short.length && helperName.test(short) && !helperName.test(previous.short);
+        if (shorter || sameLengthHelper) continue;
+        const index = items.indexOf(previous.item);
+        if (index >= 0) items.splice(index, 1);
+      }
       const count = (seen.get(short) || 0) + 1;
       seen.set(short, count);
       const label = count > 1 ? `${short} ${count}` : short;
       const mappedIcon = trayMappedIcon(entry, full, label);
-      items.push({ name: full, label, icon: mappedIcon || String((entry && entry.i) || ''), exe: String((entry && entry.e) || ''), x: entry.x, y: entry.y, w: entry.w, h: entry.h });
+      const item = { name: full, label, icon: mappedIcon || String((entry && entry.i) || ''), exe, x: entry.x, y: entry.y, w: entry.w, h: entry.h };
+      items.push(item);
+      byExe.set(key, { short, item });
     }
     return { ok: true, items };
   }
@@ -1694,21 +1732,46 @@ function registerIpc() {
     if (!target) return { ok: false, error: '空托盘条目' };
     const executable = String(exe || '').trim();
     if (executable && fs.existsSync(executable)) {
+      // Multi-window clients (QQ/WeChat and similar) must receive their own
+      // tray callback. A generic SetForegroundWindow can leave a Chromium UI
+      // visually present but unable to accept mouse input.
+      let nativeWindows = [];
+      try {
+        const listed = await runDesktopIconsExe('windows', [executable], 2200);
+        if (listed.ok && listed.out) nativeWindows = JSON.parse(listed.out) || [];
+      } catch (_) { /* activation fallback below */ }
+      const multiWindow = Array.isArray(nativeWindows) && nativeWindows.length > 1;
+      const multiThreadClient = /(?:^|[\\/])(QQ|Weixin|微信)(?:\.exe)?$/i.test(executable);
+      // 托盘图标的点击本来就该交给应用自己处理：火绒、微信这类点托盘图标是
+      // “打开主界面/恢复窗口”，而 SetForegroundWindow 只会把背后的进程窗口
+      // 顶上来（火绒的 HipsTray 根本没有可见窗口，看起来就是没反应）。
+      // 所以所有条目都先走原生托盘回调，失败再退回普通激活。
+      const trayResult = await runDesktopIconsExe('tray-click', [target], 15000);
+      const trayOut = String(trayResult.out || '').trim();
+      if (trayResult.ok && /^(DIRECT|INVOKED|CLICKED)$/.test(trayOut)) {
+        log('tray callback delivered:', executable, trayOut);
+        return { ok: true, out: trayOut };
+      }
+      log('tray callback failed, trying activation:', executable, trayOut || trayResult.error, multiWindow ? 'multi' : '');
       // Registry-backed entries carry the owning executable. Prefer the
       // normal application activation path so a click never opens the native
       // flyout on modern XAML taskbars.
+      // HipsTray.exe 这类“托盘宿主”进程没有用户可见窗口，激活只会把隐藏的
+      // 辅助窗口拉出来（看起来就是没反应），所以这类条目只走托盘回调。
+      const trayHost = /tray/i.test(path.basename(executable));
+      if (trayHost) {
+        log('tray host needs native callback:', executable, trayOut || trayResult.error);
+        return { ok: false, error: '这个托盘图标只能通过系统托盘打开' };
+      }
       const activated = await runDesktopIconsExe('activate', [executable], 3000);
       if (activated.ok && activated.out === 'ACTIVATED') {
         log('tray app activated without flyout:', executable);
         return { ok: true, out: 'ACTIVATED' };
       }
-      const launched = await shell.openPath(executable);
-      if (!launched) {
-        log('tray app launched without flyout:', executable);
-        return { ok: true, out: 'LAUNCHED' };
-      }
-      log('tray executable activation failed:', executable, launched);
-      return { ok: false, error: launched || '托盘应用未能激活' };
+      // 千万不要直接 shell.openPath 托盘 exe：HipsTray.exe 这类辅助进程不接受
+      // 直接启动，会弹“Windows 无法访问指定设备/路径”的系统错误框。
+      log('tray entry could not be opened:', executable, trayOut || activated.out || activated.error);
+      return { ok: false, error: '这个托盘图标只能通过系统托盘打开' };
     }
     const res = await runDesktopIconsExe('tray-click', [target], 15000);
     const out = String(res.out || '').trim();

@@ -12,6 +12,7 @@ using Microsoft.Win32;
 // 输出：HIDDEN | SHOWN | NOTFOUND | BADMODE
 public static class DesktopIcons
 {
+    private static bool trayPopupHidden;
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
 
@@ -860,7 +861,10 @@ public static class DesktopIcons
         int width = rect.Right - rect.Left;
         int height = rect.Bottom - rect.Top;
         if (width <= 0 || height <= 0) return "NORECT";
-        SetForegroundWindow(fly);
+        if (trayPopupHidden)
+            SetWindowPos(fly, IntPtr.Zero, -30000, -30000, 0, 0, 0x0001 | 0x0004 | 0x0010);
+        else
+            SetForegroundWindow(fly);
         return "OK," + rect.Left + "," + rect.Top + "," + width + "," + height;
     }
 
@@ -878,7 +882,10 @@ public static class DesktopIcons
         string direct = TrayClickDirect(appName);
         if (direct == "DIRECT") return direct;
         CloseStaleFlyout();
-        string popup = TrayPopup();
+        trayPopupHidden = true;
+        string popup;
+        try { popup = TrayPopup(); }
+        finally { trayPopupHidden = false; }
         if (popup != "OK" && !popup.StartsWith("OK,")) return "NO_FLYOUT";
         IntPtr flyHwnd = WaitFlyout(2200);
         if (flyHwnd == IntPtr.Zero) return "NO_FLYOUT";
@@ -1379,17 +1386,23 @@ public static class DesktopIcons
         return sb.ToString();
     }
 
-    /// <summary>托盘按钮名常带状态后缀（"QQ: 12345678\n声音: 开启…"、"微信（3）"），按前缀匹配，避免误中 "QQ音乐"</summary>
+    /// <summary>托盘按钮名常带状态后缀（"QQ: 12345678\n声音: 开启…"、"微信（3）"、"火绒安全软件..."），按前缀匹配，避免误中 "QQ音乐"</summary>
     private static bool TrayNameMatches(string buttonName, string target)
     {
         if (string.IsNullOrEmpty(target)) return false;
         string n = NormalizeTrayName(buttonName);
         if (n.Length == 0) return false;
         if (string.Equals(n, target, StringComparison.OrdinalIgnoreCase)) return true;
+        // 原生托盘按钮名经常用省略号收尾（"火绒安全软件..."），去掉后再比一次
+        string trimmed = n.TrimEnd('.', '…', '⋯', '。');
+        if (trimmed.Length > 0 && string.Equals(trimmed, target, StringComparison.OrdinalIgnoreCase)) return true;
         if (n.StartsWith(target + ":", StringComparison.OrdinalIgnoreCase)) return true;
         if (n.StartsWith(target + "：", StringComparison.OrdinalIgnoreCase)) return true;
         if (n.StartsWith(target + "(", StringComparison.OrdinalIgnoreCase)) return true;
         if (n.StartsWith(target + "（", StringComparison.OrdinalIgnoreCase)) return true;
+        // 目标名是按钮名去掉省略号后的前缀（"火绒安全软件" vs "火绒安全软件（已启用）"）
+        if (target.Length >= 3 && trimmed.Length > target.Length &&
+            trimmed.StartsWith(target, StringComparison.OrdinalIgnoreCase)) return true;
         return false;
     }
 
