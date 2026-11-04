@@ -46,7 +46,7 @@ contextBridge.exposeInMainWorld('dock', {
   volumeMute: () => ipcRenderer.invoke('dock:volume-mute'),
   battery: () => ipcRenderer.invoke('dock:battery'),
   trayList: (force) => ipcRenderer.invoke('dock:tray-list', !!force),
-  trayClick: (name) => ipcRenderer.invoke('dock:tray-click', String(name || '')),
+  trayClick: (name, exe) => ipcRenderer.invoke('dock:tray-click', String(name || ''), String(exe || '')),
   media: (action) => ipcRenderer.invoke('dock:media', String(action || '')),
   displaySwitch: () => ipcRenderer.invoke('dock:display-switch'),
   screenClip: () => ipcRenderer.invoke('dock:screen-clip'),

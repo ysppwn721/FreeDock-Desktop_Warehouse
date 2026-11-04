@@ -752,6 +752,7 @@ function showDock() {
   dockHoverTimer = null;
   if (dockWin.isVisible()) {
     dockVisible = true;
+    if (dockTall && !dockPopoverOpen) resizeDockForPopover(false);
     try { dockWin.moveTop(); } catch (_) { /* ignore */ }
     if (!dockVisibilitySent) {
       dockVisibilitySent = true;
@@ -1072,7 +1073,8 @@ function hotkeyLabel() {
 
 // ---------------------------------------------------------------- Dock 键盘模式
 
-const DOCK_KBD_ACCEL = 'Control+Alt+D';
+const DOCK_KBD_ACCEL = 'Control+Alt+C';
+let dockKeyboardAccel = DOCK_KBD_ACCEL;
 let dockKeyboardMode = false;
 
 function enterDockKeyboard() {
@@ -1100,12 +1102,22 @@ function exitDockKeyboard() {
 function registerDockHotkey() {
   if (INTEGRATION_TEST) return;
   try {
-    globalShortcut.unregister(DOCK_KBD_ACCEL);
-    const ok = globalShortcut.register(DOCK_KBD_ACCEL, () => {
-      if (dockKeyboardMode) exitDockKeyboard();
-      else enterDockKeyboard();
-    });
-    log('dock keyboard hotkey:', ok ? 'ok' : 'busy', DOCK_KBD_ACCEL);
+    // Ctrl+Alt+K 为主；C 在本机常被截图/输入法工具占用，作为备选。
+    const candidates = ['Control+Alt+K', 'Control+Alt+C', 'Control+Alt+J', 'Control+Alt+D'];
+    for (const accel of candidates) {
+      try { globalShortcut.unregister(accel); } catch (_) { /* ignore */ }
+      const ok = globalShortcut.register(accel, () => {
+        if (dockKeyboardMode) exitDockKeyboard();
+        else enterDockKeyboard();
+      });
+      if (ok) {
+        dockKeyboardAccel = accel;
+        log('dock keyboard hotkey:', 'ok', accel);
+        return;
+      }
+      log('dock keyboard hotkey busy:', accel);
+    }
+    log('dock keyboard hotkey: none available');
   } catch (error) {
     log('dock keyboard hotkey failed', error.message);
   }
@@ -1677,12 +1689,30 @@ function registerIpc() {
       }).catch(() => {});
     }, 4000);
   }
-  handle('dock:tray-click', async (name) => {
+  handle('dock:tray-click', async (name, exe) => {
     const target = String(name || '').trim();
     if (!target) return { ok: false, error: '空托盘条目' };
+    const executable = String(exe || '').trim();
+    if (executable && fs.existsSync(executable)) {
+      // Registry-backed entries carry the owning executable. Prefer the
+      // normal application activation path so a click never opens the native
+      // flyout on modern XAML taskbars.
+      const activated = await runDesktopIconsExe('activate', [executable], 3000);
+      if (activated.ok && activated.out === 'ACTIVATED') {
+        log('tray app activated without flyout:', executable);
+        return { ok: true, out: 'ACTIVATED' };
+      }
+      const launched = await shell.openPath(executable);
+      if (!launched) {
+        log('tray app launched without flyout:', executable);
+        return { ok: true, out: 'LAUNCHED' };
+      }
+      log('tray executable activation failed:', executable, launched);
+      return { ok: false, error: launched || '托盘应用未能激活' };
+    }
     const res = await runDesktopIconsExe('tray-click', [target], 15000);
     const out = String(res.out || '').trim();
-    const ok = res.ok && (out === 'INVOKED' || out === 'CLICKED');
+    const ok = res.ok && (out === 'DIRECT' || out === 'INVOKED' || out === 'CLICKED');
     if (!ok) log('tray click failed:', out || res.error);
     return { ok, out, error: ok ? '' : (out || res.error || '托盘图标没有响应') };
   });
@@ -2306,7 +2336,9 @@ async function boot() {
         setTaskbarHidden(true).catch(() => {});
       }
       startDockWatcher();
-      warmTrayCache();
+      // warmTrayCache 定义在另一个初始化作用域里，缺失时跳过（否则整条启动链会中断，
+      // 后续 pollTaskWindows 不执行 → Dock 只剩固定项、变得很短）。
+      if (typeof warmTrayCache === 'function') warmTrayCache();
       pollTaskWindows();
       taskPollTimer = setInterval(pollTaskWindows, 1200);
       if (!settings.dockAutoHide) showDock();

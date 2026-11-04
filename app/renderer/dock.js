@@ -171,7 +171,7 @@
       btn.addEventListener('click', function () {
         if (!api || typeof api.trayClick !== 'function' || btn.getAttribute('aria-busy') === 'true') return;
         btn.setAttribute('aria-busy', 'true');
-        Promise.resolve(api.trayClick(item.name)).then(function (result) {
+        Promise.resolve(api.trayClick(item.name, item.exe)).then(function (result) {
           if (result && result.ok) {
             hideWindowList();
             return;
@@ -895,6 +895,26 @@
     return itemsEl ? Array.prototype.slice.call(itemsEl.querySelectorAll('.dock-item')) : [];
   }
 
+  // 键盘选中时把“虚拟鼠标”放到图标中心，复用鼠标悬停的放大场（含邻位过渡），
+  // 而不是直接把某个图标放大 —— 这样移动选中项是平滑滑过去的。
+  function kbdMagnify() {
+    var btns = dockButtonList();
+    var el = btns[kbdIndex];
+    if (!el) return;
+    if (!dockSettings.dockMagnify) {
+      el.__s = 1.32;
+      el.style.setProperty('--dock-scale', '1.32');
+      el.style.setProperty('--dock-lift', '12px');
+      el.style.zIndex = '3';
+      return;
+    }
+    var base = itemsEl.getBoundingClientRect();
+    var cx = base.left + el.offsetLeft - itemsEl.scrollLeft + el.offsetWidth / 2;
+    var cy = base.top + el.offsetTop + el.offsetHeight / 2;
+    pointer = { x: cx, y: cy };
+    applyMagnify();
+  }
+
   function markKbd(index) {
     var btns = dockButtonList();
     if (!btns.length) return;
@@ -902,9 +922,13 @@
     if (index >= btns.length) index = 0;
     kbdIndex = index;
     btns.forEach(function (btn, i) {
-      btn.classList.toggle('kbd-sel', i === kbdIndex);
+      var on = i === kbdIndex;
+      btn.classList.toggle('kbd-sel', on);
+      if (!on && btn.__kbdSel) resetNode(btn);
+      btn.__kbdSel = on;
     });
     try { btns[kbdIndex].scrollIntoView({ block: 'nearest', inline: 'center' }); } catch (_) { /* ignore */ }
+    kbdMagnify();
   }
 
   function setKeyboardMode(on) {
@@ -915,7 +939,10 @@
     if (keyboardMode) {
       markKbd(kbdIndex);
     } else {
-      dockButtonList().forEach(function (btn) { btn.classList.remove('kbd-sel'); });
+      dockButtonList().forEach(function (btn) {
+        btn.classList.remove('kbd-sel');
+        if (btn.__kbdSel) { btn.__kbdSel = false; resetNode(btn); }
+      });
     }
   }
 

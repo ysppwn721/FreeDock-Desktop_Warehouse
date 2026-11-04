@@ -56,13 +56,14 @@ body.hidden #dock {
   padding: 0 0 2px;
   transform-origin: 50% 92%;
   transform: translateY(calc(var(--dock-lift, 0px) * -1)) scale(var(--dock-scale, 1));
+  transition: transform .09s linear;
   outline: none;
 }
 
 .dock-item:hover .dock-icon {
   background: rgba(255, 255, 255, 0.62);
-  border-color: rgba(255, 255, 255, 0.95);
-  box-shadow: inset 0 1px 0 #fff, 0 8px 18px rgba(36, 64, 107, 0.18);
+  border-color: color-mix(in srgb, var(--dock-accent, #4aa3ff) 55%, #ffffff);
+  box-shadow: inset 0 1px 0 #fff, 0 8px 18px color-mix(in srgb, var(--dock-accent, #4aa3ff) 26%, transparent);
 }
 
 .dock-item:active { transform: translateY(-2px) scale(0.94); }
@@ -357,9 +358,13 @@ body.hidden #dock {
 
 /* ---------- 键盘模式 ---------- */
 .dock-item.kbd-sel {
-  outline: 3px solid var(--dock-accent, #4aa3ff);
-  outline-offset: 2px;
+  outline: none;
   border-radius: 14px;
+}
+.dock-item.kbd-sel .dock-icon {
+  border-color: var(--dock-accent, #4aa3ff);
+  box-shadow: inset 0 1px 0 #fff, 0 0 0 2px color-mix(in srgb, var(--dock-accent, #4aa3ff) 55%, transparent),
+    0 12px 24px color-mix(in srgb, var(--dock-accent, #4aa3ff) 34%, transparent);
 }
 body.kbd-mode #dock:focus-within { box-shadow: 0 16px 44px rgba(20, 45, 80, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 0 0 2px var(--dock-accent, #4aa3ff); }
 .kbd-hint {
@@ -369,7 +374,7 @@ body.kbd-mode #dock:focus-within { box-shadow: 0 16px 44px rgba(20, 45, 80, 0.28
   bottom: 9.4em;
   padding: 6px 14px;
   border-radius: 999px;
-  background: rgba(9, 14, 26, .74);
+  background: color-mix(in srgb, var(--dock-accent, #4aa3ff) 22%, rgba(9, 14, 26, .8));
   color: #eaf2ff;
   font-size: 12px;
   letter-spacing: .3px;
@@ -379,6 +384,15 @@ body.kbd-mode #dock:focus-within { box-shadow: 0 16px 44px rgba(20, 45, 80, 0.28
   box-shadow: 0 8px 24px rgba(8, 18, 34, .35);
 }
 .dock-item.is-active .dock-dot { background: var(--dock-accent, #3f7fd0); }
+
+/* 强调色：滑杆与系统按钮也跟着变，设置里改颜色能立刻看见 */
+#volumePanel input[type="range"],
+.vol-slider,
+#brightnessSlider { accent-color: var(--dock-accent, #4aa3ff); }
+.sys-btn:hover,
+.dock-clock:hover { color: var(--dock-accent, #4aa3ff); }
+.quick-tile:hover { border-color: color-mix(in srgb, var(--dock-accent, #4aa3ff) 60%, transparent); }
+.quick-tile[aria-pressed="true"] { border-color: var(--dock-accent, #4aa3ff); }
 
 /* 真实托盘图标：截屏取到的位图直接铺在徽标位置 */
 .tray-badge.has-icon {

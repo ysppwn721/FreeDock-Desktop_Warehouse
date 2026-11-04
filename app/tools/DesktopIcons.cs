@@ -872,6 +872,11 @@ public static class DesktopIcons
     public static string TrayClick(string appName)
     {
         if (string.IsNullOrWhiteSpace(appName)) return "BADARGS";
+        // NotifyIcon buttons are still hosted by Explorer's toolbar even when
+        // the overflow flyout is closed. Send the icon's callback directly so
+        // clicking the custom Dock does not flash the native tray UI.
+        string direct = TrayClickDirect(appName);
+        if (direct == "DIRECT") return direct;
         CloseStaleFlyout();
         string popup = TrayPopup();
         if (popup != "OK" && !popup.StartsWith("OK,")) return "NO_FLYOUT";
@@ -916,6 +921,61 @@ public static class DesktopIcons
         mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
         CloseFlyout(flyHwnd);
         return "CLICKED";
+    }
+
+    private static string TrayClickDirect(string appName)
+    {
+        IntPtr tray = FindWindow("Shell_TrayWnd", null);
+        if (tray == IntPtr.Zero) return "NOTFOUND";
+        IntPtr notify = FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null);
+        IntPtr pager = FindWindowEx(notify, IntPtr.Zero, "SysPager", null);
+        IntPtr toolbar = FindWindowEx(pager, IntPtr.Zero, "ToolbarWindow32", null);
+        if (toolbar == IntPtr.Zero) toolbar = FindWindowEx(notify, IntPtr.Zero, "ToolbarWindow32", null);
+        if (toolbar == IntPtr.Zero) toolbar = FindWindowEx(tray, IntPtr.Zero, "ToolbarWindow32", null);
+        if (toolbar == IntPtr.Zero) return "NOTFOUND";
+        int count = SendMessage(toolbar, 0x0418, IntPtr.Zero, IntPtr.Zero).ToInt32(); // TB_BUTTONCOUNT
+        if (count <= 0) return "NOTFOUND";
+        uint toolbarPid;
+        GetWindowThreadProcessId(toolbar, out toolbarPid);
+        IntPtr process = OpenProcess(0x0008 | 0x0010 | 0x0020 | 0x0400, false, toolbarPid);
+        if (process == IntPtr.Zero) return "NOTFOUND";
+        IntPtr remote = IntPtr.Zero;
+        try
+        {
+            remote = VirtualAllocEx(process, IntPtr.Zero, (UIntPtr)512, 0x1000 | 0x2000, 0x04);
+            if (remote == IntPtr.Zero) return "NOTFOUND";
+            string target = NormalizeTrayName(appName);
+            for (int index = 0; index < count; index++)
+            {
+                SendMessage(toolbar, 0x0417, new IntPtr(index), remote); // TB_GETBUTTON
+                byte[] button = new byte[64];
+                UIntPtr read;
+                if (!ReadProcessMemory(process, remote, button, (UIntPtr)button.Length, out read)) continue;
+                long data = BitConverter.ToInt64(button, 16); // TBBUTTON64.dwData
+                if (data == 0) continue;
+                byte[] notifyData = new byte[512];
+                if (!ReadProcessMemory(process, new IntPtr(data), notifyData, (UIntPtr)notifyData.Length, out read)) continue;
+                long ownerValue = BitConverter.ToInt64(notifyData, 0);
+                uint uid = BitConverter.ToUInt32(notifyData, 8);
+                uint callback = BitConverter.ToUInt32(notifyData, 12);
+                if (ownerValue == 0 || callback == 0) continue;
+                string tip = Encoding.Unicode.GetString(notifyData, 32, 256).TrimEnd('\0');
+                if (!TrayNameMatches(tip, target)) continue;
+                IntPtr owner = new IntPtr(ownerValue);
+                // The shell sends the registered callback message back to the
+                // owner window; left-up is the standard NotifyIcon click event.
+                PostMessage(owner, callback, new IntPtr(uid), new IntPtr(0x0201));
+                PostMessage(owner, callback, new IntPtr(uid), new IntPtr(0x0202));
+                System.Threading.Thread.Sleep(120);
+                return "DIRECT";
+            }
+            return "NOTFOUND";
+        }
+        finally
+        {
+            if (remote != IntPtr.Zero) VirtualFreeEx(process, remote, UIntPtr.Zero, 0x8000);
+            CloseHandle(process);
+        }
     }
 
     /// <summary>从注册表读取托盘图标清单（名称 + 原始图标），全程不打开系统托盘弹层</summary>

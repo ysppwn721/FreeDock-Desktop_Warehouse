@@ -1,4 +1,4 @@
-# FreeDock & Desktop Warehouse
+﻿# FreeDock & Desktop Warehouse
 
 A Windows desktop "warehouse" plus a taskbar-replacement Dock, built on Electron with zero npm
 dependencies. It hides the desktop icons and the Windows taskbar, then gives you a translucent
@@ -16,7 +16,7 @@ Dock at the bottom of the screen.
 - **System controls in the Dock** — start menu, file manager, clock, volume (Core Audio),
   battery, custom system-tray panel, Windows settings shortcuts.
 - **Multi-monitor** — the Dock follows the cursor across displays, or stays on the one you pick.
-- **Keyboard mode** — `Ctrl+Alt+D` focuses the Dock: `←/→` select, `Enter` open,
+- **Keyboard mode** — `Ctrl+Alt+C` focuses the Dock: `←/→` select, `Enter` open,
   `↑` window list, `1-9` switch window, `Esc` exit.
 - **Theme editor and log viewer** — accent color, glass opacity, presets; tail the runtime log
   from the settings page.
