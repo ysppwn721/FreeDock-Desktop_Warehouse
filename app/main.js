@@ -224,6 +224,10 @@ let dockLiveDisplayId = null;
 // 助手改常驻后单次只需百毫秒级，但弹层会闪一下，所以仍然给 60s 缓存。
 const TRAYS_LIST_TTL = 60 * 1000;
 let trayListCache = { at: 0, items: [] };
+// warmTrayCache 定义在 registerIpc() 里，启动链在另一个作用域拿不到它。
+// 以前这里用 typeof 兜底，结果函数永远不存在、预热从来没跑过，第一次点托盘
+// 面板总要现场等系统弹层（0.7~1.4s）。改成从 registerIpc 里回填引用。
+let warmTrayCacheRef = null;
 // 自绘托盘面板读取列表时要短暂唤起系统托盘弹层，弹层会抢走焦点。
 // 这段时间里不要因为丢焦/光标判断把 Dock 收起来，否则面板一闪就没。
 let dockBusy = false;
@@ -2210,12 +2214,17 @@ function registerIpc() {
     if (trayListCache.items.length && Date.now() - trayListCache.at < TRAYS_LIST_TTL) return;
     trayWarmTimer = setTimeout(() => {
       collectTrayItems().then((res) => {
-        if (!res.ok) return;
+        if (!res.ok) {
+          log('tray cache warm failed:', res.error || 'unknown');
+          return;
+        }
         trayListCache = { at: Date.now(), items: res.items };
         log('tray cache warmed:', res.items.length);
-      }).catch(() => {});
+      }).catch((error) => log('tray cache warm failed:', error.message));
     }, 4000);
   }
+  // 启动链在模块作用域，拿不到这里的局部函数：回填一个引用给它。
+  warmTrayCacheRef = warmTrayCache;
   handle('dock:tray-click', async (first, second, third) => {
     // 新协议 trayClick(index, name)；兼容旧协议 trayClick(name, exe)。
     const arg1 = String(first == null ? '' : first).trim();
@@ -2925,7 +2934,7 @@ async function boot() {
       startDockWatcher();
       // warmTrayCache 定义在另一个初始化作用域里，缺失时跳过（否则整条启动链会中断，
       // 后续 pollTaskWindows 不执行 → Dock 只剩固定项、变得很短）。
-      if (typeof warmTrayCache === 'function') warmTrayCache();
+      if (typeof warmTrayCacheRef === 'function') warmTrayCacheRef();
       pollTaskWindows();
       scheduleTaskPoll(1200);
       if (!settings.dockAutoHide) showDock();
