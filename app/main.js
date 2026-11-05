@@ -38,6 +38,15 @@ const DEBUG_PORT = (DEBUG_PORT_ARG && DEBUG_PORT_ARG.split('=')[1]) || process.e
 if (DEBUG_PORT) {
   app.commandLine.appendSwitch('remote-debugging-port', String(DEBUG_PORT));
 }
+// 内存开关：--software-render（或 DOCK_SOFTWARE_RENDER=1）关掉硬件加速。
+// 实测 GPU 进程本身要占两百多 MB（Chromium 的 GPU 侧缓冲/着色器缓存），而 Dock 只有
+// 一条 200px 高的条、主面板是静态网格，用软件光栅完全够用，关掉能直接省掉整个 GPU
+// 进程。默认仍然开硬件加速，需要在启动参数里显式打开这个开关。
+const SOFTWARE_RENDER = process.argv.includes('--software-render')
+  || process.env.DOCK_SOFTWARE_RENDER === '1';
+if (SOFTWARE_RENDER) {
+  app.disableHardwareAcceleration();
+}
 const DATA_DIR = path.join(STATE_ROOT, 'data');
 const BACKUPS_DIR = path.join(STATE_ROOT, 'backups');
 const LOGS_DIR = path.join(STATE_ROOT, 'logs');
@@ -1638,8 +1647,50 @@ function positionWindow() {
   } catch (err) { log('positionWindow failed', err); }
 }
 
+// 面板是整屏透明窗口 + 一个完整渲染进程，常驻着要 110MB 左右的工作集。
+// 隐藏超过 PANEL_TEARDOWN_MS 就把窗口 Destroy 掉，把渲染进程还给系统，
+// 下次呼出时再重建（重建 + 渲染 122 条大约 300~500ms，可以接受）。
+// 窗口销毁后 win 会被 'closed' 回调置空，所以这里要允许「没有窗口」的状态。
+// --panel-teardown-ms=8000 可以临时调短（内存测量/调试用）。
+const PANEL_TEARDOWN_ARG = process.argv.find((arg) => arg.startsWith('--panel-teardown-ms='));
+const PANEL_TEARDOWN_MS = PANEL_TEARDOWN_ARG
+  ? Math.max(1000, Number(PANEL_TEARDOWN_ARG.split('=')[1]) || 0)
+  : 5 * 60 * 1000;
+let panelTeardownTimer = null;
+
+function schedulePanelTeardown() {
+  clearTimeout(panelTeardownTimer);
+  panelTeardownTimer = null;
+  // 截图/集成测试/安全模式需要窗口一直在，别拆
+  if (SAFE_MODE || INTEGRATION_TEST || quitting) return;
+  panelTeardownTimer = setTimeout(() => {
+    panelTeardownTimer = null;
+    if (quitting || !win || win.isDestroyed() || win.isVisible()) return;
+    if (modalOpen || nativeDialogOpen) { schedulePanelTeardown(); return; }
+    perfCount.panelTeardown = (perfCount.panelTeardown || 0) + 1;
+    log('panel teardown (hidden for', Math.round(PANEL_TEARDOWN_MS / 60000), 'min)');
+    win.destroy();
+  }, PANEL_TEARDOWN_MS);
+}
+
 function showPanel() {
-  if (!win || win.isDestroyed()) return;
+  if (!win || win.isDestroyed()) {
+    // 窗口已被回收：重建一个，等首帧画好再走正常的显示流程
+    log('showPanel (recreating window)');
+    createWindow();
+    if (!win) return;
+    let shown = false;
+    const again = () => {
+      if (shown) return;
+      shown = true;
+      if (win && !win.isDestroyed()) showPanel();
+    };
+    win.once('ready-to-show', again);
+    setTimeout(again, 1200);
+    return;
+  }
+  clearTimeout(panelTeardownTimer);
+  panelTeardownTimer = null;
   log('showPanel');
   blurGuardUntil = Date.now() + (hasShownOnce ? 500 : 3500);
   hasShownOnce = true;
@@ -1660,11 +1711,14 @@ function hidePanel() {
   log('hidePanel (hotkey/explicit)');
   clearTimeout(blurTimer);
   win.hide();
+  schedulePanelTeardown();
   hideDock();
 }
 
 function togglePanel() {
-  if (!win || win.isDestroyed()) return;
+  // 窗口可能已经被空闲回收（见 schedulePanelTeardown），这时必须走重建分支，
+  // 否则热键会「按了没反应」。
+  if (!win || win.isDestroyed()) { showPanel(); return; }
   if (win.isVisible()) hidePanel();
   else showPanel();
 }
@@ -3324,6 +3378,8 @@ if (!gotLock) {
     clearInterval(trayStateTimer);
     clearTimeout(dockHideTimer);
     clearTimeout(dockHoverTimer);
+    clearTimeout(panelTeardownTimer);
+    panelTeardownTimer = null;
     helperStop('quit');
     flushLogSync();
     try { if (dockWin && !dockWin.isDestroyed()) dockWin.destroy(); } catch (_) { /* ignore */ }
