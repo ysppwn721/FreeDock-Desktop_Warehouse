@@ -306,7 +306,7 @@ function normalize(patch, current) {
     dockFollowCursor: cleanBool(take('dockFollowCursor'), baseValue('dockFollowCursor')),
     dockAccent: cleanColor(take('dockAccent'), baseValue('dockAccent')),
     dockTint: clampInt(take('dockTint'), 20, 92, baseValue('dockTint')),
-    trayPanel: cleanEnum(take('trayPanel'), ['custom', 'native'], baseValue('trayPanel')),
+    trayPanel: cleanEnum(take('trayPanel'), ['custom', 'native', 'host'], baseValue('trayPanel')),
     updatedAt: clampInt(take('updatedAt'), 0, Number.MAX_SAFE_INTEGER, baseValue('updatedAt')),
   };
 }

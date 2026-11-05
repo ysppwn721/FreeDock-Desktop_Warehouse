@@ -145,4 +145,43 @@ QQ/微信来消息时任务栏图标会闪，这个状态在 UIA 里叫 `HelpTex
 * **限制（写在这里免得以后重复踩）**：前台是全屏窗口时 Windows 会把任务栏按住不让合成，
   UIA 树是空的。这时返回 `buttons: []`，主进程按「这轮没读到，保留上一轮的红点」处理，
   连续失败 3 次才退避 5 分钟。
-* 耗时目标 ≤400ms（首次 UIA 初始化会慢一些）；只在 Dock 可见时轮询（4 秒一次，Dock 弹出的瞬间再补一次）。
+* 耗时目标 ≤400ms（首次 UIA 初始化会慢一些）；只在 Dock 可见时轮询（8 秒一次，Dock 弹出的瞬间再补一次）。
+
+## 7. `tray-host start|stop|status|list|click`（实验：自己当托盘宿主）
+
+前面两条路都是「从系统手里读」：`tray-list` 读弹层（慢、只有被折叠的图标、需要任务栏先显示），
+`attention` 也要先显示任务栏。这条路反过来 —— **我们抢注 `Shell_TrayWnd` 窗口类，让应用把图标送给我们**，
+每次 NIM_ADD/MODIFY/DELETE 都原样转发给 explorer，所以真任务栏的行为一点不变。
+参考实现：Seelen-UI（Rust/Tauri，GPL-3.0）的 dev 模式转发、ManagedShell。
+
+```json
+{"ok":true,"running":true,"hwnd":29428102,"ms":16}              // start
+{"ok":true,"ms":8,"src":"host","items":[{"i":0,"n":"Windows 资源管理器","t":"","label":"…","exe":"…","e":"…","ver":0,"cb":1225,"x":0,"y":0,"w":0,"h":0,"icon":"data:image/png;base64,…","icon32":"…"}]}
+{"ok":true,"how":"CLICKED","button":"left","i":13,"ver":0,"pmOk":3,"pmFail":0,"ms":3}   // click
+{"ok":true,"running":false,"ms":7}                              // stop
+```
+
+要点（都是实测踩出来的）：
+
+* **UIPI**：本进程 High 完整性、应用 Medium，建窗后必须
+  `ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW)`，否则登记消息被内核静默丢弃（表现为 items=0）。
+* **Win11 的 `dwData==1` 载荷不是 x64 `NOTIFYICONDATAW`**，而是「12 字节信封 + 32 位指针版结构」：
+  `0..3` magic `0x34753423`、`4..7` NIM 类型、`8..11` bodySize(940)、`12` hWnd(4)、`16` uID、
+  `20` uFlags、`24` uCallbackMessage、`28` hIcon(4)、`32` szTip(WCHAR[128])，version 在 body+796。
+  按 x64 解析会得到 `cbSize=880096291`、tip 被截掉前几个字。
+* **转发**：`SendMessageTimeoutW(explorer 的 Shell_TrayWnd, WM_COPYDATA, …, SMTO_ABORTIFHUNG, 1000)`；
+  explorer 按 Z 序找「不是自己」的那个 `Shell_TrayWnd`。
+* **安全性**：每条 ADD 都转发给了 explorer，所以宿主进程就算意外死掉，用户托盘里的图标一个不会少；
+  新应用在我们死后注册时会自然回到 explorer（那时它又是最新的 `Shell_TrayWnd`）。
+* **点击**：`PostMessage(owner, callbackMessage, …)` —— 应用调过 `NIM_SETVERSION ≥ 4` 时用
+  `wParam=MAKELONG(x,y)`、`lParam=MAKELONG(msg, uid)`，否则 `wParam=uid`、`lParam=MAKELONG(msg,0)`。
+  **一次只发一套 payload**：右键盘同时发 v4+legacy 会让菜单刚弹出就被第二条关掉。
+  左键 `WM_LBUTTONDOWN/UP`（+`NIN_SELECT`）、右键 `WM_RBUTTONDOWN/UP`（+`WM_CONTEXTMENU`）、
+  中键 `WM_MBUTTON*`、双击 `WM_LBUTTONDBLCLK`。
+* **宿主窗口活在常驻 `serve` 进程里**（消息线程就是那个进程的主线程）。一次性 spawn 会随进程退出而丢宿主；
+  app 退出前用 `execFileSync` 同步发 `tray-host stop`（先销毁窗口再广播 `TaskbarCreated`）。
+* **`start` 失败必须熔断**：先确认 explorer 的 `Shell_TrayWnd` 存在，失败返回
+  `{"ok":false,"error":"NO_EXPLORER_TRAY"}` 并还原，绝不留下半成品。
+* 已知差异：不走 `TaskbarCreated` 广播的应用在我们启动后不会补登记（重启那个应用即可）。
+  所以 `tray-list`（读弹层）不能删 —— 它是 `custom`/`native` 两种模式和兜底的来源。
+

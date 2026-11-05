@@ -2443,7 +2443,13 @@ function registerIpc() {
   async function collectTrayItems() {
     const fixture = readTrayFixture();
     if (fixture) return { ok: true, items: fixture, src: 'fixture' };
-    const res = await runDesktopIconsExe('tray-list', [], 12000);
+    // 两种来源：
+    //   native（默认）= 读系统「隐藏的图标」弹层（UIA + 截图），只有被折叠的图标；
+    //   host（实验）= 自己注册 Shell_TrayWnd 当托盘宿主，应用把图标送来（带真 HICON），
+    //                 拿到的是**全部**托盘图标（含任务栏上直接可见的那些），也不需要
+    //                 把任务栏请回来。实现细节见 docs/tray-api-v2.md 的 tray-host 一节。
+    const hostMode = settings.trayPanel === 'host';
+    const res = await runDesktopIconsExe(hostMode ? 'tray-host' : 'tray-list', hostMode ? ['list'] : [], 12000);
     const out = String(res.out || '').trim();
     if (!res.ok) return { ok: false, error: res.error || '调用托盘失败' };
     let payload = null;
@@ -2624,6 +2630,32 @@ function registerIpc() {
   // 启动链在模块作用域，拿不到这里的局部函数：回填一个引用给它。
   warmTrayCacheRef = warmTrayCache;
   handle('dock:tray-click', async (first, second, third) => {
+    // host 模式（实验）：图标是我们自己收的，点击直接给应用 owner 窗口发 SHELL 消息，
+    // 不碰系统弹层、也不需要任务栏。第三个参数在 host 模式下是鼠标键
+    // （'right' 弹应用自己的右键菜单）。
+    if (settings.trayPanel === 'host') {
+      const hostRef = /^\d+$/.test(String(first == null ? '' : first).trim())
+        ? String(first).trim()
+        : String(second || '').trim();
+      const button = /^right$/i.test(String(third || '').trim()) ? 'right' : 'left';
+      if (!hostRef) return { ok: false, error: '空托盘条目' };
+      const hostArgs = ['click', hostRef];
+      if (button === 'right') hostArgs.push('--button=right');
+      const startedAt = Date.now();
+      const hostRes = await runDesktopIconsExe('tray-host', hostArgs, 6000);
+      const hostOut = String(hostRes.out || '').trim();
+      let hostParsed = null;
+      if (hostOut.startsWith('{')) {
+        try { hostParsed = JSON.parse(hostOut); } catch (_) { hostParsed = null; }
+      }
+      if (hostRes.ok && hostParsed && hostParsed.ok === true) {
+        log('tray host click:', hostRef, button, `${Date.now() - startedAt}ms`);
+        return { ok: true, how: 'HOST', button };
+      }
+      log('tray host click failed:', hostRef, button,
+        (hostParsed && hostParsed.error) || hostRes.error || hostOut, `${Date.now() - startedAt}ms`);
+      return { ok: false, error: '托盘图标没有响应', out: hostOut };
+    }
     // 新协议 trayClick(index, name)；兼容旧协议 trayClick(name, exe)。
     const arg1 = String(first == null ? '' : first).trim();
     let index = '';
@@ -3336,6 +3368,13 @@ async function boot() {
       // warmTrayCache 定义在另一个初始化作用域里，缺失时跳过（否则整条启动链会中断，
       // 后续 pollTaskWindows 不执行 → Dock 只剩固定项、变得很短）。
       if (typeof warmTrayCacheRef === 'function') warmTrayCacheRef();
+      // host 模式：常驻助手进程一起来就把托盘宿主张起来（窗口活在 serve 进程里，
+      // 一次性 spawn 会随进程退出而丢掉）。start 内部失败会熔断还原，不会留半成品。
+      if (settings.trayPanel === 'host' && !SAFE_MODE) {
+        runDesktopIconsExe('tray-host', ['start'], 6000)
+          .then((res) => log('tray host start:', String(res.out || res.error || '').slice(0, 160)))
+          .catch((error) => log('tray host start failed:', error.message));
+      }
       pollTaskWindows();
       scheduleTaskPoll(1200);
       if (!settings.dockAutoHide) showDock();
@@ -3380,6 +3419,14 @@ if (!gotLock) {
     clearTimeout(dockHoverTimer);
     clearTimeout(panelTeardownTimer);
     panelTeardownTimer = null;
+    // host 模式下先把托盘窗口交还 explorer（它会把 Shell_TrayWnd 类重新注册回来），
+    // 必须在 helperStop 之前同步做完：这个窗口在我们进程里，进程一退就没了。
+    if (settings && settings.trayPanel === 'host' && fs.existsSync(DESKTOP_ICONS_EXE) && !SAFE_MODE) {
+      try {
+        execFileSync(DESKTOP_ICONS_EXE, ['tray-host', 'stop'], { windowsHide: true, timeout: 5000, stdio: 'ignore' });
+        log('tray host stopped on quit');
+      } catch (_) { /* ignore */ }
+    }
     helperStop('quit');
     flushLogSync();
     try { if (dockWin && !dockWin.isDestroyed()) dockWin.destroy(); } catch (_) { /* ignore */ }

@@ -384,6 +384,9 @@ public static class DesktopIcons
     [DllImport("user32.dll")]
     private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool attach);
 
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
 
     private const uint GW_OWNER = 4;
     private const int GWL_EXSTYLE = -20;
@@ -3688,21 +3691,93 @@ public static class DesktopIcons
         return new IntPtr(1);
     }
 
+    private const uint ThTrayDataMagic = 0x34753423u;
+
+    private static string TrayHostReadWString(byte[] buffer, int offset, int maxChars)
+    {
+        int limit = Math.Min(buffer.Length, offset + maxChars * 2);
+        int end = offset;
+        while (end + 1 < limit)
+        {
+            if (buffer[end] == 0 && buffer[end + 1] == 0) break;
+            end += 2;
+        }
+        if (end <= offset) return "";
+        try { return Encoding.Unicode.GetString(buffer, offset, end - offset); }
+        catch { return ""; }
+    }
+
     private static void TrayHostParse(ThCopyData cds)
     {
-        int structSize = Marshal.SizeOf(typeof(ThNotifyIconData));
-        int capacity = structSize + 32;
+        int capacity = 4096;
         int size = (int)Math.Min((long)cds.cbData, (long)capacity);
-        if (size < 16) return;
+        if (size < 12) return;
         byte[] buffer = new byte[capacity];
         Marshal.Copy(cds.lpData, buffer, 0, size);
+        if (BitConverter.ToUInt32(buffer, 0) == ThTrayDataMagic) TrayHostParseCompact(buffer, size);
+        else TrayHostParseLegacy(buffer, size);
+    }
+
+    /// <summary>
+    /// Win11 实际发来的是「12 字节信封 + 32 位指针版 NOTIFYICONDATA」：
+    /// 0=magic(0x34753423) 4=NIM_* 8=body 长度 12=信封后的结构体。
+    /// 结构体: hWnd(4) uID(4) uFlags(4) uCallback(4) hIcon(4) szTip(256B) ...
+    /// </summary>
+    private static void TrayHostParseCompact(byte[] buffer, int size)
+    {
+        int notifyMessage = BitConverter.ToInt32(buffer, 4);
+        int bodySize = BitConverter.ToInt32(buffer, 8);
+        if (bodySize < 20 || bodySize > 4096) bodySize = size - 12;
+        IntPtr owner = new IntPtr(BitConverter.ToInt32(buffer, 12));
+        if (owner == IntPtr.Zero) return;
+        uint uid = BitConverter.ToUInt32(buffer, 16);
+        uint flags = BitConverter.ToUInt32(buffer, 20);
+        uint callback = BitConverter.ToUInt32(buffer, 24);
+        IntPtr icon = new IntPtr(BitConverter.ToInt32(buffer, 28));
+        string tip = TrayHostReadWString(buffer, 32, 128);
+        int versionOffset = 12 + 796;
+        uint version = (versionOffset + 4 <= size && versionOffset - 12 + 4 <= bodySize) ? BitConverter.ToUInt32(buffer, versionOffset) : 0u;
+        TrayHostRecordRaw(bodySize, flags, version, uid, tip, buffer);
+
+        if (notifyMessage == 2)
+        {
+            lock (trayHostLock)
+            {
+                for (int i = trayHostEntries.Count - 1; i >= 0; i--)
+                {
+                    TrayHostEntry item = trayHostEntries[i];
+                    if (item.Hwnd == owner && item.Uid == uid) trayHostEntries.RemoveAt(i);
+                }
+            }
+            return;
+        }
+        if (notifyMessage == 4)
+        {
+            lock (trayHostLock)
+            {
+                foreach (TrayHostEntry item in trayHostEntries)
+                {
+                    if (item.Hwnd == owner && item.Uid == uid) { if (version != 0) item.Version = version; return; }
+                }
+            }
+            return;
+        }
+        TrayHostUpsert(owner, uid, Guid.Empty, flags, callback, icon, tip, version);
+    }
+
+    private static void TrayHostParseLegacy(byte[] buffer, int size)
+    {
+        int structSize = Marshal.SizeOf(typeof(ThNotifyIconData));
+        int capacity = Math.Max(structSize + 32, size);
+        byte[] copy = new byte[capacity];
+        Array.Copy(buffer, copy, Math.Min(buffer.Length, capacity));
         ThNotifyIconData nid;
-        GCHandle pin = GCHandle.Alloc(buffer, GCHandleType.Pinned);
+        GCHandle pin = GCHandle.Alloc(copy, GCHandleType.Pinned);
         try { nid = (ThNotifyIconData)Marshal.PtrToStructure(pin.AddrOfPinnedObject(), typeof(ThNotifyIconData)); }
         finally { pin.Free(); }
 
         int cb = (int)nid.cbSize;
-        if (cb < 16) return;
+        if (cb < 16 || cb > 4096) return;
         IntPtr owner = nid.hWnd;
         if (owner == IntPtr.Zero) return;
         uint uid = cb >= 20 ? nid.uID : 0u;
@@ -3714,23 +3789,9 @@ public static class DesktopIcons
         uint version = cb >= versionOffset + 4 ? nid.uVersionOrTimeout : 0u;
         int guidOffset = Marshal.OffsetOf(typeof(ThNotifyIconData), "guidItem").ToInt32();
         Guid guid = (cb >= guidOffset + 16) ? nid.guidItem : Guid.Empty;
-
         TrayHostRecordRaw(cb, flags, version, uid, tip, buffer);
 
-        // NIM_SETVERSION：只带 cbSize/hWnd/uID/uVersion，不当作新登记。
-        if (version != 0 && flags == 0 && icon == IntPtr.Zero && (tip == null || tip.Length == 0))
-        {
-            lock (trayHostLock)
-            {
-                foreach (TrayHostEntry item in trayHostEntries)
-                {
-                    if (item.Hwnd == owner && item.Uid == uid) { item.Version = version; return; }
-                }
-            }
-            return;
-        }
-
-        // NIM_DELETE 推断：不带任何更新字段。真正的窗口销毁会在 list 时按 IsWindow 清掉。
+        if (version != 0 && flags == 0 && icon == IntPtr.Zero && (tip == null || tip.Length == 0)) return;
         if (flags == 0 && version == 0 && icon == IntPtr.Zero && (tip == null || tip.Length == 0))
         {
             lock (trayHostLock)
@@ -3743,17 +3804,20 @@ public static class DesktopIcons
             }
             return;
         }
+        TrayHostUpsert(owner, uid, guid, flags, callback, icon, tip, version);
+    }
 
+    private static void TrayHostUpsert(IntPtr owner, uint uid, Guid guid, uint flags, uint callback, IntPtr icon, string tip, uint version)
+    {
         IntPtr iconCopy = IntPtr.Zero;
         if (icon != IntPtr.Zero)
         {
             try { iconCopy = CopyIcon(icon); }
             catch { iconCopy = IntPtr.Zero; }
         }
-
-        TrayHostEntry entry = null;
         lock (trayHostLock)
         {
+            TrayHostEntry entry = null;
             foreach (TrayHostEntry item in trayHostEntries)
             {
                 if (item.Hwnd == owner && item.Uid == uid && item.Guid == guid) { entry = item; break; }
@@ -3779,7 +3843,6 @@ public static class DesktopIcons
             }
         }
     }
-
     private static string TrayHostThreadBody(ManualResetEventSlim ready)
     {
         IntPtr hwnd = IntPtr.Zero;
@@ -3889,6 +3952,35 @@ public static class DesktopIcons
         return "{\"ok\":true,\"running\":" + (trayHostHwnd != IntPtr.Zero ? "true" : "false") + ",\"hwnd\":" + trayHostHwnd.ToInt64() + ",\"items\":" + count + ",\"ms\":0}";
     }
 
+    private static readonly Dictionary<string, string> trayHostExeNameCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    private static string TrayHostExeName(string exe)
+    {
+        if (string.IsNullOrEmpty(exe)) return "";
+        lock (trayHostExeNameCache)
+        {
+            string cached;
+            if (trayHostExeNameCache.TryGetValue(exe, out cached)) return cached;
+        }
+        string name = "";
+        try
+        {
+            if (File.Exists(exe))
+            {
+                FileVersionInfo info = FileVersionInfo.GetVersionInfo(exe);
+                name = (info.FileDescription ?? "").Trim();
+                if (name.Length == 0) name = (info.ProductName ?? "").Trim();
+            }
+        }
+        catch { }
+        if (name.Length == 0)
+        {
+            try { name = Path.GetFileNameWithoutExtension(exe) ?? ""; } catch { }
+        }
+        lock (trayHostExeNameCache) { trayHostExeNameCache[exe] = name; }
+        return name;
+    }
+
     private static string TrayHostList()
     {
         var watch = Stopwatch.StartNew();
@@ -3913,12 +4005,15 @@ public static class DesktopIcons
             if (!exeCache.TryGetValue(key, out exe)) { exe = TrayHostExe(entry.Hwnd); exeCache[key] = exe; }
             string tip = entry.Tip != null ? entry.Tip : "";
             string name = TrayDisplayName(tip);
+            if (name.Length == 0) name = TrayHostExeName(exe);
+            string label = name;
             items.Append("{\"i\":").Append(index)
                  .Append(",\"n\":\"").Append(JsonEscape(name)).Append('"')
                  .Append(",\"t\":\"").Append(JsonEscape(tip)).Append('"')
-                 .Append(",\"label\":\"").Append(JsonEscape(name)).Append('"')
+                 .Append(",\"label\":\"").Append(JsonEscape(label)).Append('"')
                  .Append(",\"exe\":\"").Append(JsonEscape(exe)).Append('"')
-                 .Append(",\"x\":0,\"y\":0,\"w\":0,\"h\":0")
+                 .Append(",\"e\":\"").Append(JsonEscape(exe)).Append('"')
+                 .Append(",\"ver\":").Append(entry.Version).Append(",\"cb\":").Append(entry.Callback).Append(",\"x\":0,\"y\":0,\"w\":0,\"h\":0")
                  .Append(",\"icon\":\"").Append(entry.Icon48 != null ? entry.Icon48 : "").Append('"');
             if (!string.IsNullOrEmpty(entry.Icon32)) items.Append(",\"icon32\":\"").Append(entry.Icon32).Append('"');
             items.Append('}');
@@ -3943,6 +4038,108 @@ public static class DesktopIcons
         return sb.ToString();
     }
 
+    private static bool trayHostForceV4;
+    private static bool trayHostRightUp;
+    private static int trayHostPostOk;
+    private static int trayHostPostFail;
+
+    private static void TryBringAppToForeground(uint pid)
+    {
+        IntPtr target = IntPtr.Zero;
+        try
+        {
+            EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                uint wpid;
+                GetWindowThreadProcessId(h, out wpid);
+                if (wpid != pid) return true;
+                if (!IsWindowVisible(h)) return true;
+                if (GetWindow(h, 4 /*GW_OWNER*/) != IntPtr.Zero) return true;
+                target = h;
+                return false;
+            }, IntPtr.Zero);
+        }
+        catch { }
+        if (target == IntPtr.Zero) return;
+        try
+        {
+            uint dummy;
+            uint targetThread = GetWindowThreadProcessId(target, out dummy);
+            uint myThread = GetCurrentThreadId();
+            bool attached = false;
+            try
+            {
+                attached = AttachThreadInput(myThread, targetThread, true);
+                SetForegroundWindow(target);
+                BringWindowToTop(target);
+            }
+            finally
+            {
+                if (attached) AttachThreadInput(myThread, targetThread, false);
+            }
+        }
+        catch { }
+    }
+    // 只发一套 payload：ver>=4 用 v4（wParam=屏幕坐标、lParam=事件|uid<<16），
+    // 否则用 legacy（wParam=uid、lParam=事件）。绝不能两套都发——真实托盘应用
+    // 会把第二次消息当成「再点一下」，菜单刚弹出就被关掉。
+    private static string trayHostClickMode;   // 诊断用：Environment DSH_CLICK_MODE 覆盖默认单 payload 策略
+    private static string trayHostClickLog;    // 诊断用：Environment DSH_CLICK_DEBUG 指向追加日志文件
+
+    private static void HostClickTrace(string line)
+    {
+        try
+        {
+            if (trayHostClickLog == null) trayHostClickLog = Environment.GetEnvironmentVariable("DSH_CLICK_DEBUG");
+            if (string.IsNullOrEmpty(trayHostClickLog)) return;
+            File.AppendAllText(trayHostClickLog, DateTime.Now.ToString("HH:mm:ss.fff") + " " + line + "\n");
+        }
+        catch { }
+    }
+
+    private static void PostIconEvent(TrayHostEntry hit, int eventCode, IntPtr point)
+    {
+        bool ok;
+        if (trayHostClickMode == null) trayHostClickMode = Environment.GetEnvironmentVariable("DSH_CLICK_MODE");
+        string mode = trayHostClickMode != null ? trayHostClickMode : "";
+        bool v4 = hit.Version >= 4 || trayHostForceV4;
+        IntPtr v4Param = new IntPtr((int)((hit.Uid & 0xFFFF) << 16) | (eventCode & 0xFFFF));
+        IntPtr legacyW = new IntPtr(unchecked((int)hit.Uid));
+        if (mode == "cb_v4" || mode == "both_v4")
+        {
+            ok = PostMessageW(hit.Hwnd, hit.Callback, point, v4Param);
+            if (ok) trayHostPostOk++; else trayHostPostFail++;
+            HostClickTrace("cb_v4 ev=" + eventCode + " ok=" + ok + " hwnd=" + hit.Hwnd.ToInt64() + " cb=" + hit.Callback + " uid=" + hit.Uid + " ver=" + hit.Version);
+        }
+        if (mode == "cb_legacy" || mode == "both_legacy")
+        {
+            ok = PostMessageW(hit.Hwnd, hit.Callback, legacyW, new IntPtr(eventCode));
+            if (ok) trayHostPostOk++; else trayHostPostFail++;
+            HostClickTrace("cb_legacy ev=" + eventCode + " ok=" + ok);
+        }
+        if (mode == "direct" || mode == "both_legacy" || mode == "both_v4")
+        {
+            if (eventCode != ThWmNull)
+            {
+                ok = PostMessageW(hit.Hwnd, (uint)eventCode, legacyW, point);
+                if (ok) trayHostPostOk++; else trayHostPostFail++;
+                HostClickTrace("direct ev=" + eventCode + " ok=" + ok);
+            }
+            return;
+        }
+        if (mode.Length == 0)
+        {
+            // 默认：只发一套 payload，且一律走 uCallbackMessage。
+            // 实测（Electron 测试图标 ver=0）：legacy 编码 wParam=uid / lParam=鼠标消息 能触发；
+            // 直接 PostMessage(hwnd, WM_LBUTTONDOWN, ...) 和 v4 编码它都不理。
+            if (eventCode == ThWmNull) { ok = true; }
+            else if (v4) ok = PostMessageW(hit.Hwnd, hit.Callback, point, v4Param);
+            else ok = PostMessageW(hit.Hwnd, hit.Callback, legacyW, new IntPtr(eventCode));
+            HostClickTrace("default ev=" + eventCode + " v4=" + v4 + " ok=" + ok + " hwnd=" + hit.Hwnd.ToInt64() + " cb=" + hit.Callback + " uid=" + hit.Uid);
+            if (ok) trayHostPostOk++; else trayHostPostFail++;
+        }
+    }
+
     private static string TrayHostClick(string target, string button, bool dry)
     {
         var watch = Stopwatch.StartNew();
@@ -3963,7 +4160,7 @@ public static class DesktopIcons
                 for (int i = 0; i < trayHostEntries.Count; i++)
                 {
                     string name = TrayDisplayName(trayHostEntries[i].Tip != null ? trayHostEntries[i].Tip : "");
-                    if (TrayNameStrongMatch(name, target)) { hit = trayHostEntries[i]; hitIndex = i; break; }
+                    if (TrayNameStrongMatch(name, target) || TrayNameMatches(name, target) || name.StartsWith(target, StringComparison.OrdinalIgnoreCase)) { hit = trayHostEntries[i]; hitIndex = i; break; }
                 }
             }
         }
@@ -3975,6 +4172,8 @@ public static class DesktopIcons
                    ",\"n\":\"" + JsonEscape(label) + "\",\"t\":\"" + JsonEscape(hit.Tip != null ? hit.Tip : "") + "\",\"ms\":" + watch.ElapsedMilliseconds + "}";
         }
         if (hit.Callback == 0) return "{\"ok\":false,\"error\":\"NO_CALLBACK\",\"ms\":" + watch.ElapsedMilliseconds + "}";
+        trayHostPostOk = 0;
+        trayHostPostFail = 0;
 
         NATIVE_POINT cursor;
         int x = 0;
@@ -3982,36 +4181,23 @@ public static class DesktopIcons
         if (GetCursorPos(out cursor)) { x = cursor.X; y = cursor.Y; }
         uint pid;
         GetWindowThreadProcessId(hit.Hwnd, out pid);
-        int eventCode = ThNinSelect;
-        if (button == "right") eventCode = ThWmContextMenu;
         IntPtr cursorPoint = new IntPtr(((y & 0xFFFF) << 16) | (x & 0xFFFF));
-        if (button == "right")
-        {
-            try { AllowSetForegroundWindow(pid); } catch { }
-            PostMessageW(hit.Hwnd, ThWmRButtonDown, new IntPtr(2), cursorPoint);
-            PostMessageW(hit.Hwnd, ThWmRButtonUp, IntPtr.Zero, cursorPoint);
-        }
-        else if (button == "middle")
-        {
-            PostMessageW(hit.Hwnd, ThWmMButtonDown, new IntPtr(16), cursorPoint);
-            PostMessageW(hit.Hwnd, ThWmMButtonUp, IntPtr.Zero, cursorPoint);
-        }
-        if (hit.Version >= 4)
-        {
-            IntPtr lParam = new IntPtr((int)((hit.Uid & 0xFFFF) << 16) | (eventCode & 0xFFFF));
-            PostMessageW(hit.Hwnd, hit.Callback, cursorPoint, lParam);
-        }
-        else
-        {
-            PostMessageW(hit.Hwnd, hit.Callback, new IntPtr(unchecked((int)hit.Uid)), new IntPtr(eventCode));
-            if (button == "left")
-            {
-                PostMessageW(hit.Hwnd, ThWmLButtonDown, new IntPtr(1), cursorPoint);
-                PostMessageW(hit.Hwnd, ThWmLButtonUp, IntPtr.Zero, cursorPoint);
-            }
-        }
+        try { AllowSetForegroundWindow(pid); } catch { }
+        TryBringAppToForeground(pid);
+        // 每个动作只发一条消息（真实托盘只会收到一条）。
+        // 真实鼠标是一次「按下 + 抬起」；只发抬起，应用会当成没有按下而忽略。
+        // 也绝不能发第二次（CONTEXTMENU 之类），否则菜单会被第二条消息立刻关掉。
+        bool v4 = hit.Version >= 4 || trayHostForceV4;
+        int downCode;
+        int upCode;
+        if (button == "right") { downCode = ThWmRButtonDown; upCode = ThWmRButtonUp; }
+        else if (button == "middle") { downCode = ThWmMButtonDown; upCode = ThWmMButtonUp; }
+        else { downCode = ThWmLButtonDown; upCode = v4 ? ThNinSelect : ThWmLButtonUp; }
+        PostIconEvent(hit, downCode, cursorPoint);
+        PostIconEvent(hit, upCode, cursorPoint);
+        if (v4 && button != "right") PostIconEvent(hit, ThWmNull, cursorPoint);
         if (button == "right") PostMessageW(hit.Hwnd, ThWmNull, IntPtr.Zero, IntPtr.Zero);
-        return "{\"ok\":true,\"how\":\"CLICKED\",\"button\":\"" + button + "\",\"i\":" + hitIndex + ",\"ms\":" + watch.ElapsedMilliseconds + "}";
+        return "{\"ok\":true,\"how\":\"CLICKED\",\"button\":\"" + button + "\",\"i\":" + hitIndex + ",\"ver\":" + hit.Version + ",\"pmOk\":" + trayHostPostOk + ",\"pmFail\":" + trayHostPostFail + ",\"ms\":" + watch.ElapsedMilliseconds + "}";
     }
 
     private static string TrayHostWindows()
@@ -4076,12 +4262,17 @@ public static class DesktopIcons
             string target = args.Length > 2 ? args[2] : "";
             string button = "left";
             bool dry = false;
+            trayHostForceV4 = false;
+            trayHostRightUp = true;
             for (int i = 3; i < args.Length; i++)
             {
                 if (args[i].StartsWith("--button=")) button = args[i].Substring(9);
                 else if (args[i] == "--dry") dry = true;
+                else if (args[i] == "--forcev4") trayHostForceV4 = true;
+                else if (args[i] == "--rmode=context") trayHostRightUp = false;
             }
-            return TrayHostClick(target, button, dry);
+            try { return TrayHostClick(target, button, dry); }
+            finally { trayHostForceV4 = false; trayHostRightUp = true; }
         }
         return "{\"ok\":false,\"error\":\"BADMODE\"}";
     }

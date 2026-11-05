@@ -62,7 +62,7 @@ Measured on a real machine (2560×1600 @150 %, Dock visible):
 
 ## The tray button opens the real thing
 
-`"trayPanel"` in `data/settings.json` has two values:
+`"trayPanel"` in `data/settings.json` has three values:
 
 - `native` (default): clicking the Dock's tray button **opens the actual Windows flyout**. Right-click
   menus, jump-to-settings, everything is there — not because we imitated it, but because we call the
@@ -70,12 +70,27 @@ Measured on a real machine (2560×1600 @150 %, Dock visible):
 - `custom`: our own painted panel (described below). It is the fallback for `native` — if the system
   ever changes enough that the native flyout cannot be summoned, the Dock drops back to this instead
   of showing nothing.
+- `host` (experimental): **the Dock itself becomes the tray host**. At startup it registers the
+  `Shell_TrayWnd` window class and broadcasts `TaskbarCreated`, so applications hand their icons (real
+  `HICON`s included) to us; every registration message is forwarded verbatim to explorer, so the real
+  taskbar keeps behaving exactly as before. This path sees **all** icons — including the ones displayed
+  directly on the taskbar and system items such as volume/Bluetooth — reads them in 6 ms, and never has
+  to bring the taskbar back. Clicks post the same SHELL messages explorer would, so right-click opens
+  the application's own menu.
 
 There is one trade-off that cannot be engineered away: **Windows only composites that flyout while the
 real taskbar is on screen**. So for the few seconds the flyout is open, the real taskbar comes back to
 the bottom of the screen, and it is put away again when the flyout closes (or after two minutes,
 whichever comes first). If a shell surface such as Search or the Start menu is open at that moment, it
-is dismissed first, because the taskbar exposes no buttons to automation while they are up.
+is dismissed first, because the taskbar exposes no buttons to automation while they are up. The `host`
+mode above is the way to avoid bringing the taskbar back at all.
+
+The `host` architecture is borrowed from open-source implementations such as Seelen-UI and ManagedShell
+(dev-mode forwarding); the details and the traps are in [docs/tray-api-v2.md](docs/tray-api-v2.md)
+section 7. Two known boundaries: applications that ignore the `TaskbarCreated` broadcast will not
+re-register with us until they restart, and because taking over the window class is a system-level
+action, a failed `start` tears itself down immediately and a 100 ms self-check keeps verifying the
+window is still ours.
 
 ## How the painted tray panel works (`trayPanel: "custom"`)
 

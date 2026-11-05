@@ -291,6 +291,20 @@
         notifyError({ ok: false, error: error.message });
       });
     });
+    btn.addEventListener('contextmenu', function (event) {
+      // host 模式下托盘图标是应用自己的，右键要发给应用自己弹菜单（同一套 SHELL 消息，
+      // 只是键位不同）。native 模式没有这个能力，别让浏览器默认菜单出来。
+      event.preventDefault();
+      if (!api || typeof api.trayClick !== 'function') return;
+      var current = btn.__tray;
+      if (!current) return;
+      Promise.resolve(api.trayClick(current.i, current.n, 'right')).then(function (result) {
+        if (result && result.ok) return;
+        notifyError(result || { ok: false, error: '这个托盘图标没有右键菜单' });
+      }).catch(function (error) {
+        notifyError({ ok: false, error: error.message });
+      });
+    });
     return btn;
   }
 
