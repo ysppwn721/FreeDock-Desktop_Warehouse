@@ -907,7 +907,10 @@ function setTaskbarHidden(hidden, force) {
 async function applyTaskbarHidden(hidden, force) {
   if (quitting) return { ok: false, hidden: taskbarHidden };
   if (!force && taskbarHidden === !!hidden) return { ok: true, hidden: taskbarHidden };
-  const result = await runDesktopIconsExe(hidden ? 'taskbar-hide' : 'taskbar-show');
+  // 隐藏/显示任务栏是重活（实测 2.6~6.5 秒，Win11 的滑入滑出动画 + 改工作区），而常驻助手
+  // 是单线程串行的：走助手的话，这段时间里用户的托盘点击/面板操作全都要排队，看起来就是
+  // 「点了没反应」。所以这条命令故意绕过助手，单独开一个进程去跑，助手保持空闲。
+  const result = await runDesktopIconsExeOnce(hidden ? 'taskbar-hide' : 'taskbar-show', [], 20000);
   if (!result.ok || result.out === 'FAILED' || result.out === 'NOTFOUND') {
     log('taskbar toggle failed', result.error || result.out);
     return { ok: false, hidden: taskbarHidden, error: result.error || result.out };
@@ -2632,6 +2635,79 @@ function registerIpc() {
   }
   // 启动链在模块作用域，拿不到这里的局部函数：回填一个引用给它。
   warmTrayCacheRef = warmTrayCache;
+  // 可见窗口句柄快照：托盘点击前后各取一次，diff 出「应用自己冒出来的窗口」。
+  async function visibleWindowHandles() {
+    const seen = new Set();
+    const res = await runDesktopIconsExe('task-windows', [], 2500);
+    if (!res.ok) return seen;
+    try {
+      const list = JSON.parse(res.out);
+      if (Array.isArray(list)) {
+        for (const w of list) if (w && w.v && w.h) seen.add(String(w.h));
+      }
+    } catch (_) { /* ignore */ }
+    return seen;
+  }
+
+  /**
+   * 托盘图标点完之后，把应用自己冒出来的窗口带到前台。
+   *
+   * 应用收到 SHELL 消息后通常自己 ShowWindow，但 Windows 的前台锁会让后台进程只「把窗口画出来」
+   * 而不「激活它」：屏幕上还是原来那个全屏窗口，用户看到的就是「点了没反应」。我们刚刚被用户
+   * 点过、手里还有前台权限，由我们把新出现的窗口 SetForegroundWindow 最稳。
+   */
+  async function bringAppWindowForward(exeHint, beforeHandles) {
+    await new Promise((resolve) => setTimeout(resolve, 380));
+    const hint = String(exeHint || '').trim();
+    const before = beforeHandles instanceof Set ? beforeHandles : new Set();
+    // 首选：按 exe 找它自己已经存在的窗口（最常见的就是「窗口在、但被别的全屏窗口盖着」），
+    // 这类窗口在点击前就已经是 visible=true，靠前后 diff 是找不到的。
+    if (hint) {
+      const own = await runDesktopIconsExe('windows', [hint], 2500);
+      if (own.ok) {
+        try {
+          const list = JSON.parse(own.out);
+          let best = null;
+          let bestArea = -1;
+          for (const w of Array.isArray(list) ? list : []) {
+            if (!w || !w.v || !w.h || !String(w.t || '').trim()) continue;
+            if (w.m) continue;
+            const area = (Number(w.w) || 0) * (Number(w.h2) || 0);
+            if (area > bestArea) { best = w; bestArea = area; }
+          }
+          if (best && bestArea > 0) {
+            const focusRes = await runDesktopIconsExe('focus', [String(best.h)], 2500);
+            log('tray click focus ->', best.t, focusRes.ok ? 'ok' : (focusRes.out || focusRes.error || ''));
+            if (focusRes.ok) return true;
+          }
+        } catch (_) { /* fall through */ }
+      }
+    }
+    // 兜底：有些应用（火绒这种）托盘图标在辅助进程里，窗口是另一个进程新开出来的，
+    // 只能靠点击前后 diff 出「新出现的可见窗口」再聚焦。
+    const res = await runDesktopIconsExe('task-windows', [], 4000);
+    if (!res.ok) return false;
+    let list = [];
+    try { list = JSON.parse(res.out); } catch (_) { return false; }
+    if (!Array.isArray(list)) return false;
+    const hintBase = hint ? hint.split('\\').pop().toLowerCase() : '';
+    let best = null;
+    let bestScore = -1;
+    for (const w of list) {
+      if (!w || !w.v || !w.h) continue;
+      if (!String(w.t || '').trim()) continue;
+      if (before.has(String(w.h))) continue;
+      const exe = String(w.exe || '').toLowerCase();
+      const sameApp = hintBase && exe && (exe === hint.toLowerCase() || exe.endsWith('\\' + hintBase));
+      const score = (sameApp ? 1e9 : 0) + (Number(w.w) || 0) * (Number(w.h2) || 0);
+      if (score > bestScore) { best = w; bestScore = score; }
+    }
+    if (!best) return false;
+    const focusRes = await runDesktopIconsExe('focus', [String(best.h)], 2500);
+    log('tray click focus ->', best.t, focusRes.ok ? 'ok' : (focusRes.out || focusRes.error || ''));
+    return focusRes.ok;
+  }
+
   handle('dock:tray-click', async (first, second, third) => {
     // host 模式（实验）：图标是我们自己收的，点击直接给应用 owner 窗口发 SHELL 消息，
     // 不碰系统弹层、也不需要任务栏。第三个参数在 host 模式下是鼠标键
@@ -2645,6 +2721,7 @@ function registerIpc() {
       const hostArgs = ['click', hostRef];
       if (button === 'right') hostArgs.push('--button=right');
       const startedAt = Date.now();
+      const before = button === 'left' ? await visibleWindowHandles() : null;
       const hostRes = await runDesktopIconsExe('tray-host', hostArgs, 6000);
       const hostOut = String(hostRes.out || '').trim();
       let hostParsed = null;
@@ -2653,6 +2730,15 @@ function registerIpc() {
       }
       if (hostRes.ok && hostParsed && hostParsed.ok === true) {
         log('tray host click:', hostRef, button, `${Date.now() - startedAt}ms`);
+        // 点完就把面板收起来：不然应用窗口被我们置顶的面板盖着，看起来仍是「没反应」。
+        if (dockWin && !dockWin.isDestroyed()) dockWin.webContents.send('dock:close-popover');
+        if (button === 'left') {
+          const hit = trayListCache.items.find(
+            (it) => String(it.i) === hostRef || it.n === hostRef || it.label === hostRef || it.t === hostRef,
+          );
+          hideDock();
+          bringAppWindowForward(hit && hit.exe, before || new Set()).catch(() => {});
+        }
         return { ok: true, how: 'HOST', button };
       }
       log('tray host click failed:', hostRef, button,
