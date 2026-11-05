@@ -1000,7 +1000,10 @@ async function pollTaskWindows() {
         const areaResult = await runDesktopIconsExe('workarea-query', [], 2000);
         try {
           const area = JSON.parse(areaResult.out);
-          if (!area.autoHide || area.left !== 0 || area.top !== 0 || area.right !== area.width || area.bottom !== area.height)
+          // 只看几何：任务栏被藏起来之后 explorer 会把 appbar 的 ABS_AUTOHIDE 复位，
+          // autoHide 恒为 false（实测），拿它当条件会导致每 10 秒都重隐藏一次 ——
+          // 每次重设工作区 + 重新 ShowWindow(0)，桌面和 Dock 跟着抖，助手还被占 2.5 秒。
+          if (area.left !== 0 || area.top !== 0 || area.right !== area.width || area.bottom !== area.height)
             await setTaskbarHidden(true, true);
         } catch (_) { /* helper unavailable during an update */ }
       }

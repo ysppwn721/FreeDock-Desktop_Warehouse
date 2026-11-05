@@ -205,11 +205,30 @@ public static class DesktopIcons
         if (m == "hide" && after) return "FAILED";
         if (m == "show" && !after) return "FAILED";
 
+        // 自动隐藏（或只露 2px 的收回位）的任务栏 IsWindowVisible 仍然是 true —— 窗口只是
+        // 被滑到了屏幕外面。只按可见性判断，上层每 10 秒的「任务栏被改回来就重新隐藏」自愈
+        // 就会一直触发：每次都重设工作区 + 重新 ShowWindow(0)，桌面跟着抖，Dock 也跟着跳。
+        // 所以 query 必须按几何位置判断真实状态。
+        if (m == "query" && after && TaskbarOffscreen(tray)) return "HIDDEN";
+
         // 任务栏隐藏后把"工作区"扩到整屏，否则最大化窗口底部仍留一条
         if (m == "hide") ApplyWorkArea("full");
         else if (m == "show") ApplyWorkArea("normal");
 
         return after ? "SHOWN" : "HIDDEN";
+    }
+
+    // 任务栏窗口整块滑到屏幕外（自动隐藏的收回位）时返回 true。
+    // 注意 IsWindowVisible 对它仍然是 true —— 收起 ≠ 不可见，必须看几何位置。
+    private static bool TaskbarOffscreen(IntPtr tray)
+    {
+        NATIVE_RECT r;
+        if (!GetWindowRect(tray, out r)) return false;
+        int screenW = GetSystemMetrics(0);
+        int screenH = GetSystemMetrics(1);
+        if (r.Bottom <= 0 || r.Top >= screenH - 4) return true;
+        if (r.Right <= 0 || r.Left >= screenW - 4) return true;
+        return false;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -4193,8 +4212,11 @@ public static class DesktopIcons
         if (button == "right") { downCode = ThWmRButtonDown; upCode = ThWmRButtonUp; }
         else if (button == "middle") { downCode = ThWmMButtonDown; upCode = ThWmMButtonUp; }
         else { downCode = ThWmLButtonDown; upCode = v4 ? ThNinSelect : ThWmLButtonUp; }
-        PostIconEvent(hit, downCode, cursorPoint);
-        PostIconEvent(hit, upCode, cursorPoint);
+        string evMode = Environment.GetEnvironmentVariable("DSH_CLICK_EVENTS");
+        bool sendDown = evMode != "up";
+        bool sendUp = evMode != "down";
+        if (sendDown) PostIconEvent(hit, downCode, cursorPoint);
+        if (sendUp) PostIconEvent(hit, upCode, cursorPoint);
         if (v4 && button != "right") PostIconEvent(hit, ThWmNull, cursorPoint);
         if (button == "right") PostMessageW(hit.Hwnd, ThWmNull, IntPtr.Zero, IntPtr.Zero);
         return "{\"ok\":true,\"how\":\"CLICKED\",\"button\":\"" + button + "\",\"i\":" + hitIndex + ",\"ver\":" + hit.Version + ",\"pmOk\":" + trayHostPostOk + ",\"pmFail\":" + trayHostPostFail + ",\"ms\":" + watch.ElapsedMilliseconds + "}";
