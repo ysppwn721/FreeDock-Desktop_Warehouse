@@ -1,8 +1,13 @@
 @echo off
-title Desktop Vault - dev launch
+setlocal
+title Desktop Vault - Native C++
 cd /d "%~dp0"
-set ELECTRON_RUN_AS_NODE=
-"%~dp0runtime\electron\electron.exe" "%~dp0app"
-echo.
-echo [process exited] press any key to close...
-pause >nul
+call native\build.cmd app\bin\DesktopVault-next.exe
+if errorlevel 1 goto failed
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\restart-app.ps1 -SwapNative
+if errorlevel 1 goto failed
+exit /b 0
+:failed
+echo Native build or launch failed.
+pause
+exit /b 1

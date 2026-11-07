@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { dockBounds, mergeDockItems } = require('../app/lib/dock');
+const { dockBounds, mergeDockItems, dockOccluded } = require('../app/lib/dock');
 const { normalize, DEFAULTS } = require('../app/lib/settings');
 
 test('Dock bottom stays fixed on negative-coordinate displays and work-area changes', () => {
@@ -58,4 +58,34 @@ test('Dock settings survive migration, partial updates and invalid values', () =
   assert.equal(invalid.dockIconSize, 64);
   assert.equal(invalid.dockDisplay, '2');
   assert.equal(normalize({ dockMagnify: false }, invalid).dockPinsInitialized, true);
+  assert.equal(migrated.dockSmartHide, false);
+  assert.equal(normalize({ dockSmartHide: 'true' }, saved).dockSmartHide, false);
+  assert.equal(normalize({ dockAccent: '#123456' }, normalize({ dockSmartHide: true }, saved)).dockSmartHide, true);
+});
+
+test('smart hide detects real overlap, including background windows and negative display coordinates', () => {
+  const bar = { x: -1100, y: 720, width: 600, height: 70 };
+  const window = { h: 1, v: true, x: -1400, y: 50, width: 900, height: 740 };
+  assert.equal(dockOccluded(bar, [window]), true);
+  assert.equal(dockOccluded(bar, [{ ...window, y: 0, height: 720 }]), false);
+  assert.equal(dockOccluded(bar, [{ ...window, x: -500 }]), false);
+  assert.equal(dockOccluded(bar, [window], { h: 2, v: true, x: 50, y: 50, width: 100, height: 100 }), true);
+});
+
+test('smart hide ignores minimized, hidden, click-through and own windows; desktop stays visible', () => {
+  const bar = { x: 100, y: 700, width: 600, height: 70 };
+  const window = { h: 1, v: true, x: 0, y: 0, width: 900, height: 900 };
+  for (const patch of [{ m: true }, { v: false }, { overlay: true }, { own: true }, { desktop: true }]) {
+    assert.equal(dockOccluded(bar, [{ ...window, ...patch }]), false, JSON.stringify(patch));
+  }
+  assert.equal(dockOccluded(bar, [window], { desktop: true }), false);
+  assert.equal(dockOccluded(bar, [{ ...window, x: NaN }]), false);
+});
+
+test('fresh foreground geometry replaces the stale task snapshot during resize and minimize', () => {
+  const bar = { x: 100, y: 700, width: 600, height: 70 };
+  const window = { h: 1, v: true, x: 0, y: 0, width: 900, height: 900 };
+  assert.equal(dockOccluded(bar, [window], { ...window, height: 400 }), false);
+  assert.equal(dockOccluded(bar, [window], { ...window, m: true }), false);
+  assert.equal(dockOccluded(bar, [], window), true);
 });

@@ -5,6 +5,13 @@ logs/
 backups/
 screenshots/
 node_modules/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
 
 # 打包产物
 dist/
@@ -38,3 +45,5 @@ app/bin/DesktopIcons-final.exe
 /app/bin/DesktopIcons-*.exe
 /_icon_*.png
 /_verify-list.json
+/native/build/
+/app/bin/DesktopVault-next.exe

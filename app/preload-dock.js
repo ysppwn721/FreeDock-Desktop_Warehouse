@@ -1,7 +1,7 @@
 'use strict';
 
 /** 桌面仓库 Dock 的 preload：只暴露 Dock 需要的几个方法 */
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 function subscribe(channel, cb) {
   const handler = (_event, payload) => {
@@ -13,14 +13,24 @@ function subscribe(channel, cb) {
 
 contextBridge.exposeInMainWorld('dock', {
   getItems: () => ipcRenderer.invoke('dock:items'),
-  ...(process.argv.includes('--vault-integration-test') ? { testState: () => ipcRenderer.invoke('dock:test-state') } : {}),
-  open: (path, newInstance) => ipcRenderer.invoke('dock:open', path, !!newInstance),
+  ...(process.argv.includes('--vault-integration-test') ? {
+    testState: () => ipcRenderer.invoke('dock:test-state'),
+    testOcclusion: (snapshot) => ipcRenderer.invoke('dock:test-occlusion', snapshot),
+    testDisplace: () => ipcRenderer.invoke('dock:test-displace')
+  } : {}),
+  open: (path, newInstance, reducedMotion) => ipcRenderer.invoke('dock:open', path, !!newInstance, !!reducedMotion),
+  folderList: (pin, directory, page) => ipcRenderer.invoke('dock:folder-list', pin, directory, page),
+  folderOpen: (pin, target, explorer) => ipcRenderer.invoke('dock:folder-open', pin, target, !!explorer),
+  setIconTargets: (targets) => ipcRenderer.send('dock:icon-targets', targets),
   getSettings: () => ipcRenderer.invoke('dock:settings'),
   getDisplays: () => ipcRenderer.invoke('dock:displays'),
   systemAction: (action) => ipcRenderer.invoke('dock:system-action', action),
   itemMenu: (path) => ipcRenderer.send('dock:item-menu', path),
   reorder: (from, to) => ipcRenderer.invoke('dock:reorder', from, to),
   pin: (path, pinned) => ipcRenderer.invoke('dock:pin', path, !!pinned),
+  pinPaths: (paths, before) => ipcRenderer.invoke('dock:pin-paths', paths, before),
+  pathForFile: (file) => webUtils.getPathForFile(file),
+  setDragging: (value) => ipcRenderer.send('dock:dragging', !!value),
   setInteractive: (value) => ipcRenderer.send('dock:interactive', !!value),
   setRegions: (regions) => ipcRenderer.send('dock:regions', regions),
   onSettings: (cb) => subscribe('dock:settings', cb),
@@ -33,7 +43,7 @@ contextBridge.exposeInMainWorld('dock', {
   clockMenu: () => ipcRenderer.send('dock:clock-menu'),
   getWindows: (path, preview, fresh) => ipcRenderer.invoke('dock:windows', path, !!preview, !!fresh),
   focusWindow: (hwnd) => ipcRenderer.invoke('dock:focus', hwnd),
-  closeWindow: (hwnd) => ipcRenderer.invoke('dock:close-window', hwnd),
+  closeWindow: (hwnd, reducedMotion) => ipcRenderer.invoke('dock:close-window', hwnd, !!reducedMotion),
   setPopover: (open, focus) => ipcRenderer.send('dock:popover', open, !!focus),
   trayPopup: () => ipcRenderer.invoke('dock:tray-popup'),
   // 原生托盘：主进程把真任务栏临时请回屏幕底部，再用真实鼠标点击打开系统自己的弹层。

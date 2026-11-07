@@ -1,7 +1,7 @@
 # 桌面仓库 (Desktop Vault) — 冻结接口契约 v1
 
 > 任何一方都不得改动本文件中的字段名/行为语义。需要新增字段请只在末尾追加，并保持向后兼容。
-> 运行环境：Electron 43 (`runtime/electron/electron.exe`)，Node 24，Windows 11，无 npm 依赖（纯原生 + 手写 JS）。
+> 当前运行环境：C++17 / Win32 / Direct2D / DirectComposition，Windows 11；系统集成复用 .NET Framework 4.x 助手。启动入口 app/bin/DesktopVault.exe。下文 JS 接口为历史实现参考，settings.json 的字段语义与数据兼容性继续保留。
 
 ## 0. 目录与所有权（写作用域，禁止越界）
 
@@ -299,6 +299,7 @@ setDesktopIconsHidden(hidden: boolean): Promise<{ ok: boolean; hidden: boolean; 
 
 新增 Settings：`dockPins: string[]`、`dockPinsInitialized: boolean`、`dockAutoHide: boolean`（默认 true）、
 `dockReplaceTaskbar: boolean`（默认 true）、`dockMagnify: boolean`（默认 true）、
+`topbarEnabled: boolean`（默认 true）、`dockGenie: boolean`（默认 true）、
 `dockIconSize: number`（32–64，默认 48）、`dockDisplay: string`（默认 `primary` 或 Electron display id）。
 旧设置第一次扫描后初始化最多 8 个固定项，此后固定项独立于收藏，允许清空。
 
@@ -344,3 +345,29 @@ Dock 专用桥追加 `quickState()`、`quickSet(kind,value)` 和 `quickOpen(targ
 Renderer 展开窗口选择器；行点击按 HWND 聚焦具体窗口，显示实时缩略图、前台和最大化标记。
 单窗口应用继续沿用点击前台窗口最小化/点击非前台窗口还原切换。
 原生 `activate` 按 EnumWindows 的 Z 顺序选择第一个可用前台窗口，避免按窗口面积误选旧登录窗口。
+
+### 文件夹堆栈与智能隐藏（追加）
+
+设置追加 `dockSmartHide:boolean`，默认 `false`。为 true 时按窗口遮挡智能隐藏，优先于 `dockAutoHide`；界面提供始终显示、自动隐藏、智能隐藏三种选择，切换时同时保存这两个字段。旧设置缺失该字段时保留原有行为，恢复默认时清除智能隐藏。
+
+Dock 的 `open(path,newInstance?,reducedMotion?)` 对固定目录及目录快捷方式追加返回 `{ok:true,chooseFolder:true,directory}`；新实例（Shift 点击）保持系统打开行为。专用桥追加 `folderList(pin,directory?,page?)` 与 `folderOpen(pin,target,explorer?)`，仅接受 Dock 窗口来源和当前固定根目录以内的真实路径。
+
+`folderList` 返回当前目录、根、父目录、分页、数量、截断标记与当前页条目；每页 48 项、单目录最多 2048 项，不递归。`folderOpen` 对目录返回浏览目标，对文件调用系统打开，explorer 为 true 时只接受目录。失败统一返回 `{ok:false,error}`，不写入、删除文件，也不监控目录变化。堆栈复用 Dock 弹层和命中区域，关闭时清理数据及异步请求状态。
+
+### 原生多屏与自定义应用图标（追加，2026-11-07）
+
+`multiDisplayShell:boolean` 默认 `true`，每个扩展显示器创建独立 Dock/顶栏窗口，显示器热插拔和睡眠恢复统一合并处理。`dockLocalWindows:boolean` 默认 `true`，运行窗口按所属屏幕显示，固定项共用；关闭后各屏显示全部运行窗口。关闭多屏模式后继续使用 `dockFollowCursor` 原有单 Dock 语义。
+
+`customAppIcons:Record<string,string>` 默认 `{}`，键优先为小写 `appid:<AppUserModelID>`，其次 `exe:<规范化完整 EXE 路径>`，其它项目用 `path:<规范化完整路径>`。值为 `custom-icons/<规范化像素 SHA256>.png`，相对 `data` 目录，不保存原图绝对路径。图片最大 32 MB、单帧边长不超过 8192，规范为保留比例与透明边距的 256×256 PNG；替换不修改应用、快捷方式或源图。取消替换只删映射，保留可能被旧快照引用的资产。
+
+状态文件保留原有主屏字段，追加 `displays` 数组（屏幕标识、Dock/顶栏 HWND、物理边界、缩放、隐藏和窗口归属）、多屏开关和图标状态。仅测试实例接受注入布局与图标夹具，不改变实际显示设置。
+
+WM_INSPECT 30 保持只读托盘诊断：lParam 为零导出当前注册列表 `native-tray-diagnostics.json`，非零导出已有的有界原始包日志 `native-tray-raw.json`，均位于 `data/tmp`；不触发托盘点击。
+
+### 原生任务进度与托盘分页（v2.1.0）
+
+`dockTaskProgress:boolean` 默认 `true`，仅在 `dockReplaceTaskbar` 和 `trayPanel:"host"` 下读取进度。助手的 message-only Taskband 窗口接收 Windows ITaskbarList3 消息并向真实 Explorer 转发；仅接受有效 HWND/PID 与合法状态和值，最多 256 条，查询时验证进程创建时间并删除失效窗口。`task-progress list [afterVersion]` 返回 `{ok,running,version,changed,items?:[{hwnd,pid,exe,state,value}]}`；版本未变时省略 items。状态 1/2/4/8 分别为未知时长、正常、错误、暂停，0 删除；value 为 Windows 编码的 0..65534，非零有限值按 `(value-1)/65532` 还原并夹紧。
+
+原生端复用 worker，每 750 ms 查询；挂起和设置改变使旧异步结果失效。Dock 与 `displays[].items` 状态追加 `progressState`（none/normal/paused/error/indeterminate）、`progressValue`（0..1）、`progressWindows`；全局增加 `taskProgressWindows`、`taskProgressVersion`、`dockTaskProgress`。同应用有限值等权平均，状态按 error > paused > indeterminate > normal 聚合；未知时长不显示虚构百分比。
+
+托盘分页统一夹紧到有效范围，上一页/下一页、滚轮、方向键、PgUp/PgDn 共用逻辑；列表减少后夹紧页码，首末页不循环。注册容量最多 512，拒绝无效所有者、系统消息回调与截断包。仅 `--safe` 实例允许 WM_INSPECT 37/38 读取本地进度/托盘夹具；正式实例只读诊断不允许注入状态。

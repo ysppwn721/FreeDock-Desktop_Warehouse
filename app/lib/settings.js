@@ -249,6 +249,8 @@ const DEFAULTS = {
   dockAutoHide: true,
   dockReplaceTaskbar: true,
   dockMagnify: true,
+  topbarEnabled: true,
+  dockGenie: true,
   dockIconSize: 48,
   dockDisplay: 'primary',
   dockFollowCursor: true,
@@ -256,6 +258,7 @@ const DEFAULTS = {
   dockTint: 46,
   trayPanel: 'native',
   updatedAt: 0,
+  dockSmartHide: false,
 };
 
 function settingsPath(dataDir) {
@@ -301,6 +304,8 @@ function normalize(patch, current) {
     dockAutoHide: cleanBool(take('dockAutoHide'), baseValue('dockAutoHide')),
     dockReplaceTaskbar: cleanBool(take('dockReplaceTaskbar'), baseValue('dockReplaceTaskbar')),
     dockMagnify: cleanBool(take('dockMagnify'), baseValue('dockMagnify')),
+    topbarEnabled: cleanBool(take('topbarEnabled'), baseValue('topbarEnabled')),
+    dockGenie: cleanBool(take('dockGenie'), baseValue('dockGenie')),
     dockIconSize: clampInt(take('dockIconSize'), 32, 64, baseValue('dockIconSize')),
     dockDisplay: cleanString(take('dockDisplay'), baseValue('dockDisplay'), 40),
     dockFollowCursor: cleanBool(take('dockFollowCursor'), baseValue('dockFollowCursor')),
@@ -308,6 +313,7 @@ function normalize(patch, current) {
     dockTint: clampInt(take('dockTint'), 20, 92, baseValue('dockTint')),
     trayPanel: cleanEnum(take('trayPanel'), ['custom', 'native', 'host'], baseValue('trayPanel')),
     updatedAt: clampInt(take('updatedAt'), 0, Number.MAX_SAFE_INTEGER, baseValue('updatedAt')),
+    dockSmartHide: cleanBool(take('dockSmartHide'), baseValue('dockSmartHide')),
   };
 }
 

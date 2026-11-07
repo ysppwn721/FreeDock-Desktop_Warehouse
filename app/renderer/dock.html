@@ -31,6 +31,23 @@
     <div class="dock-items" id="dockItems"></div>
     <div class="kbd-hint" id="kbdHint" hidden>← → 选择 · Enter 打开 · ↑ 窗口列表 · Esc 退出</div>
     <div class="dock-popover" id="windowList" role="menu" aria-label="窗口列表"></div>
+    <section class="dock-popover stack-panel" id="folderStack" role="dialog" aria-labelledby="stackTitle">
+      <div class="stack-head">
+        <button type="button" id="stackBack" title="返回上级 · Alt+↑" aria-label="返回上级">←</button>
+        <strong id="stackTitle"></strong>
+        <button type="button" data-stack-view="grid" aria-label="网格视图" aria-pressed="true">网格</button>
+        <button type="button" data-stack-view="list" aria-label="列表视图" aria-pressed="false">列表</button>
+        <button type="button" id="stackClose" aria-label="关闭文件夹堆栈">×</button>
+      </div>
+      <div class="stack-entries" id="stackEntries" role="group" aria-label="文件与文件夹"></div>
+      <div class="stack-status" id="stackStatus" role="status" aria-live="polite"></div>
+      <div class="stack-footer">
+        <button type="button" id="stackExplorer">在资源管理器打开</button>
+        <button type="button" id="stackRetry" title="重新读取当前文件夹">刷新</button>
+        <button type="button" id="stackPrev" aria-label="上一页">‹</button>
+        <button type="button" id="stackNext" aria-label="下一页">›</button>
+      </div>
+    </section>
     <div class="dock-popover tray-panel" id="trayPanel" role="region" aria-label="系统托盘图标">
       <div class="control-head"><strong>系统托盘</strong><button type="button" id="trayRefresh" class="control-icon" title="刷新" aria-label="刷新托盘图标">⟳</button><button type="button" id="closeTray" class="control-icon" aria-label="关闭托盘面板">×</button></div>
       <div class="tray-grid" id="trayGrid"><span class="tray-hint">正在读取托盘图标…</span></div>
@@ -108,6 +125,7 @@
     </div>
   </div>
   <div class="dock-status" id="dockStatus" role="status" aria-live="polite"></div>
+  <script src="folder-stack.js"></script>
   <script src="dock.js"></script>
 </body>
 </html>

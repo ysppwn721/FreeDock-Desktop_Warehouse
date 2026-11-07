@@ -1,9 +1,9 @@
 @echo off
+setlocal
 title Restore Desktop Vault environment
-echo Restoring desktop icons and taskbar...
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0app\ps\desktop-icons.ps1" show
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0app\ps\desktop-icons.ps1" taskbar-show
-echo.
-echo If anything is still hidden: open Task Manager (Ctrl+Shift+Esc) and restart "Windows Explorer".
-echo.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\restart-app.ps1" -StopOnly
+start "" /wait "%~dp0app\bin\DesktopIcons.exe" topbar-release
+start "" /wait "%~dp0app\bin\DesktopIcons.exe" taskbar-show
+start "" /wait "%~dp0app\bin\DesktopIcons.exe" show
+echo System desktop restored.
 pause

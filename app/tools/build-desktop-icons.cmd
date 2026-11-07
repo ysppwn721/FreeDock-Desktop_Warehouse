@@ -14,7 +14,7 @@ if "%~1"=="" (set OUT=app\bin\DesktopIcons.exe) else (set OUT=%~1)
 set CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe
 set GAC=%WINDIR%\Microsoft.NET\assembly\GAC_MSIL
 
-"%CSC%" /nologo /target:winexe /out:%OUT% app\tools\DesktopIcons.cs ^
+"%CSC%" /nologo /target:winexe /out:%OUT% app\tools\DesktopIcons.cs app\tools\NotificationBridge.cs app\tools\TrayActivation.cs app\tools\TaskProgress.cs ^
   /win32manifest:app\tools\app.manifest ^
   /r:System.Windows.Forms.dll ^
   /r:System.Drawing.dll ^

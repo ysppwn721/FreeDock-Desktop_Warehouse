@@ -24,6 +24,12 @@ if (isAggregateEntry || isManualRun) {
   require('./backup.test');
   require('./theme.test');
   require('./dock.test');
+  require('./app-target.test');
+  require('./dock-actions.test');
+  require('./window-close.test');
+  require('./folder-stack.test');
+  require('./window-events.test');
+  require('./genie-cache.test');
 }
 
 module.exports = {};

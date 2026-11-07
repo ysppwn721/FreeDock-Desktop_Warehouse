@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -11,7 +11,7 @@ using Microsoft.Win32;
 // 用法一（DLL，推荐）：PowerShell 中 Add-Type -Path DesktopIcons.dll 后调用 [DesktopIcons]::Apply('hide')
 // 用法二（exe）：DesktopIcons.exe hide|show|query|debug
 // 输出：HIDDEN | SHOWN | NOTFOUND | BADMODE
-public static class DesktopIcons
+public static partial class DesktopIcons
 {
     private static bool trayPopupHidden;
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -180,7 +180,7 @@ public static class DesktopIcons
             // Hiding Shell_TrayWnd alone leaves its AppBar reservation behind;
             // Explorer also restores that reservation after SPI_SETWORKAREA.
             // Preserve the user's state, then let Explorer release it itself.
-            ApplyWorkArea("full");
+            RememberWorkArea();
             SetTaskbarAutoHide(tray, true);
             ShowWindow(tray, 0);
         }
@@ -263,7 +263,9 @@ public static class DesktopIcons
             if (!uint.TryParse(File.ReadAllText(file), out original)) return;
             data.lParam = new IntPtr(original);
         }
-        SHAppBarMessage(10, ref data); // ABM_SETSTATE
+        // Reapplying the same AppBar state still makes Explorer recalculate
+        // reservations and animate. Recovery must not restart that transition.
+        if (data.lParam.ToInt64() != current) SHAppBarMessage(10, ref data); // ABM_SETSTATE
         if (!hide) { try { File.Delete(file); } catch { } }
     }
 
@@ -274,7 +276,7 @@ public static class DesktopIcons
         uint state = (uint)SHAppBarMessage(4, ref data).ToUInt64();
         return "{\"width\":" + GetSystemMetrics(0) + ",\"height\":" + GetSystemMetrics(1) +
             ",\"left\":" + rect.Left + ",\"top\":" + rect.Top + ",\"right\":" + rect.Right + ",\"bottom\":" + rect.Bottom +
-            ",\"autoHide\":" + ((state & 1) != 0 ? "true" : "false") + ",\"state\":" + state + "}";
+            ",\"topbarInset\":" + TopbarInset() + ",\"autoHide\":" + ((state & 1) != 0 ? "true" : "false") + ",\"state\":" + state + "}";
     }
 
     // ---------------------------------------------------------------- 工作区
@@ -300,6 +302,28 @@ public static class DesktopIcons
     private const uint SPI_SETWORKAREA = 0x002F;
     private const uint SPIF_SENDCHANGE = 0x02;
 
+    private static string WorkAreaStateFile()
+    {
+        return Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "data", "tmp", "taskbar-workarea.txt"));
+    }
+
+    // Save before changing AppBar state, without broadcasting a temporary full
+    // work area first. That broadcast used to resize maximized apps twice.
+    private static void RememberWorkArea()
+    {
+        string file = WorkAreaStateFile();
+        if (File.Exists(file)) return;
+        NATIVE_RECT original;
+        if (!TryGetWorkArea(out original)) return;
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(file));
+            File.WriteAllText(file, string.Join(",", new int[] {
+                GetSystemMetrics(0), GetSystemMetrics(1), original.Left, original.Top, original.Right, original.Bottom }));
+        }
+        catch { }
+    }
+
     /// <summary>full = 整块屏幕（任务栏隐藏时）；normal = 屏幕减去任务栏高度</summary>
     public static string ApplyWorkArea(string mode)
     {
@@ -308,16 +332,8 @@ public static class DesktopIcons
         if (width <= 0 || height <= 0) return "FAILED";
 
         NATIVE_RECT rect = new NATIVE_RECT { Left = 0, Top = 0, Right = width, Bottom = height };
-        string savedFile = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "data", "tmp", "taskbar-workarea.txt"));
-        if (mode == "full" && !File.Exists(savedFile)) {
-            NATIVE_RECT original = new NATIVE_RECT();
-            if (SystemParametersInfo(0x0030, 0, ref original, 0)) {
-                try {
-                    Directory.CreateDirectory(Path.GetDirectoryName(savedFile));
-                    File.WriteAllText(savedFile, string.Join(",", new int[] { width, height, original.Left, original.Top, original.Right, original.Bottom }));
-                } catch { }
-            }
-        }
+        string savedFile = WorkAreaStateFile();
+        if (mode == "full") RememberWorkArea();
         if (mode != "full")
         {
             bool restored = false;
@@ -342,9 +358,95 @@ public static class DesktopIcons
             }
         }
 
-        bool ok = SystemParametersInfo(SPI_SETWORKAREA, 0, ref rect, SPIF_SENDCHANGE);
+        rect.Top = Math.Max(rect.Top, TopbarInset());
+        NATIVE_RECT current;
+        bool same = TryGetWorkArea(out current) && current.Left == rect.Left && current.Top == rect.Top
+            && current.Right == rect.Right && current.Bottom == rect.Bottom;
+        bool ok = same || SystemParametersInfo(SPI_SETWORKAREA, 0, ref rect, SPIF_SENDCHANGE);
         if (ok && mode != "full") { try { File.Delete(savedFile); } catch { } }
         return ok ? (mode == "full" ? "FULL" : "NORMAL") : "FAILED";
+    }
+
+    // The reservation belongs to the native topbar HWND. Explorer removes the
+    // AppBar automatically if that window dies; the file only lets the other
+    // helper processes preserve its inset during taskbar/notification work.
+    private static string TopbarStateFile() {
+        return Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "data", "tmp", "topbar-appbar.txt"));
+    }
+    private static string GenieTransitionStateFile(int parentId) {
+        return Path.Combine(Path.GetDirectoryName(TopbarStateFile()), "genie-transition-" + parentId + ".txt");
+    }
+    private static void RestoreGenieTransition(int parentId) {
+        string file = GenieTransitionStateFile(parentId);
+        try {
+            string[] parts = File.ReadAllText(file).Split(',');
+            IntPtr hwnd = new IntPtr(long.Parse(parts[0]));
+            uint pid; GetWindowThreadProcessId(hwnd, out pid);
+            if (IsWindow(hwnd) && pid == uint.Parse(parts[1])) {
+                int enabled = 0; DwmSetWindowAttribute(hwnd, 3, ref enabled, 4);
+            }
+        } catch { }
+        try { File.Delete(file); } catch { }
+    }
+    private static int TopbarInset() {
+        try {
+            string[] p = File.ReadAllText(TopbarStateFile()).Split(',');
+            IntPtr hwnd = new IntPtr(long.Parse(p[0]));
+            uint pid; GetWindowThreadProcessId(hwnd, out pid);
+            if (p.Length == 4 && IsWindow(hwnd) && pid == uint.Parse(p[1]) && int.Parse(p[3]) == GetSystemMetrics(0))
+                return Math.Max(0, Math.Min(160, int.Parse(p[2])));
+        } catch { }
+        return 0;
+    }
+    private static string TopbarRegistryFile() { return Path.Combine(Path.GetDirectoryName(TopbarStateFile()), "topbar-appbars.txt"); }
+    private static List<string> ReadTopbars() {
+        var rows = new List<string>();
+        try { rows.AddRange(File.ReadAllLines(TopbarRegistryFile())); } catch { }
+        try { string primary = File.ReadAllText(TopbarStateFile()); string id = primary.Split(',')[0]; rows.RemoveAll(r => r.Split(',')[0] == id); rows.Add(primary); } catch { }
+        return rows;
+    }
+    public static string TopbarReserve(string[] args) {
+        if (args.Length != 3) return "BADARGS";
+        long value; int height;
+        if (!long.TryParse(args[1], out value) || !int.TryParse(args[2], out height) || height < 16 || height > 160) return "BADARGS";
+        IntPtr hwnd = new IntPtr(value); if (!IsWindow(hwnd)) return "NOWINDOW";
+        var monitor = new SHELL_MONITORINFO { Size = Marshal.SizeOf(typeof(SHELL_MONITORINFO)) };
+        if (!GetMonitorInfo(MonitorFromWindow(hwnd, 2), ref monitor)) return "NOMONITOR";
+        var rows = ReadTopbars(); uint ownerPid; GetWindowThreadProcessId(hwnd, out ownerPid);
+        string old = rows.Find(r => r.StartsWith(value + ",")); bool registered = false;
+        if (old != null) { var p = old.Split(','); registered = p.Length >= 4 && p[1] == ownerPid.ToString(); }
+        var data = new APPBARDATA { cbSize = (uint)Marshal.SizeOf(typeof(APPBARDATA)), hWnd = hwnd,
+            uCallbackMessage = 0xB120, uEdge = 1, rc = monitor.Monitor };
+        data.rc.Bottom = data.rc.Top + height;
+        bool added = SHAppBarMessage(0, ref data) != UIntPtr.Zero;
+        if (!registered && !added) return "DENIED";
+        SHAppBarMessage(2, ref data); data.rc.Bottom = data.rc.Top + height;
+        string next = value + "," + ownerPid + "," + data.rc.Bottom + "," + (monitor.Monitor.Right - monitor.Monitor.Left);
+        if ((monitor.Flags & 1) == 0) next += "," + monitor.Monitor.Left + "," + monitor.Monitor.Top;
+        rows.RemoveAll(r => r.StartsWith(value + ",")); rows.Add(next);
+        Directory.CreateDirectory(Path.GetDirectoryName(TopbarStateFile())); File.WriteAllLines(TopbarRegistryFile(), rows.ToArray());
+        if ((monitor.Flags & 1) != 0) File.WriteAllText(TopbarStateFile(), next);
+        // Publish the inset before Explorer sends synchronous work-area callbacks.
+        if (old != next || added) SHAppBarMessage(3, ref data);
+        return "{\"ok\":true,\"left\":" + data.rc.Left + ",\"top\":" + data.rc.Top + ",\"right\":" + data.rc.Right + ",\"bottom\":" + data.rc.Bottom + "}";
+    }
+    public static string TopbarRelease() { return TopbarRelease(null); }
+    public static string TopbarRelease(string target) {
+        var keep = new List<string>();
+        foreach (string row in ReadTopbars()) {
+            try {
+                string[] p = row.Split(','); if (p.Length < 4) continue;
+                if (target != null && p[0] != target) { keep.Add(row); continue; }
+                var data = new APPBARDATA { cbSize = (uint)Marshal.SizeOf(typeof(APPBARDATA)), hWnd = new IntPtr(long.Parse(p[0])) };
+                uint pid; GetWindowThreadProcessId(data.hWnd, out pid);
+                if (IsWindow(data.hWnd) && pid == uint.Parse(p[1])) SHAppBarMessage(1, ref data);
+            } catch { }
+        }
+        try {
+            if (keep.Count == 0) File.Delete(TopbarRegistryFile()); else File.WriteAllLines(TopbarRegistryFile(), keep.ToArray());
+            if (target == null || File.ReadAllText(TopbarStateFile()).StartsWith(target + ",")) File.Delete(TopbarStateFile());
+        } catch { }
+        return "OK";
     }
 
     /// <summary>模拟按一下 Win 键，打开/关闭开始菜单（任务栏被隐藏时仍可用）</summary>
@@ -451,6 +553,9 @@ public static class DesktopIcons
             long area = (long)(rect.Right - rect.Left) * (rect.Bottom - rect.Top);
             if (area <= 0) return true;
             bool visible = IsWindowVisible(hWnd);
+            // Hidden windows belong to the app's tray/background lifecycle.
+            // Forcing ShowWindow here bypasses Electron's internal visible state.
+            if (!visible && !IsIconic(hWnd)) return true;
             // EnumWindows follows top-to-bottom Z order. Prefer the frontmost
             // usable window instead of the largest window, which often keeps
             // selecting the same QQ account in multi-login sessions.
@@ -522,6 +627,7 @@ public static class DesktopIcons
 
         var rows = new List<string>();
         var seen = new HashSet<long>();
+        var appIds = new Dictionary<uint, string>();
         EnumWindows((hWnd, lParam) =>
         {
             uint pid;
@@ -545,7 +651,13 @@ public static class DesktopIcons
             int height = rect.Bottom - rect.Top;
             bool zoomed = IsZoomed(hWnd);
             bool active = GetForegroundWindow() == hWnd;
-            rows.Add("{\"h\":" + handle + ",\"t\":\"" + JsonEscape(title) + "\",\"v\":" + (visible ? "true" : "false") + ",\"m\":" + (minimized ? "true" : "false") + ",\"a\":" + (active ? "true" : "false") + ",\"z\":" + (zoomed ? "true" : "false") + ",\"w\":" + width + ",\"h2\":" + height + "}");
+            string appId;
+            if (!appIds.TryGetValue(pid, out appId)) {
+                IntPtr process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                try { appId = ProcessApplicationId(process); } finally { if (process != IntPtr.Zero) CloseHandle(process); }
+                appIds[pid] = appId;
+            }
+            rows.Add("{\"h\":" + handle + ",\"t\":\"" + JsonEscape(title) + "\",\"appId\":\"" + JsonEscape(appId) + "\",\"v\":" + (visible ? "true" : "false") + ",\"m\":" + (minimized ? "true" : "false") + ",\"a\":" + (active ? "true" : "false") + ",\"z\":" + (zoomed ? "true" : "false") + ",\"w\":" + width + ",\"h2\":" + height + "}");
             return true;
         }, IntPtr.Zero);
 
@@ -562,7 +674,7 @@ public static class DesktopIcons
         // Already visible windows only need foreground activation. Avoid a
         // redundant ShowWindow call altering Explorer's just-created window.
         if (IsIconic(hWnd)) ShowWindowAsync(hWnd, 9);
-        else if (!IsWindowVisible(hWnd)) ShowWindowAsync(hWnd, IsZoomed(hWnd) ? 3 : 5);
+        else if (!IsWindowVisible(hWnd)) return "HIDDEN";
         if (GetForegroundWindow() != hWnd)
         {
             BringWindowToTop(hWnd);
@@ -572,9 +684,14 @@ public static class DesktopIcons
                 uint targetPid;
                 uint foregroundThread = GetWindowThreadProcessId(GetForegroundWindow(), out targetPid);
                 uint targetThread = GetWindowThreadProcessId(hWnd, out targetPid);
-                if (foregroundThread != 0 && targetThread != 0 && foregroundThread != targetThread)
+                uint helperThread = GetCurrentThreadId();
+                if (foregroundThread != 0 && targetThread != 0)
                 {
-                    bool attached = AttachThreadInput(foregroundThread, targetThread, true);
+                    // The caller is this helper, not either application's UI thread.
+                    // Linking only foreground <-> target leaves the caller outside
+                    // both input queues and makes activation depend on recent focus.
+                    bool foregroundAttached = foregroundThread != helperThread && AttachThreadInput(helperThread, foregroundThread, true);
+                    bool targetAttached = targetThread != helperThread && targetThread != foregroundThread && AttachThreadInput(helperThread, targetThread, true);
                     try
                     {
                         BringWindowToTop(hWnd);
@@ -582,7 +699,8 @@ public static class DesktopIcons
                     }
                     finally
                     {
-                        if (attached) AttachThreadInput(foregroundThread, targetThread, false);
+                        if (targetAttached) AttachThreadInput(helperThread, targetThread, false);
+                        if (foregroundAttached) AttachThreadInput(helperThread, foregroundThread, false);
                     }
                 }
             }
@@ -606,14 +724,33 @@ public static class DesktopIcons
     private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder path, ref int size);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetApplicationUserModelId(IntPtr process, ref uint length, StringBuilder appId);
+    private static string ProcessApplicationId(IntPtr process) {
+        if (process == IntPtr.Zero) return "";
+        uint length = 512;
+        var buffer = new StringBuilder((int)length);
+        return GetApplicationUserModelId(process, ref length, buffer) == 0 ? buffer.ToString() : "";
+    }
     [DllImport("user32.dll")]
     private static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+    private static bool IsVaultWindow(IntPtr hwnd) {
+        uint pid; GetWindowThreadProcessId(hwnd, out pid);
+        IntPtr process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (process == IntPtr.Zero) return false;
+        try {
+            var buffer = new StringBuilder(32768); int length = buffer.Capacity;
+            return QueryFullProcessImageName(process, 0, buffer, ref length)
+                && string.Equals(Path.GetFullPath(buffer.ToString()), Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "runtime", "electron", "electron.exe")), StringComparison.OrdinalIgnoreCase);
+        } finally { CloseHandle(process); }
+    }
 
     // Query all real task windows in a single process, instead of polling each shortcut.
     public static string TaskWindows()
     {
         var rows = new List<string>();
         var paths = new Dictionary<uint, string>();
+        var appIds = new Dictionary<uint, string>();
         IntPtr foreground = GetForegroundWindow();
         EnumWindows((hwnd, state) => {
             if (!IsWindowVisible(hwnd) && !IsIconic(hwnd)) return true;
@@ -630,15 +767,18 @@ public static class DesktopIcons
             string exe;
             if (!paths.TryGetValue(pid, out exe)) {
                 exe = "";
+                string appId = "";
                 IntPtr process = OpenProcess(0x1000, false, pid);
                 if (process != IntPtr.Zero) {
                     try {
                         var buffer = new StringBuilder(32768);
                         int length = buffer.Capacity;
                         if (QueryFullProcessImageName(process, 0, buffer, ref length)) exe = buffer.ToString();
+                        appId = ProcessApplicationId(process);
                     } finally { CloseHandle(process); }
                 }
                 paths[pid] = exe;
+                appIds[pid] = appId;
             }
             if (exe.Length == 0 || string.Equals(Path.GetFileName(exe), "dwm.exe", StringComparison.OrdinalIgnoreCase)) return true;
             // Our panel must never become a task item, even when it is focused.
@@ -648,11 +788,29 @@ public static class DesktopIcons
             if (!GetWindowRect(hwnd, out rect)) return true;
             if (!IsIconic(hwnd) && (rect.Right - rect.Left < 80 || rect.Bottom - rect.Top < 60)) return true;
             rows.Add("{\"h\":" + hwnd.ToInt64() + ",\"t\":\"" + JsonEscape(title.ToString()) + "\",\"exe\":\"" + JsonEscape(exe) +
-                "\",\"v\":" + (IsWindowVisible(hwnd) ? "true" : "false") + ",\"m\":" + (IsIconic(hwnd) ? "true" : "false") + ",\"a\":" + (hwnd == foreground ? "true" : "false") + ",\"z\":" + (IsZoomed(hwnd) ? "true" : "false") +
+                "\",\"appId\":\"" + JsonEscape(appIds[pid]) + "\",\"v\":" + (IsWindowVisible(hwnd) ? "true" : "false") + ",\"m\":" + (IsIconic(hwnd) ? "true" : "false") + ",\"a\":" + (hwnd == foreground ? "true" : "false") + ",\"z\":" + (IsZoomed(hwnd) ? "true" : "false") +
+                ",\"overlay\":" + ((style & (0x00000020 | 0x08000000)) != 0 ? "true" : "false") +
                 ",\"x\":" + rect.Left + ",\"y\":" + rect.Top + ",\"width\":" + (rect.Right - rect.Left) + ",\"height\":" + (rect.Bottom - rect.Top) + "}");
             return true;
         }, IntPtr.Zero);
         return "[" + string.Join(",", rows) + "]";
+    }
+
+    // Store shortcuts contain an AppsFolder PIDL rather than an executable path.
+    // Read only the link's identity; never resolve/launch its target or search by title.
+    public static string ShortcutAppId(string file) {
+        object shell = null, folder = null, item = null;
+        try {
+            if (!File.Exists(file) || !string.Equals(Path.GetExtension(file), ".lnk", StringComparison.OrdinalIgnoreCase)) return "{}";
+            shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+            folder = shell.GetType().InvokeMember("NameSpace", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { Path.GetDirectoryName(Path.GetFullPath(file)) });
+            item = folder.GetType().InvokeMember("ParseName", System.Reflection.BindingFlags.InvokeMethod, null, folder, new object[] { Path.GetFileName(file) });
+            object appId = item.GetType().InvokeMember("ExtendedProperty", System.Reflection.BindingFlags.InvokeMethod, null, item, new object[] { "System.AppUserModel.ID" });
+            object parsing = item.GetType().InvokeMember("ExtendedProperty", System.Reflection.BindingFlags.InvokeMethod, null, item, new object[] { "System.Link.TargetParsingPath" });
+            return "{\"appId\":\"" + JsonEscape(Convert.ToString(appId)) + "\",\"parsing\":\"" + JsonEscape(Convert.ToString(parsing)) + "\"}";
+        } finally {
+            foreach (object value in new object[] { item, folder, shell }) if (value != null && Marshal.IsComObject(value)) Marshal.FinalReleaseComObject(value);
+        }
     }
 
     public static string ToggleTaskWindow(string handleText)
@@ -668,6 +826,252 @@ public static class DesktopIcons
         return FocusWindow(handleText);
     }
 
+    [StructLayout(LayoutKind.Sequential)] private struct SHELL_MONITORINFO {
+        public int Size; public NATIVE_RECT Monitor; public NATIVE_RECT Work; public uint Flags;
+    }
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] private static extern bool GetMonitorInfo(IntPtr monitor, ref SHELL_MONITORINFO info);
+
+    public static string ShellContext(string previousHandle) {
+        IntPtr hwnd = GetForegroundWindow();
+        NATIVE_RECT rect; GetWindowRect(hwnd, out rect);
+        var info = new SHELL_MONITORINFO { Size = Marshal.SizeOf(typeof(SHELL_MONITORINFO)) };
+        bool hasMonitor = GetMonitorInfo(MonitorFromWindow(hwnd, 2), ref info);
+        var title = new StringBuilder(1024); GetWindowText(hwnd, title, title.Capacity);
+        var cls = new StringBuilder(256); GetClassName(hwnd, cls, cls.Capacity);
+        uint pid; GetWindowThreadProcessId(hwnd, out pid);
+        string exe = "";
+        IntPtr process = OpenProcess(0x1000, false, pid);
+        if (process != IntPtr.Zero) {
+            try { var buffer = new StringBuilder(32768); int length = buffer.Capacity;
+                if (QueryFullProcessImageName(process, 0, buffer, ref length)) exe = buffer.ToString();
+            } finally { CloseHandle(process); }
+        }
+        bool desktop = cls.ToString() == "Progman" || cls.ToString() == "WorkerW" || cls.ToString() == "Shell_TrayWnd";
+        bool own = string.Equals(Path.GetFileName(exe), "electron.exe", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(Path.GetFullPath(exe), Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "runtime", "electron", "electron.exe")), StringComparison.OrdinalIgnoreCase);
+        int extendedStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
+        bool overlay = (extendedStyle & (0x00080000 | 0x00000020 | WS_EX_TOOLWINDOW)) != 0;
+        bool fullscreen = !desktop && !own && !overlay && hasMonitor && !IsIconic(hwnd) && !IsZoomed(hwnd)
+            && rect.Left <= info.Monitor.Left && rect.Top <= info.Monitor.Top
+            && rect.Right >= info.Monitor.Right && rect.Bottom >= info.Monitor.Bottom
+            && (GetWindowLong(hwnd, -16) & 0x00C00000) == 0; // WS_CAPTION distinguishes maximized from fullscreen
+        long previous;
+        bool previousValid = long.TryParse(previousHandle, out previous) && IsWindow(new IntPtr(previous))
+            && IsWindowVisible(new IntPtr(previous)) && !IsIconic(new IntPtr(previous));
+        return "{\"h\":" + hwnd.ToInt64() + ",\"t\":\"" + JsonEscape(title.ToString()) + "\",\"exe\":\"" + JsonEscape(exe)
+            + "\",\"own\":" + (own ? "true" : "false") + ",\"desktop\":" + (desktop ? "true" : "false")
+            + ",\"overlay\":" + ((extendedStyle & (0x00000020 | 0x08000000 | WS_EX_TOOLWINDOW)) != 0 ? "true" : "false")
+            + ",\"previousMinimized\":" + (previous != 0 && IsWindow(new IntPtr(previous)) && IsIconic(new IntPtr(previous)) ? "true" : "false")
+            + ",\"previousValid\":" + (previousValid ? "true" : "false") + ",\"fullscreen\":" + (fullscreen ? "true" : "false") + ",\"m\":" + (IsIconic(hwnd) ? "true" : "false")
+            + ",\"z\":" + (IsZoomed(hwnd) ? "true" : "false") + ",\"x\":" + rect.Left + ",\"y\":" + rect.Top
+            + ",\"width\":" + (rect.Right - rect.Left) + ",\"height\":" + (rect.Bottom - rect.Top) + "}";
+    }
+    public static string MinimizeWindow(string handleText, bool immediate = false) {
+        long value;
+        if (!long.TryParse(handleText, out value) || !IsWindow(new IntPtr(value))) return "NOWINDOW";
+        IntPtr hwnd = new IntPtr(value);
+        int disabled = 1, enabled = 0;
+        bool changed = immediate && DwmSetWindowAttribute(hwnd, 3, ref disabled, 4) == 0;
+        try {
+            if (!IsIconic(hwnd)) ShowWindowAsync(hwnd, 6);
+            for (int n = 0; n < 30 && IsWindow(hwnd) && !IsIconic(hwnd); n++) System.Threading.Thread.Sleep(10);
+            if (changed) Thread.Sleep(100);
+            return IsIconic(hwnd) ? "MINIMIZED" : "DENIED";
+        } finally { if (changed) DwmSetWindowAttribute(hwnd, 3, ref enabled, 4); }
+    }
+    private delegate void WindowEventCallback(IntPtr hook, uint eventId, IntPtr hwnd, int objectId, int childId, uint thread, uint time);
+    [DllImport("user32.dll")] private static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr module, WindowEventCallback callback, uint process, uint thread, uint flags);
+    [DllImport("user32.dll")] private static extern bool UnhookWinEvent(IntPtr hook);
+    // Separate message loop: never queue latency-sensitive minimize events
+    // behind the tray host, UIA queries, or persistent helper commands.
+    public static void WatchWindowEvents(string parentText) {
+        int parentId;
+        if (!int.TryParse(parentText, out parentId)) return;
+        long armedHandle = 0;
+        int ended = 0;
+        var minimizeRequests = new Queue<KeyValuePair<int, long>>();
+        var restoreRequests = new Queue<KeyValuePair<int, long>>();
+        var pendingMinimizes = new Dictionary<int, KeyValuePair<IntPtr, int>>();
+        Action<int, string> replyMinimize = (id, result) => {
+            Console.WriteLine("{\"event\":\"minimize-result\",\"id\":" + id + ",\"ok\":" + (result == "MINIMIZED" ? "true" : "false") + ",\"out\":\"" + result + "\"}");
+            Console.Out.Flush();
+        };
+        var restore = new Dictionary<IntPtr, int>();
+        IntPtr transitionWindow = IntPtr.Zero;
+        var input = new Thread(() => {
+            try { string line; while ((line = Console.ReadLine()) != null) {
+                if (line.StartsWith("minimize ", StringComparison.Ordinal) || line.StartsWith("restore ", StringComparison.Ordinal)) {
+                    string[] parts = line.Split(' '); int id; long hwnd;
+                    if (parts.Length == 3 && int.TryParse(parts[1], out id) && long.TryParse(parts[2], out hwnd))
+                        lock (minimizeRequests) {
+                            var queue = parts[0] == "restore" ? restoreRequests : minimizeRequests;
+                            queue.Enqueue(new KeyValuePair<int, long>(id, hwnd));
+                        }
+                    continue;
+                }
+                long value; if (long.TryParse(line, out value)) Interlocked.Exchange(ref armedHandle, value);
+            } } catch { } finally { Interlocked.Exchange(ref ended, 1); }
+        });
+        input.IsBackground = true; input.Start();
+        WindowEventCallback callback = (hook, eventId, hwnd, objectId, childId, thread, time) => {
+            if (hwnd == IntPtr.Zero) return;
+            // Suppress only the native transition for the frame the renderer
+            // has prepared. Never change the system-wide animation preference.
+            if (eventId == 0x0016 && transitionWindow == hwnd && Interlocked.Read(ref armedHandle) == hwnd.ToInt64()) {
+                int disabled = 1;
+                uint targetPid; GetWindowThreadProcessId(hwnd, out targetPid);
+                if (DwmSetWindowAttribute(hwnd, 3, ref disabled, 4) == 0) {
+                    try { File.WriteAllText(GenieTransitionStateFile(parentId), hwnd.ToInt64() + "," + targetPid); } catch { }
+                    restore[hwnd] = unchecked(Environment.TickCount + 600);
+                }
+                Interlocked.Exchange(ref armedHandle, 0);
+            }
+            if (eventId == 0x0003 && transitionWindow != IntPtr.Zero && transitionWindow != hwnd
+                && !IsIconic(transitionWindow) && !IsVaultWindow(hwnd)) {
+                Interlocked.Exchange(ref armedHandle, 0);
+                restore[transitionWindow] = Environment.TickCount;
+            }
+            string name = eventId == 0x0016 ? "minimize-start" : eventId == 0x0017 ? "minimize-end" : "foreground";
+            long eventTime = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - unchecked((uint)Environment.TickCount - time);
+            Console.WriteLine("{\"event\":\"" + name + "\",\"h\":" + hwnd.ToInt64() + ",\"time\":" + eventTime
+                + (eventId == 0x0003 ? ",\"context\":" + ShellContext("") : "") + "}");
+            Console.Out.Flush();
+        };
+        IntPtr minimize = SetWinEventHook(0x0016, 0x0017, IntPtr.Zero, callback, 0, 0, 2);
+        IntPtr foreground = SetWinEventHook(0x0003, 0x0003, IntPtr.Zero, callback, 0, 0, 2);
+        if (minimize == IntPtr.Zero || foreground == IntPtr.Zero) {
+            if (minimize != IntPtr.Zero) UnhookWinEvent(minimize);
+            if (foreground != IntPtr.Zero) UnhookWinEvent(foreground);
+            return;
+        }
+        Console.WriteLine("{\"event\":\"ready\",\"fastMinimize\":true,\"fastRestore\":true}"); Console.Out.Flush();
+        try {
+            while (Interlocked.CompareExchange(ref ended, 0, 0) == 0) {
+                try { using (var parent = Process.GetProcessById(parentId)) if (parent.HasExited) break; } catch { break; }
+                // A priority command shares this independent event loop, never
+                // the tray/UIA server or the startup of a one-shot CLR process.
+                while (true) {
+                    KeyValuePair<int, long> command;
+                    lock (minimizeRequests) {
+                        if (minimizeRequests.Count == 0) break;
+                        command = minimizeRequests.Dequeue();
+                    }
+                    IntPtr target = new IntPtr(command.Value);
+                    if (!IsWindow(target)) { replyMinimize(command.Key, "NOWINDOW"); continue; }
+                    if (IsIconic(target)) { replyMinimize(command.Key, "MINIMIZED"); continue; }
+                    if (!IsWindowVisible(target)) { replyMinimize(command.Key, "HIDDEN"); continue; }
+                    int disabled = 1;
+                    if (DwmSetWindowAttribute(target, 3, ref disabled, 4) != 0) { replyMinimize(command.Key, "DENIED"); continue; }
+                    uint targetPid; GetWindowThreadProcessId(target, out targetPid);
+                    try { File.WriteAllText(GenieTransitionStateFile(parentId), target.ToInt64() + "," + targetPid); } catch { }
+                    restore[target] = unchecked(Environment.TickCount + 600);
+                    Interlocked.Exchange(ref armedHandle, 0);
+                    ShowWindowAsync(target, 6);
+                    pendingMinimizes[command.Key] = new KeyValuePair<IntPtr, int>(target, unchecked(Environment.TickCount + 180));
+                }
+                System.Windows.Forms.Application.DoEvents();
+                while (true) {
+                    KeyValuePair<int, long> command;
+                    lock (minimizeRequests) {
+                        if (restoreRequests.Count == 0) break;
+                        command = restoreRequests.Dequeue();
+                    }
+                    IntPtr target = new IntPtr(command.Value);
+                    string result = "NOWINDOW";
+                    if (IsWindow(target)) {
+                        int disabled = 1;
+                        if (DwmSetWindowAttribute(target, 3, ref disabled, 4) == 0) {
+                            uint targetPid; GetWindowThreadProcessId(target, out targetPid);
+                            try { File.WriteAllText(GenieTransitionStateFile(parentId), target.ToInt64() + "," + targetPid); } catch { }
+                            restore[target] = unchecked(Environment.TickCount + 600);
+                        }
+                        result = FocusWindow(command.Value.ToString());
+                    }
+                    Console.WriteLine("{\"event\":\"restore-result\",\"id\":" + command.Key + ",\"ok\":" + (result == "OK" ? "true" : "false") + ",\"out\":\"" + result + "\"}");
+                    Console.Out.Flush();
+                }
+                if (pendingMinimizes.Count > 0) foreach (int id in new List<int>(pendingMinimizes.Keys)) {
+                    var pending = pendingMinimizes[id];
+                    string result = !IsWindow(pending.Key) ? "NOWINDOW" : IsIconic(pending.Key) ? "MINIMIZED" :
+                        unchecked(Environment.TickCount - pending.Value) >= 0 ? "DENIED" : null;
+                    if (result != null) { pendingMinimizes.Remove(id); replyMinimize(id, result); }
+                }
+                IntPtr desired = new IntPtr(Interlocked.Read(ref armedHandle));
+                if (desired != IntPtr.Zero && desired != transitionWindow && IsWindow(desired)
+                    && (GetForegroundWindow() == desired || IsVaultWindow(GetForegroundWindow()))) {
+                    transitionWindow = desired;
+                }
+                if (desired == IntPtr.Zero && transitionWindow != IntPtr.Zero && !restore.ContainsKey(transitionWindow)) transitionWindow = IntPtr.Zero;
+                foreach (IntPtr hwnd in new List<IntPtr>(restore.Keys)) if (unchecked(Environment.TickCount - restore[hwnd]) >= 0) {
+                    RestoreGenieTransition(parentId); restore.Remove(hwnd);
+                    if (transitionWindow == hwnd) transitionWindow = IntPtr.Zero;
+                }
+                Thread.Sleep(4);
+            }
+        } finally {
+            UnhookWinEvent(minimize); UnhookWinEvent(foreground);
+            RestoreGenieTransition(parentId);
+            GC.KeepAlive(callback);
+        }
+    }
+    public static string WindowSnapshot(string handleText, string file) {
+        long value;
+        if (!long.TryParse(handleText, out value)) return "BADHANDLE";
+        IntPtr hwnd = new IntPtr(value); NATIVE_RECT r;
+        if (!IsWindow(hwnd) || IsIconic(hwnd) || !GetWindowRect(hwnd, out r)) return "NOWINDOW";
+        if (GetForegroundWindow() != hwnd && !IsVaultWindow(GetForegroundWindow())) return "NOTFOREGROUND";
+        var desktop = System.Windows.Forms.SystemInformation.VirtualScreen;
+        r.Left = Math.Max(r.Left, desktop.Left); r.Top = Math.Max(r.Top, desktop.Top);
+        r.Right = Math.Min(r.Right, desktop.Right); r.Bottom = Math.Min(r.Bottom, desktop.Bottom);
+        int width = r.Right - r.Left, height = r.Bottom - r.Top;
+        if (width < 1 || height < 1 || width > 8000 || height > 5000) return "BADSIZE";
+        // Copy visible pixels without sending WM_PRINT/PrintWindow to another
+        // app. Chromium/Electron hidden surfaces may stall or lose input after
+        // forced offscreen painting. Never ask background applications to draw.
+        using (var bitmap = new System.Drawing.Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format24bppRgb)) {
+            using (var graphics = System.Drawing.Graphics.FromImage(bitmap)) {
+                try { graphics.CopyFromScreen(r.Left, r.Top, 0, 0, new System.Drawing.Size(width, height)); }
+                catch { return "UNAVAILABLE"; }
+            }
+            if ((GetForegroundWindow() != hwnd && !IsVaultWindow(GetForegroundWindow())) || IsIconic(hwnd)) return "NOTFOREGROUND";
+            double scale = Math.Min(1, Math.Min(1440.0 / width, 1000.0 / height));
+            using (var small = new System.Drawing.Bitmap(bitmap, Math.Max(1, (int)(width * scale)), Math.Max(1, (int)(height * scale))))
+                small.Save(file, System.Drawing.Imaging.ImageFormat.Png);
+        }
+        return "{\"ok\":true,\"x\":" + r.Left + ",\"y\":" + r.Top + ",\"width\":" + width + ",\"height\":" + height + "}";
+    }
+    public static string ShellWindowAction(string handleText, string action) {
+        long value;
+        if (!long.TryParse(handleText, out value) || !IsWindow(new IntPtr(value))) return "NOWINDOW";
+        IntPtr hwnd = new IntPtr(value);
+        if (action == "maximize" || action == "restore") {
+            ShowWindowAsync(hwnd, action == "maximize" ? 3 : 9); return "OK";
+        }
+        if (action == "left" || action == "right") {
+            var info = new SHELL_MONITORINFO { Size = Marshal.SizeOf(typeof(SHELL_MONITORINFO)) };
+            if (!GetMonitorInfo(MonitorFromWindow(hwnd, 2), ref info)) return "DENIED";
+            ShowWindowAsync(hwnd, 9);
+            System.Threading.Thread.Sleep(30);
+            int width = (info.Work.Right - info.Work.Left) / 2;
+            return SetWindowPos(hwnd, IntPtr.Zero, action == "left" ? info.Work.Left : info.Work.Left + width,
+                info.Work.Top, action == "left" ? width : info.Work.Right - info.Work.Left - width,
+                info.Work.Bottom - info.Work.Top, 0x0004) ? "OK" : "DENIED";
+        }
+        var shortcuts = new Dictionary<string, byte> { { "new", 0x4E }, { "open", 0x4F }, { "save", 0x53 },
+            { "undo", 0x5A }, { "redo", 0x59 }, { "cut", 0x58 }, { "copy", 0x43 }, { "paste", 0x56 }, { "select-all", 0x41 } };
+        byte key;
+        if (!shortcuts.TryGetValue(action, out key)) return "BADACTION";
+        if (FocusWindow(handleText) != "OK") return "DENIED";
+        System.Threading.Thread.Sleep(60);
+        if (GetForegroundWindow() != hwnd) return "DENIED";
+        keybd_event(0x11, 0, 0, UIntPtr.Zero);
+        keybd_event(key, 0, 0, UIntPtr.Zero);
+        keybd_event(key, 0, 2, UIntPtr.Zero);
+        keybd_event(0x11, 0, 2, UIntPtr.Zero);
+        return "OK";
+    }
+
     public static string AnchorDock(string[] args)
     {
         if (args.Length != 6) return "BADARGS";
@@ -678,7 +1082,9 @@ public static class DesktopIcons
         IntPtr hwnd = new IntPtr(handle);
         if (!IsWindow(hwnd) || width < 1 || height < 1) return "BADHANDLE";
         // Bypass Chromium's work-area constraint; keep the bottom edge fixed in physical pixels.
-        return SetWindowPos(hwnd, IntPtr.Zero, x, y, width, height, 0x0010 | 0x0004 | 0x0200) ? "OK" : "FAILED";
+        uint flags = 0x0010 | 0x0004 | 0x0200;
+        if (args[0] == "anchor-topbar") flags |= 0x0400; // SWP_NOSENDCHANGING bypasses Chromium minimum track size
+        return SetWindowPos(hwnd, IntPtr.Zero, x, y, width, height, flags) ? "OK" : "FAILED";
     }
 
     public static string SystemAction(string action)
@@ -2670,11 +3076,16 @@ public static class DesktopIcons
         }
         catch { /* 目标早已退出 */ }
 
+        // Also recover the one prepared window after a forced process-tree
+        // termination, which cannot run the event watcher's finally block.
+        RestoreGenieTransition(pid);
+
         // 给重启留一点时间：连续重启时旧看门狗不能把刚隐藏的图标又放出来
         System.Threading.Thread.Sleep(1800);
 
         if (!string.IsNullOrEmpty(electronExePath) && OtherInstanceRunning(electronExePath)) return "REPLACED";
 
+        TopbarRelease();
         ApplyTaskbar("show");
         Apply("show");
         return "RESTORED";
@@ -2768,7 +3179,7 @@ public static class DesktopIcons
         if (width <= 0 || height <= 0) return false;
         NATIVE_RECT rect = new NATIVE_RECT();
         if (!SystemParametersInfo(0x0030, 0, ref rect, 0)) return false;
-        return rect.Left == 0 && rect.Top == 0 && rect.Right == width && rect.Bottom == height;
+        return rect.Left == 0 && rect.Top == TopbarInset() && rect.Right == width && rect.Bottom == height;
     }
 
     /// <summary>
@@ -2782,7 +3193,7 @@ public static class DesktopIcons
         if (WorkAreaIsFull()) return "SKIP";
         int width = GetSystemMetrics(0);
         int height = GetSystemMetrics(1);
-        NATIVE_RECT rect = new NATIVE_RECT { Left = 0, Top = 0, Right = width, Bottom = height };
+        NATIVE_RECT rect = new NATIVE_RECT { Left = 0, Top = TopbarInset(), Right = width, Bottom = height };
         return SystemParametersInfo(SPI_SETWORKAREA, 0, ref rect, 0) ? "FULL" : "FAILED";
     }
     /// <summary>
@@ -2860,13 +3271,11 @@ public static class DesktopIcons
                 rect = cur;
                 return true;
             }
-            // 卡在只露 2px / 滑动半路：重新压一次 autohide 位并再叫它出来（最多 4 次）。
+            // Preserve auto-hide: toggling it makes Explorer reserve work area again.
             if (!docked && sw.ElapsedMilliseconds >= nextReshow)
             {
                 try
                 {
-                    uint curState = GetAppBarState(hwnd);
-                    if ((curState & 1u) != 0) SetAppBarState(hwnd, curState & ~1u);
                     ShowWindowAsync(hwnd, SwShowNa);
                     SetForegroundWindow(hwnd);
                 }
@@ -2948,11 +3357,11 @@ public static class DesktopIcons
     }
 
     /// <summary>native-tray open：让真任务栏显示并前台化，再真实鼠标点开「隐藏的图标」弹层。</summary>
-    public static string NativeTray(string mode)
+    public static string NativeTray(string mode, bool keepTaskbar = false)
     {
         var sw = Stopwatch.StartNew();
         string m = (mode ?? "").Trim().ToLowerInvariant();
-        if (m == "close") return NativeTrayClose(sw);
+        if (m == "close") return NativeTrayClose(sw, keepTaskbar);
         if (m != "open") return "{\"ok\":false,\"error\":\"BADMODE\",\"ms\":" + sw.ElapsedMilliseconds + "}";
 
         IntPtr tray = FindTrayWin();
@@ -2978,9 +3387,8 @@ public static class DesktopIcons
             // 搜索/开始菜单这类 shell 浮层开着时任务栏 UIA 是空的，先收掉再往下走。
             if (DismissShellOverlay()) Phase("dismiss", ph);
             priorState = GetAppBarState(tray);
-            // dock 模式下任务栏是「ABS_AUTOHIDE + SW_HIDE」。先清掉自动隐藏位，
-            // 否则 shell 会在前台窗口变化后几百毫秒内把它重新藏起来。
-            if ((priorState & 1u) != 0) SetAppBarState(tray, priorState & ~1u);
+            // Keep ABS_AUTOHIDE. Removing it reserves the bottom work area and
+            // briefly resizes maximized windows even if SPI_SETWORKAREA follows.
             Phase("appbar", ph);
             EnsureFullWorkArea();             // 工作区保持全屏，避免 Dock / 已最大化窗口跳位
             Phase("wa1", ph);
@@ -3005,6 +3413,12 @@ public static class DesktopIcons
             }
             IntPtr fgNow = GetForegroundWindow();
             Phase("fg", ph);
+            if ((priorState & 1u) != 0)
+            {
+                NATIVE_RECT edge;
+                if (GetWindowRect(tray, out edge))
+                    SetCursorPos((edge.Left + edge.Right) / 2, GetSystemMetrics(1) - 1);
+            }
             EnsureFullWorkArea();             // explorer 有时会把 AppBar 预留还回来，再压一次
             Phase("wa2", ph);
 
@@ -3149,16 +3563,14 @@ public static class DesktopIcons
             try { NativeTrayFailRestore(tray, fg, priorState, priorVisible, priorWork, hadWork); } catch { }
             return "{\"ok\":false,\"error\":\"EXCEPTION\",\"detail\":\"" + JsonEscape(ex.GetType().Name) + "\",\"ms\":" + sw.ElapsedMilliseconds + "}";
         }
+        finally { if (hadCursor) SetCursorPos(cursor.X, cursor.Y); }
     }
 
     /// <summary>native-tray close：收掉原生弹层，任务栏回到 dock 模式的隐藏状态，焦点还给原窗口。</summary>
-    private static string NativeTrayClose(Stopwatch sw)
+    private static string NativeTrayClose(Stopwatch sw, bool keepTaskbar)
     {
         IntPtr tray = FindTrayWin();
         IntPtr fg = IntPtr.Zero;
-        bool priorVisible = false;
-        uint priorState = 0;
-        bool hadState = false;
         try
         {
             string[] parts = File.ReadAllText(NativeTrayStatePath()).Split(';');
@@ -3166,15 +3578,21 @@ public static class DesktopIcons
             {
                 long v;
                 if (long.TryParse(parts[0], out v)) fg = new IntPtr(v);
-                priorVisible = parts[1] == "1";
-                uint st;
-                if (uint.TryParse(parts[2], out st)) { priorState = st; hadState = true; }
             }
         }
         catch { }
 
         IntPtr fly = FindTrayFlyout();
-        if (IsFlyoutVisible(fly))
+        IntPtr foregroundAtClose = GetForegroundWindow();
+        bool restoreFocus = foregroundAtClose == IntPtr.Zero || foregroundAtClose == tray || foregroundAtClose == fly;
+        if (IsFlyoutVisible(fly) && !restoreFocus)
+        {
+            // A click outside may already have activated another application.
+            // Do not send it Escape or steal focus just to dismiss Shell UI.
+            ShowWindowAsync(fly, SwHide);
+            WaitInvisible(fly, 300);
+        }
+        else if (IsFlyoutVisible(fly))
         {
             try { SetForegroundWindow(fly); } catch { }
             Pause(40);
@@ -3201,9 +3619,10 @@ public static class DesktopIcons
         {
             // 不论 open 前是什么状态，close 之后一律回到 dock 模式：自动隐藏 + 隐藏。
             // 用 priorState 恢复会出现「上一轮 close 没藏干净 → 下一轮把任务栏留在可见」的连锁。
-            if (tray != IntPtr.Zero)
+            if (!keepTaskbar && tray != IntPtr.Zero)
             {
-                if ((GetAppBarState(tray) & 1u) == 0) SetAppBarState(tray, 1u);   // ABS_AUTOHIDE
+                uint currentState = GetAppBarState(tray);
+                if ((currentState & 1u) == 0) SetAppBarState(tray, currentState | 1u);   // ABS_AUTOHIDE
                 ShowWindowAsync(tray, SwHide);
                 // open 里的 ShowWindowAsync 消息可能比我们这个隐藏更晚才被 explorer 处理，
                 // 所以收尾多守 ~900ms：只要还可见就再藏一次，实测能把「close 后过一会儿又冒出来」压掉。
@@ -3216,14 +3635,17 @@ public static class DesktopIcons
                     Pause(40);
                 }
             }
-            EnsureFullWorkArea();
+            // Apply the same cleanup to secondary monitor taskbars.
+            if (!keepTaskbar) { ApplyTaskbar("hide"); EnsureFullWorkArea(); }
         }
         catch { }
 
         // 只把焦点还给「本来是普通窗口、现在仍然可见」的目标。fg 是任务栏/弹层，或已不可见时一律跳过：
         // FocusWindow 内部会对不可见窗口补 ShowWindow，用在任务栏上就是把 close 刚藏好的任务栏重新拉出来。
         IntPtr flyNow = FindTrayFlyout();
-        if (fg != IntPtr.Zero && fg != tray && fg != flyNow && IsWindow(fg) && IsWindowVisible(fg))
+        IntPtr currentForeground = GetForegroundWindow();
+        bool stillShell = currentForeground == IntPtr.Zero || currentForeground == tray || currentForeground == fly || currentForeground == flyNow;
+        if (restoreFocus && stillShell && fg != IntPtr.Zero && fg != tray && fg != flyNow && IsWindow(fg) && IsWindowVisible(fg))
         {
             try { FocusWindow(fg.ToInt64().ToString()); } catch { }
         }
@@ -3232,13 +3654,11 @@ public static class DesktopIcons
     }
 
     /// <summary>
-    /// 未读提醒数据源：任务栏应用按钮的 UIA HelpText 会变成「已请求注意」。
-    /// 任务栏隐藏时 UIA 树是空的，所以先 SW_SHOWNA 再 cloak（cloak 后不参与屏幕合成，用户看不到闪）。
+    /// Only inspect the current taskbar UIA tree. Background unread polling must
+    /// never show the taskbar, dismiss Shell overlays, change AppBar/workarea,
+    /// or restore focus: each of those can reveal Explorer over the Dock.
+    /// An empty/unavailable tree is unreadable, not evidence of no attention.
     /// </summary>
-    private static bool attentionNoCloak;
-    private static int attentionBudget = 2200;
-    private static uint attentionPriorState;
-    private static IntPtr attentionFg;
     private static bool attentionDiag;
 
     public static string Attention()
@@ -3248,81 +3668,19 @@ public static class DesktopIcons
         if (tray == IntPtr.Zero)
             return "{\"ok\":false,\"error\":\"NO_TRAY\",\"ms\":" + sw.ElapsedMilliseconds + "}";
 
-        bool wasHidden = !IsWindowVisible(tray);
-        // 搜索框/开始菜单开着时任务栏 UIA 读不到按钮，会白白把任务栏请出来又藏回去（1~2 秒）。先收掉。
-        DismissShellOverlay();
-        attentionFg = GetForegroundWindow();
-        // 前台可能就是任务栏自己（上一轮 native-tray open 留下的）。此时代码收尾若「还焦点」给它，
-        // FocusWindow 会对不可见窗口补 ShowWindow，把刚藏好的任务栏又显示出来（实测残留根因）。
-        if (attentionFg == tray) attentionFg = IntPtr.Zero;
-        var aph = Stopwatch.StartNew();
-        bool cloaked = false;
         var rows = new List<string>();
         var attentions = new List<string>();
         try
         {
-            if (wasHidden)
+            var root = System.Windows.Automation.AutomationElement.FromHandle(tray);
+            var cond = new System.Windows.Automation.PropertyCondition(
+                System.Windows.Automation.AutomationElement.ControlTypeProperty,
+                System.Windows.Automation.ControlType.Button);
+            // One snapshot, without waiting for a hidden taskbar to become visible.
+            var buttons = root.FindAll(System.Windows.Automation.TreeScope.Descendants, cond);
+            foreach (System.Windows.Automation.AutomationElement el in buttons)
             {
-                // 任务栏处于 dock 的「自动隐藏 + 隐藏」时，单 ShowWindow 不会让 explorer 重建托盘区，
-                // UIA 树会一直是空的。先清掉 ABS_AUTOHIDE，再等它真的可见，最后才 cloak（用户看不到闪）。
-                attentionPriorState = GetAppBarState(tray);
-                // 实测：cloak 之后不需要再关 autohide（关一次约 350ms），ShowWindow 就能让 explorer 重建托盘区
-                // if ((attentionPriorState & 1u) != 0) SetAppBarState(tray, attentionPriorState & ~1u);
-                ShowWindowAsync(tray, SwShowNa);
-                // 先 cloak 再等：cloak 不改变 WS_VISIBLE，用户全程看不到任务栏闪，
-                // 但 explorer 会当成「可见」去把托盘区的 UIA 树建起来（实测可行）。
-                if (!attentionNoCloak)
-                {
-                    CloakWindow(tray, true);
-                    IntPtr notify = FindWindowEx(tray, IntPtr.Zero, TrayNotifyClass, null);
-                    if (notify != IntPtr.Zero) CloakWindow(notify, true);
-                    cloaked = true;
-                }
-                // 实测：只要 cloak 之后 explorer 就会重建托盘区；不再抢前台（省 ~300ms 且不打扰用户焦点）
-                Phase("showVis", aph);
-            }
-
-            var buttons = new List<System.Windows.Automation.AutomationElement>();
-            // 注意：FindAll 本身在冷树上要几百毫秒，所以按「真实经过时间」而不是迭代次数计预算。
-            // 热态（任务栏刚露过一次）第一轮就返回，约 200ms；冷态 explorer 重建托盘区要 1~2s。
-            var pollSw = Stopwatch.StartNew();
-            bool sawVisible = IsWindowVisible(tray);
-            while (pollSw.ElapsedMilliseconds < attentionBudget)
-            {
-                // ShowWindowAsync 的显示消息可能被 explorer 延迟处理：只要还没见过它可见，
-                // 这次就被当成「show 尚未生效」，读完再补等，否则收尾 hide 会被晚到的 show 翻盘。
-                if (!sawVisible && IsWindowVisible(tray)) sawVisible = true;
-                try
-                {
-                    buttons.Clear();
-                    var root = System.Windows.Automation.AutomationElement.FromHandle(tray);
-                    var cond = new System.Windows.Automation.PropertyCondition(
-                        System.Windows.Automation.AutomationElement.ControlTypeProperty,
-                        System.Windows.Automation.ControlType.Button);
-                    var found = root.FindAll(System.Windows.Automation.TreeScope.Descendants, cond);
-                    foreach (System.Windows.Automation.AutomationElement el in found) buttons.Add(el);
-                }
-                catch { }
-                if (buttons.Count > 0) break;
-                Pause(40);
-            }
-            if (!sawVisible)
-            {
-                var visSw = Stopwatch.StartNew();
-                while (visSw.ElapsedMilliseconds < 800 && !IsWindowVisible(tray)) Pause(20);
-                sawVisible = IsWindowVisible(tray);
-            }
-            // 任务栏从 autohide 状态被 ShowWindow 唤起时有一段滑入动画（~200ms）。动画期间就 hide 的话，
-            // 动画收尾会把窗口重新置为可见（实测 exitVis=false 但 100ms 后又 SHOWN 的根因），所以等它落定。
-            // 不再等 240ms 动画：cloak 分支里已经「先藏→等不可见→再解 cloak」，足够稳。
-            Phase("poll(prior=" + attentionPriorState + " sawVis=" + (sawVisible ? 1 : 0) + ")", aph);
-
-            Phase("tree", aph);
-            foreach (var el in buttons)
-            {
-                string aid = "";
-                string name = "";
-                string help = "";
+                string aid, name, help;
                 try
                 {
                     aid = el.Current.AutomationId ?? "";
@@ -3346,61 +3704,10 @@ public static class DesktopIcons
         {
             return "{\"ok\":false,\"error\":\"EXCEPTION\",\"detail\":\"" + JsonEscape(ex.GetType().Name) + "\",\"ms\":" + sw.ElapsedMilliseconds + "}";
         }
-        finally
-        {
-            if (cloaked)
-            {
-                // 先藏、等真的不可见，再解 cloak。解 cloak 会让 DWM 重新合成这个窗口，
-                // 如果隐藏还没生效就解，任务栏会重新显示出来（实测的残留根因）。
-                try { ShowWindow(tray, SwHide); } catch { }
-                WaitInvisible(tray, 500);
-                CloakWindow(tray, false);
-                IntPtr notify = FindWindowEx(tray, IntPtr.Zero, TrayNotifyClass, null);
-                if (notify != IntPtr.Zero) CloakWindow(notify, false);
-                WaitInvisible(tray, 300);
-            }
-            if (wasHidden)
-            {
-                if (nativeTrayDiag || attentionDiag) nativeTrayPhases.Append("finStart=").Append(IsWindowVisible(tray)).Append(' ');
-                // 一律回到 dock 模式（autohide=on + 隐藏），不再按 priorState 还原：
-                // 实测把状态还原成「autohide=off」时 explorer 会在几百毫秒后自己把任务栏显示出来，
-                // 造成「本次调用后 HIDDEN、半秒后变 SHOWN」的残留。
-                // 不再改 appbar 状态：改 autohide 会让 explorer 在几百毫秒后自己把任务栏重新显示出来（实测残留）。
-                EnsureFullWorkArea();
-                if (nativeTrayDiag || attentionDiag) nativeTrayPhases.Append("finWA=").Append(IsWindowVisible(tray)).Append(' ');
-                try { ShowWindowAsync(tray, SwHide); } catch { }
-                if (nativeTrayDiag || attentionDiag) nativeTrayPhases.Append("finHide=").Append(IsWindowVisible(tray)).Append(' ');
-                // ShowWindowAsync 的显示消息可能比我们的隐藏更晚被 explorer 处理，收尾多守一会儿
-                var guard = Stopwatch.StartNew();
-                bool everVisible = false;
-                int hiddenStreak = 0;
-                while (guard.ElapsedMilliseconds < 900)
-                {
-                    if (IsWindowVisible(tray)) { everVisible = true; hiddenStreak = 0; ShowWindowAsync(tray, SwHide); }
-                    else if (++hiddenStreak >= 4) break;   // 连续 160ms 都不可见，认为已经没有晚到的 show 了
-                    Pause(40);
-                }
-                nativeTrayPhases.Append("guardVis=").Append(everVisible ? 1 : 0).Append(' ');
-                IntPtr back = IntPtr.Zero;
-                try { back = GetForegroundWindow(); } catch { }
-                if (nativeTrayDiag || attentionDiag) nativeTrayPhases.Append("finGuard=").Append(IsWindowVisible(tray)).Append(' ');
-                // 只把焦点还给「本来就在前台且仍然可见」的普通窗口；绝不调用 FocusWindow
-                // （它会对不可见窗口补 ShowWindow，任务栏会被重新显示）。
-                IntPtr fgNow = GetForegroundWindow();
-                if (attentionFg != IntPtr.Zero && attentionFg != tray && fgNow == tray
-                    && IsWindow(attentionFg) && IsWindowVisible(attentionFg))
-                {
-                    try { SetForegroundWindow(attentionFg); } catch { }
-                }
-                if (nativeTrayDiag || attentionDiag) nativeTrayPhases.Append("finFocus=").Append(IsWindowVisible(tray)).Append("(fg=").Append(attentionFg.ToInt64()).Append(") ");
-            }
-        }
 
-        // rows 为空 = 读不到任务栏按钮（典型场景：全屏窗口占前台时 shell 不合成任务栏，
-        // UIA 树是空的；或 explorer 还没把托盘区建起来）。上层要把它和「没有未读」区分开。
         string tail = rows.Count == 0 ? ",\"unreadable\":true" : "";
         tail += ",\"exitVis\":" + (IsWindowVisible(tray) ? "true" : "false");
-        if (attentionDiag) tail += ",\"diag\":\"" + JsonEscape(nativeTrayPhases.ToString()) + "\"";
+        if (attentionDiag) tail += ",\"diag\":\"passive snapshot\"";
         return "{\"ok\":true,\"ms\":" + sw.ElapsedMilliseconds + ",\"buttons\":[" + string.Join(",", rows)
             + "],\"attentions\":[" + string.Join(",", attentions) + "]" + tail + "}";
     }
@@ -3559,6 +3866,26 @@ public static class DesktopIcons
         public IntPtr Icon;
         public string Icon48;
         public string Icon32;
+        public string NotificationExe;
+        public IconAttention AttentionIcon;
+        public uint OwnerPid;
+        public long OwnerStarted;
+        public string OwnerClass;
+    }
+
+    private sealed class TrayNotice
+    {
+        public int UnreadCount = -1;
+        public long Sequence;
+        public long Time;
+        public string App;
+        public string Title;
+        public string Body;
+        public string Exe;
+        public IntPtr Owner;
+        public uint Uid;
+        public uint Pid;
+        public string Source, Key;
     }
 
     private static Thread trayHostThread;
@@ -3567,20 +3894,43 @@ public static class DesktopIcons
     private static ThWndProcDelegate trayHostProcKeepAlive;
     private static readonly List<TrayHostEntry> trayHostEntries = new List<TrayHostEntry>();
     private static readonly object trayHostLock = new object();
+    private static readonly List<TrayNotice> trayHostNotices = new List<TrayNotice>();
+    private static long trayHostNoticeSequence;
+    private static long trayHostLastNoticeTime;
     private static readonly List<string> trayHostRaw = new List<string>();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetShellWindow();
 
     private static IntPtr ThExplorerTray()
     {
-        IntPtr first = FindWindow(TrayWindowClass, null);
-        if (first == IntPtr.Zero) return IntPtr.Zero;
-        if (trayHostHwnd == IntPtr.Zero || first != trayHostHwnd) return first;
-        IntPtr prev = first;
-        for (int guard = 0; guard < 8; guard++)
+        // The tray host may live in a DIFFERENT helper process. Comparing
+        // only with this process's static trayHostHwnd makes one-shot commands
+        // mistake that zero-size host for Explorer's real taskbar. Identify
+        // the Shell process instead; never change another host's visibility.
+        uint shellPid;
+        GetWindowThreadProcessId(GetShellWindow(), out shellPid);
+        IntPtr current = FindWindow(TrayWindowClass, null);
+        for (int guard = 0; guard < 32 && current != IntPtr.Zero; guard++)
         {
-            IntPtr next = FindWindowEx(IntPtr.Zero, prev, TrayWindowClass, null);
-            if (next == IntPtr.Zero) return IntPtr.Zero;
-            if (next != trayHostHwnd) return next;
-            prev = next;
+            uint pid;
+            GetWindowThreadProcessId(current, out pid);
+            if (current != trayHostHwnd && pid != 0)
+            {
+                if (shellPid != 0 && pid == shellPid) return current;
+                if (shellPid == 0)
+                {
+                    try
+                    {
+                        using (Process process = Process.GetProcessById((int)pid))
+                        {
+                            if (string.Equals(process.ProcessName, "explorer", StringComparison.OrdinalIgnoreCase)) return current;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            current = FindWindowEx(IntPtr.Zero, current, TrayWindowClass, null);
         }
         return IntPtr.Zero;
     }
@@ -3672,6 +4022,7 @@ public static class DesktopIcons
             if (msg == ThWmClose) { DestroyWindow(hwnd); return IntPtr.Zero; }
             if (msg == ThWmDestroy)
             {
+                TaskProgressDetach(hwnd);
                 if (trayHostHwnd == hwnd) trayHostHwnd = IntPtr.Zero;
                 PostQuitMessage(0);
                 return IntPtr.Zero;
@@ -3697,14 +4048,54 @@ public static class DesktopIcons
     private static IntPtr TrayHostOnCopyData(IntPtr sender, IntPtr lParam)
     {
         ThCopyData cds = (ThCopyData)Marshal.PtrToStructure(lParam, typeof(ThCopyData));
-        if (cds.dwData != new IntPtr(1) || cds.lpData == IntPtr.Zero || cds.cbData == 0) return IntPtr.Zero;
-        // 先原样转发给 explorer：用户真实托盘的状态只由 explorer 维护。
+        // Shell_TrayWnd also receives AppBar control packets (dwData != 1).
+        // Dropping those makes SHAppBarMessage silently read zero / fail to
+        // release Explorer's reservation while our host owns the class lookup.
+        // Forward every COPYDATA packet and preserve the actual Shell reply.
+        IntPtr result = IntPtr.Zero;
         IntPtr explorer = ThExplorerTray();
         if (explorer != IntPtr.Zero)
         {
-            IntPtr result;
+            // Store the original notification payload first. Keep Explorer's
+            // registration/update traffic intact, but clear NIF_INFO from a
+            // copied NIM_ADD/NIM_MODIFY packet to avoid duplicating the native
+            // balloon beside the persistent in-app glass notification.
+            if (cds.dwData == new IntPtr(1) && cds.lpData != IntPtr.Zero && cds.cbData >= 32 && cds.cbData <= 4096)
+            {
+                int size = (int)cds.cbData;
+                byte[] buffer = new byte[size];
+                Marshal.Copy(cds.lpData, buffer, 0, size);
+                int notify = BitConverter.ToInt32(buffer, 4);
+                uint flags = BitConverter.ToUInt32(buffer, 20);
+                bool balloon = (notify == 0 || notify == 1) && (flags & 0x10u) != 0
+                    && notificationHwnd != IntPtr.Zero && NotificationAllowed(TrayHostExe(new IntPtr(BitConverter.ToInt32(buffer, 12))));
+                if (balloon)
+                {
+                    IntPtr owner = new IntPtr(BitConverter.ToInt32(buffer, 12));
+                    uint uid = BitConverter.ToUInt32(buffer, 16);
+                    int dataSize = BitConverter.ToInt32(buffer, 8);
+                    if (dataSize < 0 || dataSize > size - 12) dataSize = size - 12;
+                    TrayHostParse(new ThCopyData { dwData = cds.dwData, cbData = (uint)size, lpData = cds.lpData });
+                    Array.Copy(BitConverter.GetBytes(flags & ~0x10u), 0, buffer, 20, 4);
+                    GCHandle pinned = GCHandle.Alloc(buffer, GCHandleType.Pinned);
+                    try
+                    {
+                        var adjusted = new ThCopyData { dwData = cds.dwData, cbData = (uint)size, lpData = pinned.AddrOfPinnedObject() };
+                        IntPtr packet = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(ThCopyData)));
+                        try
+                        {
+                            Marshal.StructureToPtr(adjusted, packet, false);
+                            SendMessageTimeoutW(explorer, ThWmCopyData, sender, packet, ThSmtoAbortIfHung, 1000, out result);
+                        }
+                        finally { Marshal.FreeHGlobal(packet); }
+                    }
+                    finally { pinned.Free(); }
+                    return new IntPtr(1);
+                }
+            }
             SendMessageTimeoutW(explorer, ThWmCopyData, sender, lParam, ThSmtoAbortIfHung, 1000, out result);
         }
+        if (cds.dwData != new IntPtr(1) || cds.lpData == IntPtr.Zero || cds.cbData == 0) return result;
         try { TrayHostParse(cds); } catch { }
         // 返回 1 = 登记成功；绝不返回 0，否则应用会以为托盘不可用。
         return new IntPtr(1);
@@ -3744,6 +4135,7 @@ public static class DesktopIcons
     /// </summary>
     private static void TrayHostParseCompact(byte[] buffer, int size)
     {
+        if (size < 32 || size > buffer.Length) return;
         int notifyMessage = BitConverter.ToInt32(buffer, 4);
         int bodySize = BitConverter.ToInt32(buffer, 8);
         if (bodySize < 20 || bodySize > 4096) bodySize = size - 12;
@@ -3754,6 +4146,16 @@ public static class DesktopIcons
         uint callback = BitConverter.ToUInt32(buffer, 24);
         IntPtr icon = new IntPtr(BitConverter.ToInt32(buffer, 28));
         string tip = TrayHostReadWString(buffer, 32, 128);
+        // NIF_INFO payload in the Win11 32-bit shell packet follows the v4
+        // NOTIFYICONDATA layout inside the 12-byte WM_COPYDATA envelope.
+        // Only forward supported tray-app balloons; never synthesize or parse
+        // packet memory beyond its reported size.
+        if ((notifyMessage == 0 || notifyMessage == 1) && size >= 940 && bodySize >= 928 && (flags & 0x10u) != 0)
+        {
+            string body = TrayHostReadWString(buffer, 296, 256);
+            string title = TrayHostReadWString(buffer, 812, 64);
+            TrayHostRecordNotice(owner, uid, title, body, "balloon");
+        }
         int versionOffset = 12 + 796;
         uint version = (versionOffset + 4 <= size && versionOffset - 12 + 4 <= bodySize) ? BitConverter.ToUInt32(buffer, versionOffset) : 0u;
         TrayHostRecordRaw(bodySize, flags, version, uid, tip, buffer);
@@ -3765,7 +4167,7 @@ public static class DesktopIcons
                 for (int i = trayHostEntries.Count - 1; i >= 0; i--)
                 {
                     TrayHostEntry item = trayHostEntries[i];
-                    if (item.Hwnd == owner && item.Uid == uid) trayHostEntries.RemoveAt(i);
+                    if (item.Hwnd == owner && item.Uid == uid) { TrayHostReleaseIcon(item); trayHostEntries.RemoveAt(i); }
                 }
             }
             return;
@@ -3776,12 +4178,16 @@ public static class DesktopIcons
             {
                 foreach (TrayHostEntry item in trayHostEntries)
                 {
-                    if (item.Hwnd == owner && item.Uid == uid) { if (version != 0) item.Version = version; return; }
+                    if (item.Hwnd == owner && item.Uid == uid) { if (version <= 4) item.Version = version; return; }
                 }
             }
             return;
         }
-        TrayHostUpsert(owner, uid, Guid.Empty, flags, callback, icon, tip, version);
+        if (notifyMessage != 0 && notifyMessage != 1) return;
+        // uTimeout and uVersion share storage. Only NIM_SETVERSION carries a
+        // callback version; NIM_ADD starts a fresh legacy registration.
+        if (notifyMessage == 0) TrayHostResetVersion(owner, uid, Guid.Empty);
+        TrayHostUpsert(owner, uid, Guid.Empty, flags, callback, icon, tip, 0);
     }
 
     private static void TrayHostParseLegacy(byte[] buffer, int size)
@@ -3796,7 +4202,7 @@ public static class DesktopIcons
         finally { pin.Free(); }
 
         int cb = (int)nid.cbSize;
-        if (cb < 16 || cb > 4096) return;
+        if (cb < 16 || cb > 4096 || cb > size) return;
         IntPtr owner = nid.hWnd;
         if (owner == IntPtr.Zero) return;
         uint uid = cb >= 20 ? nid.uID : 0u;
@@ -3804,13 +4210,20 @@ public static class DesktopIcons
         uint callback = cb >= 28 ? nid.uCallbackMessage : 0u;
         IntPtr icon = cb >= 40 ? nid.hIcon : IntPtr.Zero;
         string tip = (cb >= 168 && nid.szTip != null) ? nid.szTip : "";
+        if (cb >= 948 && (flags & 0x10u) != 0)
+            TrayHostRecordNotice(owner, uid, nid.szInfoTitle, nid.szInfo, "balloon");
         int versionOffset = Marshal.OffsetOf(typeof(ThNotifyIconData), "uVersionOrTimeout").ToInt32();
         uint version = cb >= versionOffset + 4 ? nid.uVersionOrTimeout : 0u;
         int guidOffset = Marshal.OffsetOf(typeof(ThNotifyIconData), "guidItem").ToInt32();
         Guid guid = (cb >= guidOffset + 16) ? nid.guidItem : Guid.Empty;
         TrayHostRecordRaw(cb, flags, version, uid, tip, buffer);
 
-        if (version != 0 && flags == 0 && icon == IntPtr.Zero && (tip == null || tip.Length == 0)) return;
+        if (version != 0 && flags == 0 && icon == IntPtr.Zero && (tip == null || tip.Length == 0))
+        {
+            if (version <= 4) lock (trayHostLock) foreach (TrayHostEntry item in trayHostEntries)
+                if (item.Hwnd == owner && item.Uid == uid && item.Guid == guid) item.Version = version;
+            return;
+        }
         if (flags == 0 && version == 0 && icon == IntPtr.Zero && (tip == null || tip.Length == 0))
         {
             lock (trayHostLock)
@@ -3818,18 +4231,35 @@ public static class DesktopIcons
                 for (int i = trayHostEntries.Count - 1; i >= 0; i--)
                 {
                     TrayHostEntry item = trayHostEntries[i];
-                    if (item.Hwnd == owner && item.Uid == uid && item.Guid == guid) trayHostEntries.RemoveAt(i);
+                    if (item.Hwnd == owner && item.Uid == uid && item.Guid == guid) { TrayHostReleaseIcon(item); trayHostEntries.RemoveAt(i); }
                 }
             }
             return;
         }
-        TrayHostUpsert(owner, uid, guid, flags, callback, icon, tip, version);
+        TrayHostUpsert(owner, uid, guid, flags, callback, icon, tip, 0);
+    }
+
+    private static void TrayHostResetVersion(IntPtr owner, uint uid, Guid guid)
+    {
+        lock (trayHostLock) foreach (TrayHostEntry item in trayHostEntries)
+            if (item.Hwnd == owner && item.Uid == uid && item.Guid == guid) item.Version = 0;
+    }
+
+    private static void TrayHostReleaseIcon(TrayHostEntry item)
+    {
+        if (item.Icon != IntPtr.Zero) { try { DestroyIcon(item.Icon); } catch { } item.Icon = IntPtr.Zero; }
+        item.Icon48 = null; item.Icon32 = null;
     }
 
     private static void TrayHostUpsert(IntPtr owner, uint uid, Guid guid, uint flags, uint callback, IntPtr icon, string tip, uint version)
     {
+        uint ownerPid;
+        if (owner == IntPtr.Zero || !IsWindow(owner) || GetWindowThreadProcessId(owner, out ownerPid) == 0 || ownerPid == 0) return;
+        // Tray callbacks are application messages. Never let an invalid packet
+        // turn a click into a system message such as WM_CLOSE.
+        if ((flags & 1) != 0 && (callback < 0x400 || callback > 0xffff)) return;
         IntPtr iconCopy = IntPtr.Zero;
-        if (icon != IntPtr.Zero)
+        if ((flags & 2) != 0 && icon != IntPtr.Zero)
         {
             try { iconCopy = CopyIcon(icon); }
             catch { iconCopy = IntPtr.Zero; }
@@ -3839,25 +4269,40 @@ public static class DesktopIcons
             TrayHostEntry entry = null;
             foreach (TrayHostEntry item in trayHostEntries)
             {
-                if (item.Hwnd == owner && item.Uid == uid && item.Guid == guid) { entry = item; break; }
+                if (item.Hwnd == owner && item.Uid == uid && item.Guid == guid) {
+                    uint currentPid;GetWindowThreadProcessId(owner, out currentPid);
+                    if (currentPid == item.OwnerPid && ((flags & 1) == 0 || TrayHostOwnerAlive(item))) entry = item;
+                    else { TrayHostReleaseIcon(item); trayHostEntries.Remove(item); }
+                    break;
+                }
             }
             if (entry == null)
             {
+                if (trayHostEntries.Count >= 512)
+                {
+                    for (int i = trayHostEntries.Count - 1; i >= 0; --i)
+                        if (!TrayHostOwnerAlive(trayHostEntries[i])) { TrayHostReleaseIcon(trayHostEntries[i]); trayHostEntries.RemoveAt(i); }
+                    if (trayHostEntries.Count >= 512) { if (iconCopy != IntPtr.Zero) DestroyIcon(iconCopy); return; }
+                }
                 entry = new TrayHostEntry();
                 entry.Hwnd = owner;
                 entry.Uid = uid;
                 entry.Guid = guid;
                 trayHostEntries.Add(entry);
             }
-            if (callback != 0) entry.Callback = callback;
+            if (entry.OwnerPid == 0) TrayHostIdentify(entry);
+            // MODIFY fields without their NIF_* flag are undefined. Icon blink
+            // packets must never replace a working callback with stale memory.
+            if ((flags & 1) != 0) entry.Callback = callback;
             if (version != 0) entry.Version = version;
-            if (!string.IsNullOrEmpty(tip)) entry.Tip = tip;
+            if ((flags & 4) != 0) entry.Tip = tip ?? "";
+            NotificationObserveTray(entry, flags, icon);
             if (iconCopy != IntPtr.Zero)
             {
                 IntPtr previous = entry.Icon;
                 entry.Icon = iconCopy;
-                entry.Icon48 = TrayHostRenderIcon(iconCopy, 48);
-                entry.Icon32 = TrayHostRenderIcon(iconCopy, 32);
+                entry.Icon48 = null;
+                entry.Icon32 = null;
                 if (previous != IntPtr.Zero) { try { DestroyIcon(previous); } catch { } }
             }
         }
@@ -3891,6 +4336,7 @@ public static class DesktopIcons
             // 本进程是 High 完整性，应用是 Medium：不放行 UIPI 的话 WM_COPYDATA 会被静默丢弃。
             try { ChangeWindowMessageFilterEx(hwnd, (uint)ThWmCopyData, 1, IntPtr.Zero); } catch { }
             trayHostHwnd = hwnd;
+            TaskProgressAttach(hwnd);
             SetTimer(hwnd, new IntPtr(1), 100, IntPtr.Zero);
             ready.Set();
 
@@ -3936,6 +4382,7 @@ public static class DesktopIcons
             trayHostThread = null;
             return "{\"ok\":false,\"error\":\"" + JsonEscape(error[0] != null ? error[0] : "START_TIMEOUT") + "\",\"ms\":" + watch.ElapsedMilliseconds + "}";
         }
+        TrayHostLoadRegistrations(TrayHostRegistrationPath());
         BroadcastTaskbarCreated();
         return "{\"ok\":true,\"running\":true,\"hwnd\":" + trayHostHwnd.ToInt64() + ",\"ms\":" + watch.ElapsedMilliseconds + "}";
     }
@@ -3946,6 +4393,7 @@ public static class DesktopIcons
         IntPtr hwnd = trayHostHwnd;
         if (hwnd != IntPtr.Zero)
         {
+            TrayHostSaveRegistrations(TrayHostRegistrationPath());
             PostMessageW(hwnd, ThWmClose, IntPtr.Zero, IntPtr.Zero);
             if (trayHostThread != null) { try { trayHostThread.Join(2500); } catch { } }
             trayHostHwnd = IntPtr.Zero;
@@ -4000,7 +4448,7 @@ public static class DesktopIcons
         return name;
     }
 
-    private static string TrayHostList()
+    private static string TrayHostList(bool native = false)
     {
         var watch = Stopwatch.StartNew();
         if (trayHostHwnd == IntPtr.Zero) return "{\"ok\":false,\"error\":\"NOT_RUNNING\",\"ms\":" + watch.ElapsedMilliseconds + "}";
@@ -4009,7 +4457,7 @@ public static class DesktopIcons
         {
             for (int i = trayHostEntries.Count - 1; i >= 0; i--)
             {
-                if (!IsWindow(trayHostEntries[i].Hwnd)) trayHostEntries.RemoveAt(i);
+                if (!TrayHostOwnerAlive(trayHostEntries[i])) { TrayHostReleaseIcon(trayHostEntries[i]); trayHostEntries.RemoveAt(i); }
             }
             alive.AddRange(trayHostEntries);
         }
@@ -4027,14 +4475,20 @@ public static class DesktopIcons
             if (name.Length == 0) name = TrayHostExeName(exe);
             string label = name;
             items.Append("{\"i\":").Append(index)
+                 .Append(",\"key\":\"").Append(entry.Hwnd.ToInt64()).Append(':').Append(entry.Uid).Append(':').Append(entry.Guid.ToString("N")).Append('"')
                  .Append(",\"n\":\"").Append(JsonEscape(name)).Append('"')
                  .Append(",\"t\":\"").Append(JsonEscape(tip)).Append('"')
                  .Append(",\"label\":\"").Append(JsonEscape(label)).Append('"')
                  .Append(",\"exe\":\"").Append(JsonEscape(exe)).Append('"')
                  .Append(",\"e\":\"").Append(JsonEscape(exe)).Append('"')
                  .Append(",\"ver\":").Append(entry.Version).Append(",\"cb\":").Append(entry.Callback).Append(",\"x\":0,\"y\":0,\"w\":0,\"h\":0")
-                 .Append(",\"icon\":\"").Append(entry.Icon48 != null ? entry.Icon48 : "").Append('"');
-            if (!string.IsNullOrEmpty(entry.Icon32)) items.Append(",\"icon32\":\"").Append(entry.Icon32).Append('"');
+                 .Append(",\"hicon\":").Append(entry.Icon.ToInt64());
+            if (!native) {
+                if (entry.Icon48 == null) entry.Icon48 = TrayHostRenderIcon(entry.Icon, 48);
+                if (entry.Icon32 == null) entry.Icon32 = TrayHostRenderIcon(entry.Icon, 32);
+                items.Append(",\"icon\":\"").Append(entry.Icon48 != null ? entry.Icon48 : "").Append('"');
+                if (!string.IsNullOrEmpty(entry.Icon32)) items.Append(",\"icon32\":\"").Append(entry.Icon32).Append('"');
+            }
             items.Append('}');
             index++;
         }
@@ -4169,12 +4623,21 @@ public static class DesktopIcons
         lock (trayHostLock)
         {
             int wanted;
-            if (target.Length > 0 && int.TryParse(target, out wanted) && wanted >= 0 && wanted < trayHostEntries.Count)
+            if (target.IndexOf(':') >= 0)
+            {
+                for (int i = 0; i < trayHostEntries.Count; i++)
+                {
+                    TrayHostEntry e = trayHostEntries[i];
+                    string key = e.Hwnd.ToInt64() + ":" + e.Uid + ":" + e.Guid.ToString("N");
+                    if (key == target) { hit = e; hitIndex = i; break; }
+                }
+            }
+            if (hit == null && target.Length > 0 && int.TryParse(target, out wanted) && wanted >= 0 && wanted < trayHostEntries.Count)
             {
                 hit = trayHostEntries[wanted];
                 hitIndex = wanted;
             }
-            if (hit == null && target.Length > 0)
+            if (hit == null && target.Length > 0 && target.IndexOf(':') < 0)
             {
                 for (int i = 0; i < trayHostEntries.Count; i++)
                 {
@@ -4184,13 +4647,14 @@ public static class DesktopIcons
             }
         }
         if (hit == null) return "{\"ok\":false,\"how\":\"NOTFOUND\",\"error\":\"NOTFOUND\",\"ms\":" + watch.ElapsedMilliseconds + "}";
+        if (!TrayHostOwnerAlive(hit)) return "{\"ok\":false,\"error\":\"STALE_WINDOW\"}";
         string label = TrayDisplayName(hit.Tip != null ? hit.Tip : "");
+        if (hit.Callback == 0) return "{\"ok\":false,\"error\":\"NO_CALLBACK\"}";
         if (dry)
         {
             return "{\"ok\":true,\"how\":\"WOULD_CLICK\",\"dry\":true,\"button\":\"" + button + "\",\"i\":" + hitIndex +
                    ",\"n\":\"" + JsonEscape(label) + "\",\"t\":\"" + JsonEscape(hit.Tip != null ? hit.Tip : "") + "\",\"ms\":" + watch.ElapsedMilliseconds + "}";
         }
-        if (hit.Callback == 0) return "{\"ok\":false,\"error\":\"NO_CALLBACK\",\"ms\":" + watch.ElapsedMilliseconds + "}";
         trayHostPostOk = 0;
         trayHostPostFail = 0;
 
@@ -4202,7 +4666,8 @@ public static class DesktopIcons
         GetWindowThreadProcessId(hit.Hwnd, out pid);
         IntPtr cursorPoint = new IntPtr(((y & 0xFFFF) << 16) | (x & 0xFFFF));
         try { AllowSetForegroundWindow(pid); } catch { }
-        TryBringAppToForeground(pid);
+        // Let the registered callback choose its own main window. Foregrounding
+        // the first window of this PID can expose a hidden/login helper window.
         // 每个动作只发一条消息（真实托盘只会收到一条）。
         // 真实鼠标是一次「按下 + 抬起」；只发抬起，应用会当成没有按下而忽略。
         // 也绝不能发第二次（CONTEXTMENU 之类），否则菜单会被第二条消息立刻关掉。
@@ -4215,17 +4680,27 @@ public static class DesktopIcons
         string evMode = Environment.GetEnvironmentVariable("DSH_CLICK_EVENTS");
         bool sendDown = evMode != "up";
         bool sendUp = evMode != "down";
-        if (sendDown) PostIconEvent(hit, downCode, cursorPoint);
-        if (sendUp) PostIconEvent(hit, upCode, cursorPoint);
+        if (v4 && button == "right") PostIconEvent(hit, ThWmContextMenu, cursorPoint);
+        else if (button == "open") {
+            PostIconEvent(hit, ThWmLButtonDown, cursorPoint);
+            PostIconEvent(hit, v4 ? ThNinSelect : ThWmLButtonUp, cursorPoint);
+            PostIconEvent(hit, 0x203 /*WM_LBUTTONDBLCLK*/, cursorPoint);
+            PostIconEvent(hit, v4 ? ThNinSelect : ThWmLButtonUp, cursorPoint);
+        }
+        else {
+            if (sendDown) PostIconEvent(hit, downCode, cursorPoint);
+            if (sendUp) PostIconEvent(hit, upCode, cursorPoint);
+        }
         if (v4 && button != "right") PostIconEvent(hit, ThWmNull, cursorPoint);
         if (button == "right") PostMessageW(hit.Hwnd, ThWmNull, IntPtr.Zero, IntPtr.Zero);
-        return "{\"ok\":true,\"how\":\"CLICKED\",\"button\":\"" + button + "\",\"i\":" + hitIndex + ",\"ver\":" + hit.Version + ",\"pmOk\":" + trayHostPostOk + ",\"pmFail\":" + trayHostPostFail + ",\"ms\":" + watch.ElapsedMilliseconds + "}";
+        return "{\"ok\":" + (trayHostPostOk > 0 && trayHostPostFail == 0 ? "true" : "false") + ",\"how\":\"CLICKED\",\"button\":\"" + button + "\",\"i\":" + hitIndex + ",\"ver\":" + hit.Version + ",\"pmOk\":" + trayHostPostOk + ",\"pmFail\":" + trayHostPostFail + ",\"ms\":" + watch.ElapsedMilliseconds + "}";
     }
 
     private static string TrayHostWindows()
     {
         var sb = new StringBuilder();
-        sb.Append("{\"ok\":true,\"self\":").Append(trayHostHwnd.ToInt64()).Append(",\"windows\":[");
+        sb.Append("{\"ok\":true,\"self\":").Append(trayHostHwnd.ToInt64())
+          .Append(",\"explorer\":").Append(FindTrayWin().ToInt64()).Append(",\"windows\":[");
         IntPtr h = FindWindow(TrayWindowClass, null);
         int n = 0;
         while (h != IntPtr.Zero && n < 8)
@@ -4275,7 +4750,8 @@ public static class DesktopIcons
         if (action == "start") return TrayHostStart();
         if (action == "stop") return TrayHostStop();
         if (action == "status") return TrayHostStatus();
-        if (action == "list") return TrayHostList();
+        if (action == "list") return TrayHostList(Array.IndexOf(args, "--native") >= 0);
+        if (action == "notifications") return TrayHostNotifications(args);
         if (action == "raw") return TrayHostRawJson();
         if (action == "windows") return TrayHostWindows();
         if (action == "selftest") return TrayHostSelfTest();
@@ -4283,17 +4759,19 @@ public static class DesktopIcons
         {
             string target = args.Length > 2 ? args[2] : "";
             string button = "left";
+            string exe = "";
             bool dry = false;
             trayHostForceV4 = false;
             trayHostRightUp = true;
             for (int i = 3; i < args.Length; i++)
             {
                 if (args[i].StartsWith("--button=")) button = args[i].Substring(9);
+                else if (args[i].StartsWith("--exe=")) exe = args[i].Substring(6);
                 else if (args[i] == "--dry") dry = true;
                 else if (args[i] == "--forcev4") trayHostForceV4 = true;
                 else if (args[i] == "--rmode=context") trayHostRightUp = false;
             }
-            try { return TrayHostClick(target, button, dry); }
+            try { return TrayHostClickCurrent(target, exe, button, dry); }
             finally { trayHostForceV4 = false; trayHostRightUp = true; }
         }
         return "{\"ok\":false,\"error\":\"BADMODE\"}";
@@ -4302,10 +4780,23 @@ public static class DesktopIcons
     public static void RunCommand(string[] args)
     {
         string mode = args.Length > 0 ? args[0].ToLowerInvariant() : "query";
+        if (mode == "notification-monitor") { Console.WriteLine(NotificationMonitor(args)); return; }
+        if (mode == "app-activate") { Console.WriteLine(AppActivate(args)); return; }
         if (mode == "task-windows") { Console.WriteLine(TaskWindows()); return; }
+        if (mode == "window-events") { WatchWindowEvents(args.Length > 1 ? args[1] : ""); return; }
+        if (mode == "genie-release") { int owner; if (args.Length > 1 && int.TryParse(args[1], out owner)) RestoreGenieTransition(owner); return; }
+        if (mode == "shortcut-app-id") { Console.WriteLine(ShortcutAppId(args.Length > 1 ? args[1] : "")); return; }
+        if (mode == "topbar-reserve") { Console.WriteLine(TopbarReserve(args)); return; }
+        if (mode == "task-progress") { Console.WriteLine(TaskProgressList(args)); return; }
+        if (mode == "topbar-release") { Console.WriteLine(TopbarRelease(args.Length > 1 ? args[1] : null)); return; }
+        if (mode == "shell-context") { Console.WriteLine(ShellContext(args.Length > 1 ? args[1] : "")); return; }
+        if (mode == "window-snapshot") { Console.WriteLine(WindowSnapshot(args.Length > 1 ? args[1] : "", args.Length > 2 ? args[2] : "")); return; }
+        if (mode == "minimize-window") { Console.WriteLine(MinimizeWindow(args.Length > 1 ? args[1] : "", args.Length > 2 && args[2] == "immediate")); return; }
+        if (mode == "shell-window-action") { Console.WriteLine(ShellWindowAction(args.Length > 1 ? args[1] : "", args.Length > 2 ? args[2] : "")); return; }
         if (mode == "workarea-query") { Console.WriteLine(WorkAreaState()); return; }
+        if (mode == "workarea-repair") { Console.WriteLine(EnsureFullWorkArea()); return; }
         if (mode == "toggle-window") { Console.WriteLine(ToggleTaskWindow(args.Length > 1 ? args[1] : "")); return; }
-        if (mode == "anchor-dock") { Console.WriteLine(AnchorDock(args)); return; }
+        if (mode == "anchor-dock" || mode == "anchor-topbar") { Console.WriteLine(AnchorDock(args)); return; }
         if (mode == "system-action") { Console.WriteLine(SystemAction(args.Length > 1 ? args[1] : "")); return; }
         if (mode == "media") { Console.WriteLine(MediaKey(args.Length > 1 ? args[1] : "")); return; }
         if (mode == "watchdog") { Console.WriteLine(Watchdog(args.Length > 1 ? args[1] : "", args.Length > 2 ? args[2] : "")); return; }
@@ -4323,23 +4814,15 @@ public static class DesktopIcons
         {
             nativeTrayDiag = Array.IndexOf(args, "--diag") >= 0;
             nativeTrayPhases.Length = 0;
-            Console.WriteLine(NativeTray(args.Length > 1 ? args[1] : ""));
+            Console.WriteLine(NativeTray(args.Length > 1 ? args[1] : "", Array.IndexOf(args, "--keep-taskbar") >= 0));
             nativeTrayDiag = false;
             return;
         }
         if (mode == "attention")
         {
-            attentionNoCloak = Array.IndexOf(args, "--noclk") >= 0;
             attentionDiag = Array.IndexOf(args, "--diag") >= 0;
-            nativeTrayPhases.Length = 0;
-            foreach (string a in args)
-            {
-                if (a.StartsWith("--budget=")) int.TryParse(a.Substring(9), out attentionBudget);
-            }
-            Console.WriteLine(Attention());
-            attentionNoCloak = false;
-            attentionDiag = false;
-            attentionBudget = 2200;
+            try { Console.WriteLine(Attention()); }
+            finally { attentionDiag = false; }
             return;
         }
         if (mode == "tray-host")

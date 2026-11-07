@@ -1,0 +1,99 @@
+    struct DockBadge {bool visible=false;int count=-1;uint64_t at=0;};
+    bool badgeMatches(const Notice&n,const DockItem&item){
+        if(n.exe.empty())return false;auto key=pathKey(n.exe);
+        if(!item.target.exe.empty()&&key==pathKey(item.target.exe))return true;
+        for(auto&t:item.windows)if(key==pathKey(t.exe))return true;return false;
+    }
+    DockBadge dockBadge(const DockItem&item){
+        DockBadge result;for(auto&n:notices)if(!n.badgeSeen&&badgeMatches(n,item)&&n.at>=result.at){result.visible=true;result.count=n.unreadCount;result.at=n.at;}return result;
+    }
+    void acknowledgeBadge(const std::wstring&exe){
+        if(exe.empty())return;auto key=pathKey(exe);bool changed=false;
+        for(auto&n:notices)if(!n.badgeSeen&&!n.exe.empty()&&pathKey(n.exe)==key){n.badgeSeen=true;changed=true;}
+        if(changed){saveNotifications();paintShells();}
+    }
+    void drawDockBadge(Surface&s,const DockItem&item,D2D1_RECT_F iconRect){
+        auto badge=dockBadge(item);if(!badge.visible)return;
+        float cy=iconRect.top+4,cx=iconRect.right-2;auto red=color(.93f,.24f,.31f);
+        if(badge.count<=0){auto dot=box(cx-5,cy-5,10,10);s.fill(dot,red,5);s.stroke(dot,color(1,1,1,.95f),5,1.1f);return;}
+        std::wstring text=badge.count>99?L"99+":std::to_wstring(badge.count);float width=std::max(17.f,8.f+text.size()*6.f);
+        auto pill=box(cx-width/2,cy-8,width,17);s.fill(pill,red,8.5f);s.stroke(pill,color(1,1,1,.95f),8.5f,1);
+        s.text(text,pill,10,color(1,1,1),true,DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    static uint64_t notificationTime(const Json&raw){auto at=(uint64_t)raw.num();return at>60000000000000ULL?at-62135596800000ULL:at;}
+    Notice readNotice(const Json&raw){
+        Notice n;n.badgeSeen=raw["badgeSeen"].boolean();n.unreadCount=(int)raw["unreadCount"].num(-1);if(n.unreadCount<0||n.unreadCount>1000000)n.unreadCount=-1;n.seq=(uint64_t)raw["seq"].num();n.at=notificationTime(raw["at"]);n.app=wide(raw["app"].str("应用"));n.title=wide(raw["title"].str());n.body=wide(raw["body"].str());n.exe=wide(raw["exe"].str());n.key=wide(raw["key"].str());n.source=wide(raw["source"].str());n.owner=(HWND)(intptr_t)raw["hwnd"].num();n.pid=(DWORD)raw["pid"].num();return n;
+    }
+    bool attentionNotice(const Notice&n){return n.source==L"shell-attention"||n.source==L"tray-attention"||n.source==L"popup-attention";}
+    void loadNotifications(){
+        if(safe)return;try{auto saved=Json::parse(readFile(data/L"notifications.json"));for(auto&raw:saved.items()){auto n=readNotice(raw);if(n.at&&(!n.title.empty()||!n.body.empty()))notices.push_back(std::move(n));}if(notices.size()>30)notices.erase(notices.begin(),notices.begin()+(notices.size()-30));}catch(...){}
+        for(auto&n:notices)notificationCursor=std::max(notificationCursor,n.at);
+    }
+    void saveNotifications(){
+        if(safe)return;Json saved=Json::Array{};for(auto&n:notices){Json x=Json::Object{};x["badgeSeen"]=n.badgeSeen;x["unreadCount"]=n.unreadCount;x["seq"]=(long long)n.seq;x["at"]=(long long)n.at;x["app"]=utf8(n.app);x["title"]=utf8(n.title);x["body"]=utf8(n.body);x["exe"]=utf8(n.exe);x["key"]=utf8(n.key);x["source"]=utf8(n.source);x["hwnd"]=(long long)(intptr_t)n.owner;x["pid"]=(long long)n.pid;saved.items().push_back(x);}try{atomicWrite(data/L"notifications.json",saved.dump()+"\n");}catch(...){}
+    }
+    void acceptNotifications(const Json&batch,uint64_t latest){
+        bool changed=false;auto before=notificationCursor;HWND foreground=GetForegroundWindow();
+        auto foregroundExe=appWindow(foreground)?std::wstring():exeOf(foreground);
+        for(auto&raw:batch.items()){
+            auto n=readNotice(raw);if(n.at<=before)continue;
+            bool inFront=!n.exe.empty()&&!foregroundExe.empty()&&pathKey(n.exe)==pathKey(foregroundExe);
+            if(inFront)for(auto&old:notices)if(!old.badgeSeen&&!old.exe.empty()&&pathKey(old.exe)==pathKey(n.exe)){old.badgeSeen=true;changed=true;}
+            if(n.source==L"badge-state"){
+                if(n.exe.empty()||n.unreadCount<0)continue;bool handled=false;
+                if(n.unreadCount==0){for(auto&old:notices)if(!old.badgeSeen&&!old.exe.empty()&&pathKey(old.exe)==pathKey(n.exe)){old.badgeSeen=true;changed=true;}continue;}
+                for(auto&old:notices)if(!old.badgeSeen&&!old.exe.empty()&&pathKey(old.exe)==pathKey(n.exe)){old.unreadCount=n.unreadCount;changed=handled=true;}
+                if(handled||inFront)continue;
+                n.title=n.app+L"有新消息";n.body=L"点击查看未读消息。";n.source=L"tray-attention";
+            }
+            if(n.title.empty()&&n.body.empty())continue;++notificationReceived;n.badgeSeen=n.badgeSeen||inFront;
+            bool merged=false;for(auto it=notices.rbegin();it!=notices.rend();++it){
+                if(it->pid!=n.pid||it->exe!=n.exe||n.at<it->at||n.at-it->at>10000)continue;
+                if(attentionNotice(n)||it->title==n.title&&it->body==n.body){if(n.unreadCount>=0){it->unreadCount=n.unreadCount;it->badgeSeen=n.badgeSeen;changed=true;}merged=true;break;}
+                if(attentionNotice(*it)){if(n.unreadCount<0)n.unreadCount=it->unreadCount;*it=std::move(n);changed=merged=true;break;}
+            }
+            if(!merged){notices.push_back(std::move(n));changed=true;}
+        }
+        if(latest>0)notificationCursor=std::max(notificationCursor,latest);
+        if(notices.size()>30)notices.erase(notices.begin(),notices.begin()+(notices.size()-30));
+        if(changed){notificationScroll=0;saveNotifications();paintShells();log("notifications received="+std::to_string(notificationReceived)+" pending="+std::to_string(notices.size()));}
+        placeNotifications(changed);
+    }
+    void openNotification(Notice n){
+        activateApplication(n.exe,n.exe,n.pid,n.key);
+    }
+    static constexpr int NoticePage=3;
+    static constexpr float NoticeWidth=356,NoticeHeader=36,NoticeRow=84,NoticeGap=6;
+    void placeNotifications(bool redraw=true){
+        if(notices.empty()){if(notifications.h)ShowWindow(notifications.h,SW_HIDE);return;}
+        if(!notifications.h)create(notifications,(int)NoticeWidth,130,WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOREDIRECTIONBITMAP);
+        float scale=GetDpiForWindow(notifications.h)/96.f;int count=(int)std::min<size_t>(NoticePage,notices.size());
+        int width=(int)(NoticeWidth*scale),height=(int)((NoticeHeader+count*(NoticeRow+NoticeGap)+4+(notices.size()>NoticePage?22:0))*scale);
+        MONITORINFO mi={sizeof(mi)};GetMonitorInfoW(MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY),&mi);
+        int x=mi.rcMonitor.right-width-(int)(16*scale),y=mi.rcMonitor.top+(int)((flag("topbarEnabled")?40:16)*scale);
+        RECT current={};GetWindowRect(notifications.h,&current);bool changed=current.left!=x||current.top!=y||current.right-current.left!=width||current.bottom-current.top!=height;
+        bool visible=IsWindowVisible(notifications.h)!=FALSE;if(changed||!visible)SetWindowPos(notifications.h,HWND_TOPMOST,x,y,width,height,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        if(std::abs(notifications.scale-scale)>.01f){notifications.scale=scale;notifications.surface->scale=scale;notifications.surface->pw=notifications.surface->ph=0;redraw=true;}
+        if(redraw||changed||!visible)paint(notifications);
+    }
+    void drawNotifications(Surface&s){
+        float w=s.width(),h=s.height();s.glass(box(1,1,w-2,h-2),16,.32f);notificationHits.clear();
+        s.text(L"通知",box(15,6,90,24),13,color(.08f,.18f,.27f),true);
+        s.text(std::to_wstring(notices.size())+L" 条未关闭",box(w-135,7,88,23),9,color(.32f,.48f,.61f),false,DWRITE_TEXT_ALIGNMENT_TRAILING);
+        auto clear=box(w-36,7,24,23);s.text(L"×",clear,17,color(.28f,.44f,.58f),false,DWRITE_TEXT_ALIGNMENT_CENTER);
+        notificationHits.emplace_back(clear,[this]{notices.clear();notificationScroll=0;saveNotifications();paintShells();placeNotifications();});
+        float y=NoticeHeader;int count=(int)std::min<size_t>(NoticePage,notices.size());
+        for(int i=0;i<count;++i){
+            int index=(int)notices.size()-1-notificationScroll-i;if(index<0)break;auto&n=notices[index];auto row=box(8,y,w-16,NoticeRow);
+            s.fill(row,color(.92f,.98f,1,.38f),11);s.stroke(row,color(1,1,1,.34f),11);
+            s.fill(box(row.left,row.top+13,2,NoticeRow-26),accent(.62f),1);drawIcon(s,n.exe,box(row.left+10,row.top+10,28,28));
+            s.text(n.app,box(row.left+47,row.top+3,row.right-row.left-83,19),10,color(.27f,.44f,.58f),true);
+            auto close=box(row.right-27,row.top+3,22,22);s.text(L"×",close,15,color(.28f,.45f,.58f),false,DWRITE_TEXT_ALIGNMENT_CENTER);
+            n.row=row;n.dismiss=close;notificationHits.emplace_back(close,[this,index]{if(index>=0&&index<(int)notices.size()){notices.erase(notices.begin()+index);notificationScroll=std::min(notificationScroll,std::max(0,(int)notices.size()-NoticePage));saveNotifications();paintShells();placeNotifications();}});
+            s.text(n.title.empty()?L"新通知":n.title,box(row.left+47,row.top+23,row.right-row.left-59,21),11,color(.13f,.28f,.40f),true);
+            s.paragraph(n.body,box(row.left+12,row.top+48,row.right-row.left-24,31),10,color(.10f,.22f,.32f));
+            notificationHits.emplace_back(row,[this,n]{openNotification(n);});y+=NoticeRow+NoticeGap;
+        }
+        if(notices.size()>NoticePage)s.text(L"滚动查看较早的通知",box(16,h-25,w-32,19),9,color(.31f,.48f,.61f),false,DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    void notificationClick(float x,float y){auto hits=notificationHits;for(auto&hit:hits)if(contains(hit.first,x,y)){hit.second();return;}}

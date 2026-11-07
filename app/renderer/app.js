@@ -17,7 +17,7 @@
   var api = DEMO ? window.VaultMock.create() : (hasVaultBridge ? window.vault : null);
 
   var DEFAULT_SETTINGS = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     hotkey: 'Control+Alt+Space',
     autoLaunch: false,
     hideAfterLaunch: true,
@@ -30,17 +30,24 @@
     lastOpened: {},
     recentLimit: 12,
     panelWidth: 1180,
-    panelOpacity: 0.94,
+    panelOpacity: 0.8,
     themeMode: 'wallpaper',
     hideDesktopIcons: false,
     restoreIconsOnQuit: true,
     dockPins: [],
     dockPinsInitialized: false,
     dockAutoHide: true,
+    dockSmartHide: false,
     dockReplaceTaskbar: true,
     dockMagnify: true,
+    topbarEnabled: true,
+    dockGenie: true,
     dockIconSize: 48,
     dockDisplay: 'primary',
+    dockFollowCursor: true,
+    dockAccent: '#4aa3ff',
+    dockTint: 46,
+    trayPanel: 'native',
     firstRunDone: false,
     updatedAt: 0
   };
@@ -1883,12 +1890,32 @@
       makeSettingRow('打开后自动收起', '点击条目打开文件或快捷方式后，面板立即隐藏。', hideAfterToggle.wrap)
     ]));
 
-    var dockAutoHide = toggleControl(state.settings.dockAutoHide, function (checked) { patchSettings({ dockAutoHide: checked }); }, '自动隐藏 Dock');
+    var topbarEnabled = toggleControl(state.settings.topbarEnabled, function (checked) { patchSettings({ topbarEnabled: checked }); }, '显示顶部菜单栏');
+    var dockGenie = toggleControl(state.settings.dockGenie, function (checked) { patchSettings({ dockGenie: checked }); }, '窗口神奇效果');
+    bodyEl.appendChild(makeSection('顶部菜单栏与窗口', [
+      makeSettingRow('顶部菜单栏', '在主屏显示前台应用、通用菜单、窗口管理与系统状态。全屏时自动隐藏，移到顶部边缘呼出。', topbarEnabled.wrap),
+      makeSettingRow('窗口神奇效果', '最小化时缩进 Dock，从 Dock 恢复时反向展开。系统关闭动画或缺少可用画面时使用系统操作。', dockGenie.wrap)
+    ]));
+
+    var dockAutoHide = selectControl([
+      { value: 'always', label: '始终显示' }, { value: 'auto', label: '自动隐藏' }, { value: 'smart', label: '智能隐藏' }
+    ], state.settings.dockSmartHide ? 'smart' : state.settings.dockAutoHide ? 'auto' : 'always', function (value) {
+      patchSettings({ dockAutoHide: value !== 'always', dockSmartHide: value === 'smart' });
+    });
+    dockAutoHide.id = 'setDockVisibility';
+    dockAutoHide.setAttribute('aria-label', 'Dock 显示方式');
     var dockReplace = toggleControl(state.settings.dockReplaceTaskbar, function (checked) { patchSettings({ dockReplaceTaskbar: checked }); }, '使用 Dock 替代 Windows 任务栏');
     var dockMagnify = toggleControl(state.settings.dockMagnify, function (checked) { patchSettings({ dockMagnify: checked }); }, '图标悬停放大');
     var dockFollow = toggleControl(state.settings.dockFollowCursor, function (checked) { patchSettings({ dockFollowCursor: checked }); }, 'Dock 跟随鼠标所在显示器');
     var dockSize = segControl([{ value: '36', label: '小' }, { value: '48', label: '中' }, { value: '60', label: '大' }], String(state.settings.dockIconSize), function (value) { patchSettings({ dockIconSize: Number(value) }); });
     var dockScreen = selectControl([{ value: 'primary', label: '主显示器' }], state.settings.dockDisplay, function (value) { patchSettings({ dockDisplay: value }); });
+    var trayMode = selectControl([
+      { value: 'native', label: '系统原生托盘' },
+      { value: 'custom', label: '浅水蓝托盘面板' },
+      { value: 'host', label: '托盘宿主（实验）' }
+    ], state.settings.trayPanel, function (value) { patchSettings({ trayPanel: value }); });
+    trayMode.id = 'setTrayPanel';
+    trayMode.setAttribute('aria-label', '托盘显示方式');
     dockScreen.setAttribute('aria-label', 'Dock 所在显示器');
     if (api && api.getDockDisplays) api.getDockDisplays().then(function (displays) {
       if (!Array.isArray(displays) || !dockScreen.isConnected) return;
@@ -1902,12 +1929,14 @@
     });
     bodyEl.appendChild(makeSection('Dock 与任务栏', [
       makeSettingRow('替代 Windows 任务栏', '关闭后立即恢复原生任务栏，Dock 显示在任务栏上方。', dockReplace.wrap),
-      makeSettingRow('自动隐藏', '关闭后 Dock 常驻；开启时移到屏幕底边呼出。', dockAutoHide.wrap),
+      makeSettingRow('显示方式', '智能隐藏仅在窗口遮挡时收起；桌面保持显示。隐藏后移到屏幕底边呼出。', dockAutoHide),
+      makeSettingRow('文件夹堆栈', '把文件夹拖入 Dock，点击展开网格或列表；Shift + 点击在资源管理器打开。', el('span', '', '点击展开')),
       makeSettingRow('运行中应用', '自动收录当前桌面的应用；圆点表示运行，蓝条表示当前窗口。点击切换，再点最小化。', el('span', '', '自动更新')),
       makeSettingRow('图标大小', '应用过多时可以在应用区域横向滚动。', dockSize),
       makeSettingRow('悬停放大', '鼠标悬停时放大应用图标。', dockMagnify.wrap),
       makeSettingRow('多显示器跟随', '多屏时滑到任意一块屏幕底边都能呼出 Dock；关闭后固定在下面选定的显示器。', dockFollow.wrap),
-      makeSettingRow('所在显示器', '仅关闭“多显示器跟随”时生效，Dock 固定在该屏幕底部。', dockScreen)
+      makeSettingRow('所在显示器', '仅关闭“多显示器跟随”时生效，Dock 固定在该屏幕底部。', dockScreen),
+      makeSettingRow('托盘显示方式', '系统原生托盘支持应用右键菜单；浅水蓝面板与 Dock 风格一致。切换后立即生效。', trayMode)
     ]));
 
     /* 外观与主题 */
@@ -2122,12 +2151,13 @@
       showHidden: false,
       sortMode: 'name',
       gridSize: 'm',
-      panelOpacity: 0.94,
+      panelOpacity: DEFAULT_SETTINGS.panelOpacity,
       themeMode: 'wallpaper',
       recentLimit: 12,
       restoreIconsOnQuit: true,
       autoLaunch: false,
-      dockAutoHide: true, dockReplaceTaskbar: true, dockMagnify: true, dockIconSize: 48, dockDisplay: 'primary'
+      dockAutoHide: true, dockSmartHide: false, dockReplaceTaskbar: true, dockMagnify: true, topbarEnabled: true, dockGenie: true, dockIconSize: 48, dockDisplay: 'primary',
+      dockFollowCursor: true, dockAccent: '#4aa3ff', dockTint: 46, trayPanel: 'native'
     };
     try {
       if (state.settings.hotkey !== DEFAULT_SETTINGS.hotkey) {

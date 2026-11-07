@@ -11,7 +11,7 @@
 //   4. 调 dock.js 暴露的 __dockPerf.benchMagnify(1000) 量单次 applyMagnify 平均耗时。
 //
 // 输出（stdout）：一段 JSON，供报告引用。日志/失败原因走 stderr。
-// 收尾：taskkill 自己 spawn 的 pid 树，再 DesktopIcons.exe show / taskbar-show 还原桌面。
+// 收尾：只关闭自己 spawn 的隔离进程，不改变真实桌面图标或任务栏。
 // 失败（端口占用 / 没连上 / 目标缺失）都会打印原因并重试，绝不静默吞掉。
 
 import { spawn, execFileSync } from 'node:child_process';
@@ -23,7 +23,6 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ELECTRON = path.join(ROOT, 'runtime', 'electron', 'electron.exe');
 const APP_DIR = path.join(ROOT, 'app');
-const DESKTOP_ICONS = path.join(APP_DIR, 'bin', 'DesktopIcons.exe');
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const argv = process.argv.slice(2);
@@ -95,6 +94,10 @@ function prepareState(dir) {
   settings.dockAutoHide = false;
   settings.dockFollowCursor = false;
   settings.dockMagnify = true;
+  // The fixture validates our rendered tray panel, regardless of the user's
+  // native/host preference. Do not open the real Windows tray during a test.
+  settings.schemaVersion = 2;
+  settings.trayPanel = 'custom';
   fs.writeFileSync(path.join(dir, 'data', 'settings.json'), JSON.stringify(settings, null, 2), 'utf8');
   const cache = path.join(ROOT, 'data', 'icon-cache.json');
   if (fs.existsSync(cache)) fs.copyFileSync(cache, path.join(dir, 'data', 'icon-cache.json'));
@@ -525,6 +528,10 @@ async function measure(attempt) {
       await sleep(200);
       log(`tray probe (${trayElapsedMs}ms): ${JSON.stringify(tray)}`);
       log(`tray reopen (sync after click): ${JSON.stringify(trayReopen)}`);
+      const expectedItems = makeTrayFixture().items.length;
+      if (!tray || !tray.open || tray.items !== expectedItems || tray.fail || !trayReopen.open || trayReopen.items !== expectedItems) {
+        throw new Error('托盘面板验收失败：' + JSON.stringify({ tray, trayReopen, expectedItems }));
+      }
       trayResult = Object.assign({}, tray, { elapsedMs: trayElapsedMs, reopen: trayReopen });
     }
 
@@ -598,13 +605,6 @@ async function measure(attempt) {
       }
     }
     await sleep(700);
-    try {
-      execFileSync(DESKTOP_ICONS, ['show'], { windowsHide: true, stdio: 'ignore' });
-      execFileSync(DESKTOP_ICONS, ['taskbar-show'], { windowsHide: true, stdio: 'ignore' });
-      log('desktop restored (DesktopIcons show / taskbar-show)');
-    } catch (error) {
-      log(`desktop restore failed: ${error.message}`);
-    }
     if (childState.exited == null && child && child.pid) {
       // 等待进程真正退出，避免端口被残留进程占住导致下一次尝试失败。
       for (let i = 0; i < 20; i += 1) {

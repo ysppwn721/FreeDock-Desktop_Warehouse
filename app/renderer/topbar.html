@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'">
+<title>桌面仓库顶部菜单栏</title><link rel="stylesheet" href="topbar.css"></head>
+<body>
+  <header id="bar" aria-label="桌面菜单栏">
+    <nav id="menus" role="menubar" aria-label="应用菜单">
+      <button class="brand" data-menu="desktop" role="menuitem" aria-haspopup="menu" aria-expanded="false" aria-label="桌面仓库"><img src="../../assets/tray.png" alt=""></button>
+      <button id="app" class="app" data-menu="app" role="menuitem" aria-haspopup="menu" aria-expanded="false">访达</button>
+      <button data-menu="file" role="menuitem" aria-haspopup="menu" aria-expanded="false">文件</button>
+      <button data-menu="edit" role="menuitem" aria-haspopup="menu" aria-expanded="false">编辑</button>
+      <button data-menu="window" role="menuitem" aria-haspopup="menu" aria-expanded="false">窗口</button>
+    </nav>
+    <span id="windowTitle" class="window-title"></span>
+    <div class="status" aria-label="系统状态">
+      <button id="network" data-menu="controls" title="网络与控制中心" aria-label="网络与控制中心"></button>
+      <button id="sound" data-menu="controls" title="声音" aria-label="声音"></button>
+      <button id="battery" data-menu="controls" hidden aria-label="电池"></button>
+      <button id="control" data-menu="controls" title="控制中心" aria-label="控制中心"></button>
+      <button id="clock" data-menu="clock" aria-haspopup="dialog" aria-expanded="false"></button>
+    </div>
+  </header>
+  <section id="popover" class="popover" hidden></section>
+  <div id="toast" role="status" hidden></div>
+  <script src="topbar.js"></script>
+</body></html>

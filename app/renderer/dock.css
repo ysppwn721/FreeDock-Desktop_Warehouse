@@ -157,6 +157,8 @@ body.hidden #dock {
 }
 .dock-item.is-pinned { cursor: grab; }
 .dock-item.is-pinned:active { cursor: grabbing; }
+#dock.is-dropping { outline: 2px solid var(--dock-accent, #4aa3ff); outline-offset: -2px; }
+.dock-item.is-drop-target { box-shadow: inset 2px 0 var(--dock-accent, #4aa3ff); }
 
 .dock-label {
   position: absolute;
@@ -297,6 +299,28 @@ body.hidden #dock {
   z-index: 50;
 }
 .dock-popover.open { display: block; }
+.stack-panel { box-sizing: border-box; padding: 10px; overflow: hidden; font-size: 12px; }
+.stack-panel.open { display: flex; flex-direction: column; gap: 8px; }
+.stack-head, .stack-footer { display: flex; align-items: center; gap: 5px; flex: none; }
+.stack-head strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.stack-panel button { border: 1px solid transparent; border-radius: 7px; background: transparent; color: inherit; cursor: pointer; padding: 5px 7px; font: inherit; }
+.stack-panel button:hover, .stack-panel button[aria-pressed="true"] { background: #ffffffb3; border-color: #ffffffd9; }
+.stack-panel button:focus-visible { outline: 2px solid var(--dock-accent, #4aa3ff); outline-offset: -2px; background: #d0ebff; }
+.stack-panel button:disabled { opacity: .45; cursor: default; }
+.stack-entries { display: grid; grid-template-columns: repeat(auto-fill, minmax(78px, 1fr)); gap: 5px; overflow: auto; min-height: 0; scrollbar-width: thin; scrollbar-color: #80aed0 transparent; }
+.stack-panel .stack-entry { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; padding: 8px 4px; }
+.stack-icon { width: 36px; height: 36px; flex: none; }
+.stack-icon svg { width: 100%; height: 100%; display: block; }
+.stack-name { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stack-kind { display: none; color: #587796; font-size: 10px; }
+.stack-list .stack-entries { grid-template-columns: minmax(0, 1fr); }
+.stack-list .stack-entry { flex-direction: row; padding: 4px 6px; text-align: left; }
+.stack-list .stack-icon { width: 25px; height: 25px; }
+.stack-list .stack-name { flex: 1; min-width: 0; }
+.stack-list .stack-kind { display: block; max-width: 70px; overflow: hidden; text-overflow: ellipsis; }
+.stack-status { color: #49658b; flex: none; font-size: 11px; overflow-wrap: anywhere; }
+.stack-footer { border-top: 1px solid #ffffffc7; padding-top: 5px; }
+#stackExplorer { margin-right: auto; }
 .dock-popover-head { color: #49658b; font-size: 11px; padding: 2px 6px 8px; }
 .dock-win { display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 9px; cursor: pointer; color: #24406b; }
 .dock-win:hover { background: rgba(90, 140, 255, 0.22); }

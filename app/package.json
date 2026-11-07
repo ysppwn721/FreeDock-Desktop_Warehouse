@@ -1,9 +1,14 @@
 {
   "name": "desktop-vault",
   "productName": "桌面仓库",
-  "version": "1.3.0",
-  "description": "桌面仓库 · 桌面分栏与支持运行应用、窗口预览和系统入口的 Dock",
-  "main": "main.js",
+  "version": "2.1.0",
+  "description": "原生 Win32 / DirectComposition 桌面仓库与 Dock",
   "private": true,
-  "author": "DSH"
+  "license": "MIT",
+  "author": "DSH",
+  "scripts": {
+    "start": ".\\bin\\DesktopVault.exe",
+    "build:native": "..\\native\\build.cmd",
+    "test:native": "powershell -NoProfile -ExecutionPolicy Bypass -File ..\\tools\\native-regression.ps1 -SkipBuild"
+  }
 }

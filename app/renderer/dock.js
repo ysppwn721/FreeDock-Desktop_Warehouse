@@ -29,6 +29,8 @@
   var hoveredItem = null;
   var renderKey = '';
   var draggedPath = '';
+  var dragging = false;
+  var dropTarget = null;
   var interactive = false;
   var previewItem = null;
   var previewRefreshTimer = null;
@@ -60,6 +62,10 @@
   // 性能计数（tools/dock-frames.mjs 读取，只在隔离实例里用）：
   // render 的节点创建数、图标 src 赋值次数、真实发出的 dock:regions IPC 次数。
   var perfCounters = { renderCalls: 0, createdNodes: 0, iconSrcWrites: 0, renderedItems: 0, regionsSent: 0 };
+  var itemOpenRequest = 0;
+  var folderUI = window.createFolderStackUI(api, dock, scheduleRegions, hideWindowList, function () {
+    hideWindowList(); resetAll(); setPopoverOpen(true, true);
+  });
 
   // 打开/收起弹层统一走这里：打开时先撑高窗口再显示面板，收起时延后缩窗。
   function setPopoverOpen(open, tall) {
@@ -113,10 +119,12 @@
       }
       return;
     }
+    reportIconTargets();
     var nodes = [dock];
     if (popoverOpen) nodes.push(popover);
     if (volumeOpen) nodes.push(volumePanel);
     if (trayOpen) nodes.push(trayPanel);
+    if (folderUI.isOpen()) nodes.push(folderUI.panel);
     var rects = nodes.filter(Boolean).map(function (node) {
       var r = node.getBoundingClientRect();
       return { x: r.x, y: r.y, width: r.width, height: r.height };
@@ -130,8 +138,17 @@
     api.setRegions(rects);
   }
 
+  function reportIconTargets() {
+    if (!api || !api.setIconTargets) return;
+    var targets = Array.from(itemsEl.querySelectorAll('.dock-item')).map(function (node) {
+      var r = node.querySelector('.dock-icon').getBoundingClientRect();
+      return { path: node.dataset.path, x: r.x, y: r.y, width: r.width, height: r.height, viewportWidth: innerWidth, viewportHeight: innerHeight };
+    }).filter(function (r) { return r.x + r.width > 0 && r.x < innerWidth; });
+    api.setIconTargets(targets);
+  }
+
   function notifyError(result) {
-    if (result && result.ok !== false) return;
+    if (result && (result.ok === true || (result.ok !== false && !result.error))) return;
     var status = document.getElementById('dockStatus');
     if (!status) return;
     status.textContent = (result && result.error) || '操作未完成，请重试';
@@ -141,6 +158,12 @@
   }
 
   function applySettings(value) {
+    if (value && value.trayPanel !== dockSettings.trayPanel) {
+      trayRequest += 1;
+      trayCache = [];
+      hideWindowList();
+      trayGrid.textContent = '';
+    }
     dockSettings = value || dockSettings;
     document.documentElement.style.setProperty('--icon-size', (dockSettings.dockIconSize || 48) + 'px');
     if (dockSettings.dockAccent) document.documentElement.style.setProperty('--dock-accent', dockSettings.dockAccent);
@@ -154,6 +177,7 @@
   }
 
   function hideWindowList() {
+    itemOpenRequest += 1;
     hoverToken += 1;
     previewRequest += 1;
     clearTimeout(previewRefreshTimer);
@@ -165,7 +189,8 @@
     popHideTimer = null;
     clearTimeout(popTimer);
     popTimer = null;
-    var wasOpen = popoverOpen || volumeOpen || trayOpen;
+    var wasOpen = popoverOpen || volumeOpen || trayOpen || folderUI.isOpen();
+    folderUI.close();
     popoverOpen = false;
     volumeOpen = false;
     trayOpen = false;
@@ -535,8 +560,9 @@
         close.type = 'button';
         close.className = 'dock-win-close';
         close.textContent = '×';
-        close.title = '关闭这个窗口';
-        close.setAttribute('aria-label', '关闭 ' + win.t);
+        var keepMessenger = /(?:^|[\\/])(?:weixin|wechat|wechatappex)\.exe$/i.test(String(win.exe || ''));
+        close.title = keepMessenger ? '最小化微信窗口，微信进程继续运行' : '关闭这个窗口';
+        close.setAttribute('aria-label', (keepMessenger ? '最小化 ' : '关闭 ') + win.t);
         close.addEventListener('mousedown', function (event) { event.preventDefault(); event.stopPropagation(); });
         close.addEventListener('click', function (event) {
           event.stopPropagation();
@@ -545,15 +571,21 @@
           closingWindows.set(id, Date.now());
           delete row.dataset.closeNotice;
           close.disabled = true;
-          state.textContent = '正在关闭…';
+          state.textContent = keepMessenger ? '正在最小化…' : '正在关闭…';
           row.setAttribute('aria-busy', 'true');
-          Promise.resolve(api.closeWindow(win.h)).then(function (result) {
+          var reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+          Promise.resolve(api.closeWindow(win.h, reducedMotion)).then(function (result) {
             if (!result || !result.ok) {
               closingWindows.delete(id);
               close.disabled = false;
               state.textContent = win.m ? '最小化' : '';
               row.removeAttribute('aria-busy');
               notifyError(result);
+            } else if (result.keptRunning) {
+              closingWindows.delete(id);
+              close.disabled = false;
+              row.removeAttribute('aria-busy');
+              state.textContent = '微信已最小化，仍在运行';
             }
             refreshWindowList();
           }).catch(function (error) {
@@ -583,7 +615,9 @@
         popover.appendChild(row);
       }
       row.querySelector('.dock-win-title').textContent = win.t;
-      row.querySelector('.dock-win-close').setAttribute('aria-label', '关闭 ' + win.t);
+      var keepMessenger = /(?:^|[\\/])(?:weixin|wechat|wechatappex)\.exe$/i.test(String(win.exe || ''));
+      row.querySelector('.dock-win-close').title = keepMessenger ? '最小化微信窗口，微信进程继续运行' : '关闭这个窗口';
+      row.querySelector('.dock-win-close').setAttribute('aria-label', (keepMessenger ? '最小化 ' : '关闭 ') + win.t);
       row.classList.toggle('is-current', !!win.a);
       row.classList.toggle('is-maximized', !!win.z);
       var pendingAt = closingWindows.get(id);
@@ -599,12 +633,15 @@
         row.querySelector('.dock-win-min').textContent = '正在关闭…';
       } else row.querySelector('.dock-win-min').textContent = row.dataset.closeNotice ||
         (win.m ? '最小化' : [win.a ? '当前窗口' : '', win.z ? '全屏' : ''].filter(Boolean).join(' · '));
-      if (win.preview && !row.querySelector('.dock-preview')) {
-        var preview = document.createElement('img');
-        preview.className = 'dock-preview';
-        preview.alt = '';
-        preview.src = win.preview;
-        row.insertBefore(preview, row.firstChild);
+      if (win.preview) {
+        var preview = row.querySelector('.dock-preview');
+        if (!preview) {
+          preview = document.createElement('img');
+          preview.className = 'dock-preview';
+          preview.alt = '';
+          row.insertBefore(preview, row.firstChild);
+        }
+        if (preview.getAttribute('src') !== win.preview) preview.src = win.preview;
       }
     });
     scheduleRegions();
@@ -616,7 +653,7 @@
     if (!popoverOpen || !previewItem) return;
     var itemPath = previewItem.path;
     var request = ++previewRequest;
-    Promise.resolve(api.getWindows(itemPath, false, true)).then(function (list) {
+    Promise.resolve(api.getWindows(itemPath, true, true)).then(function (list) {
       if (request !== previewRequest || !previewItem || previewItem.path !== itemPath) return;
       syncWindowList(list);
       if (popoverOpen) previewRefreshTimer = setTimeout(refreshWindowList, 500);
@@ -626,14 +663,19 @@
   }
 
   function openWindowList(btn, item, list) {
-    if (!Array.isArray(list) || !list.length || volumeOpen) return;
+    if (!Array.isArray(list) || !list.length || volumeOpen || trayOpen || folderUI.isOpen() || dragging) return;
     clearTimeout(previewRefreshTimer);
     previewRequest += 1;
     previewItem = item;
     popover.innerHTML = '<div class="dock-popover-head"></div>';
     var rect = btn.getBoundingClientRect();
-    var left = Math.max(8, Math.min(rect.left + rect.width / 2 - 160, window.innerWidth - 328));
-    popover.style.left = left + 'px';
+    var width = Math.min(338, window.innerWidth - 16);
+    var left = Math.max(8, Math.min(rect.left + rect.width / 2 - width / 2, window.innerWidth - width - 8));
+    // #dock's transform makes it the fixed-position containing block.
+    // Convert viewport coordinates to that block, including its border.
+    popover.style.left = (left - dock.getBoundingClientRect().left - dock.clientLeft) + 'px';
+    popover.style.width = width + 'px';
+    popover.style.boxSizing = 'border-box';
     // 先撑高窗口再显示列表，避免第一帧被收起态高度裁掉。
     setPopoverOpen(true, false);
     popover.classList.add('open');
@@ -644,6 +686,7 @@
   }
 
   function showWindowListFor(btn, item, immediate, prefetched) {
+    if (folderUI.isOpen()) return;
     if (!api || typeof api.getWindows !== 'function' || !popover) return;
     clearTimeout(popTimer);
     clearTimeout(popHideTimer);
@@ -659,7 +702,7 @@
         if (immediate && (!Array.isArray(list) || list.length < 2)) {
           hideWindowList();
           if (list && list.length === 1) Promise.resolve(api.focusWindow(list[0].h)).then(notifyError);
-          else Promise.resolve(api.open(item.path, false)).then(notifyError);
+          else Promise.resolve(api.open(item.path, false, matchMedia('(prefers-reduced-motion: reduce)').matches)).then(notifyError);
           return;
         }
         openWindowList(btn, item, list);
@@ -855,10 +898,16 @@
     btn.addEventListener('click', function (event) {
       var item = btn.__item;
       if (!item || !api || typeof api.open !== 'function') return;
-      Promise.resolve(api.open(item.path, event.shiftKey)).then(function (result) {
-        if (result && result.chooseWindow) showWindowListFor(btn, item, true, result.windows);
+      if (folderUI.isOpen() && folderUI.pin() === item.path && !event.shiftKey) { hideWindowList(); return; }
+      hideWindowList();
+      var request = ++itemOpenRequest;
+      reportIconTargets();
+      Promise.resolve(api.open(item.path, event.shiftKey, matchMedia('(prefers-reduced-motion: reduce)').matches)).then(function (result) {
+        if (request !== itemOpenRequest || !btn.isConnected || document.body.classList.contains('hidden')) return;
+        if (result && result.chooseFolder) folderUI.open(btn, item, result.directory);
+        else if (result && result.chooseWindow) showWindowListFor(btn, item, true, result.windows);
         else { hideWindowList(); notifyError(result); }
-      }).catch(function (error) { hideWindowList(); notifyError({ error: error.message }); });
+      }).catch(function (error) { if (request === itemOpenRequest) { hideWindowList(); notifyError({ error: error.message }); } });
     });
     btn.addEventListener('auxclick', function (event) {
       var item = btn.__item;
@@ -880,21 +929,9 @@
       event.dataTransfer.setData('text/plain', item.path);
       event.dataTransfer.effectAllowed = 'move';
       hideWindowList();
+      setDragging(true);
     });
-    btn.addEventListener('dragover', function (event) {
-      var item = btn.__item;
-      if (draggedPath && item && item.pinned) {
-        event.preventDefault();
-        event.dataTransfer.dropEffect = 'move';
-      }
-    });
-    btn.addEventListener('drop', function (event) {
-      event.preventDefault();
-      var item = btn.__item;
-      if (draggedPath && item && item.pinned && draggedPath !== item.path && api) api.reorder(draggedPath, item.path).then(notifyError);
-      draggedPath = '';
-    });
-    btn.addEventListener('dragend', function () { draggedPath = ''; });
+    btn.addEventListener('dragend', finishDrag);
     btn.addEventListener('mouseenter', function () {
       var item = btn.__item;
       if (!item) return;
@@ -909,7 +946,7 @@
       popTimer = null;
       // 弹层已打开时，鼠标从图标移向弹层要经过空白区，这里不能关。
       // 关闭交给“移出 Dock 全部区域 / Escape / 点别处”判断。
-      if (popoverOpen) return;
+      if (popoverOpen || folderUI.isOpen()) return;
       clearTimeout(popHideTimer);
       popHideTimer = setTimeout(hideWindowList, 220);
     });
@@ -949,7 +986,8 @@
     var count = btn.querySelector('.dock-count');
     var countText = item.windows && item.windows.length > 1 ? String(item.windows.length) : '';
     if (count && count.textContent !== countText) count.textContent = countText;
-    if (btn.draggable !== !!item.pinned) btn.draggable = !!item.pinned;
+    // Running apps can be dragged into the pinned section as well.
+    if (!btn.draggable) btn.draggable = true;
     if (btn.classList.contains('has-alert') !== alertPaths.has(item.path)) btn.classList.toggle('has-alert', alertPaths.has(item.path));
   }
 
@@ -1030,6 +1068,7 @@
   function setVisible(visible) {
     document.body.classList.toggle('hidden', !visible);
     if (!visible) {
+      finishDrag();
       interactive = false;
       pointer = null;
       resetAll();
@@ -1090,7 +1129,7 @@
   }
 
   function bindSystemButtons() {
-    document.querySelectorAll('[data-action]').forEach(function (button) {
+    document.querySelectorAll('.dock-sys [data-action]').forEach(function (button) {
       button.addEventListener('click', function () { hideWindowList(); if (api) api.systemAction(button.dataset.action).then(notifyError); });
     });
     var panelButton = document.getElementById('btnPanel');
@@ -1324,7 +1363,7 @@
   }, { passive: true });
   // 弹层不随窗口丢焦关闭：点图标激活应用时焦点本来就会离开 Dock。
   // 关闭交给“点 Dock 外 / Escape / 再次点图标”这些明确动作。
-  window.addEventListener('keydown', function (event) { if (event.key === 'Escape') hideWindowList(); });
+  window.addEventListener('keydown', function (event) { if (event.key === 'Escape' && !event.defaultPrevented) hideWindowList(); });
   window.addEventListener('resize', function () {
     invalidateGeometry();
     scheduleRegions();
@@ -1338,13 +1377,80 @@
   // 真实布局变化才重建，而不是每次事件都同步量一遍。
   var dockResizeObserver = new ResizeObserver(function () {
     invalidateGeometry();
+    if (folderUI.isOpen()) folderUI.layout();
     scheduleRegions();
   });
   dockResizeObserver.observe(dock);
   if (itemsEl) {
     dockResizeObserver.observe(itemsEl);
     itemsEl.addEventListener('scroll', function () { invalidateGeometry(); }, { passive: true });
+    itemsEl.addEventListener('wheel', function (event) {
+      if (event.ctrlKey || Math.abs(event.deltaX) > Math.abs(event.deltaY) || itemsEl.scrollWidth <= itemsEl.clientWidth) return;
+      event.preventDefault();
+      var delta = event.deltaY * (event.deltaMode === 1 ? 32 : event.deltaMode === 2 ? itemsEl.clientWidth : 1);
+      itemsEl.scrollLeft += delta;
+      invalidateGeometry();
+    }, { passive: false });
   }
+
+  function setDragging(on) {
+    if (dragging === on) return;
+    dragging = on;
+    if (api && api.setDragging) api.setDragging(on);
+  }
+
+  function finishDrag() {
+    draggedPath = '';
+    setDragging(false);
+    dock.classList.remove('is-dropping');
+    if (dropTarget) dropTarget.classList.remove('is-drop-target');
+    dropTarget = null;
+  }
+
+  function acceptsDrop(event) {
+    return !!draggedPath || Array.from(event.dataTransfer.types || []).indexOf('Files') >= 0;
+  }
+
+  dock.addEventListener('dragover', function (event) {
+    if (!acceptsDrop(event)) return;
+    event.preventDefault();
+    setDragging(true);
+    event.dataTransfer.dropEffect = draggedPath ? 'move' : 'copy';
+    dock.classList.add('is-dropping');
+    var target = event.target.closest('.dock-item.is-pinned');
+    if (target !== dropTarget) {
+      if (dropTarget) dropTarget.classList.remove('is-drop-target');
+      dropTarget = target;
+      if (dropTarget) dropTarget.classList.add('is-drop-target');
+    }
+    // Keep the ends of a long Dock reachable during a drag.
+    var rect = itemsEl.getBoundingClientRect();
+    if (event.clientX < rect.left + 30) itemsEl.scrollLeft -= 20;
+    else if (event.clientX > rect.right - 30) itemsEl.scrollLeft += 20;
+  });
+  dock.addEventListener('dragleave', function (event) {
+    if (event.relatedTarget && dock.contains(event.relatedTarget)) return;
+    var source = draggedPath;
+    finishDrag();
+    // An internal drag may leave the bar and then return before dragend.
+    draggedPath = source;
+  });
+  dock.addEventListener('drop', function (event) {
+    if (!acceptsDrop(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    var before = dropTarget && dropTarget.dataset.path;
+    if (draggedPath && before === draggedPath) { finishDrag(); return; }
+    var paths = draggedPath ? [draggedPath] : Array.from(event.dataTransfer.files).map(function (file) {
+      try { return api.pathForFile(file); } catch (_) { return ''; }
+    }).filter(Boolean);
+    finishDrag();
+    if (!paths.length || !api || !api.pinPaths) return;
+    Promise.resolve(api.pinPaths(paths, before)).then(notifyError).catch(function (error) {
+      notifyError({ ok: false, error: error.message });
+    });
+  });
+  window.addEventListener('dragend', finishDrag);
 
   // ------------------------------------------------ 键盘模式
   var keyboardMode = false;
@@ -1419,7 +1525,7 @@
   }
 
   document.addEventListener('keydown', function (event) {
-    if (!keyboardMode) return;
+    if (!keyboardMode || event.defaultPrevented || folderUI.isOpen()) return;
     var key = event.key;
     if (key === 'Escape') {
       event.preventDefault();
