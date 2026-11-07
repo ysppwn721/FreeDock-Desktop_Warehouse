@@ -2,6 +2,8 @@
 
 Windows 11 上的浅水蓝 Dock、顶部菜单栏与桌面分类面板。运行界面已迁移到 C++17 / Win32 / Direct2D / DirectComposition，启动、开机自启和便携包均不再使用 Electron。现有 `data/settings.json`、收藏、分组、最近记录和固定项继续使用。
 
+下载 [GitHub Release](https://github.com/ysppwn721/FreeDock-Desktop_Warehouse/releases/latest)：`DesktopVault-v2.1.0-Setup-win-x64.exe` 为安装包，`native-win-x64.zip` 为免安装便携版，另附 SHA256 校验文件。安装版默认放在当前用户的本地程序目录，支持开始菜单与可选桌面快捷方式；升级、卸载保留个人数据。原便携版迁移与构建方法见 [安装说明](docs/install.md)。
+
 双击 `启动.vbs`，或直接运行 `app/bin/DesktopVault.exe`。`Ctrl + Alt + Space` 呼出主面板；Dock 的仓库按钮打开面板，顶部菜单栏可直接打开任务管理器。
 
 - Dock：固定项目、拖动排序、拖入文件和文件夹、运行窗口合并、悬停放大、DWM 窗口预览、多窗口选择、自动隐藏、智能隐藏、系统任务进度。
@@ -42,6 +44,8 @@ app\tools\build-desktop-icons.cmd app\bin\DesktopIcons-next.exe
 程序正在运行时，使用 `开发启动.cmd` 构建并安全切换，或编译到 `DesktopVault-next.exe` 后执行 `tools/restart-app.ps1 -SwapNative`。
 
 `node tools/package-portable.mjs` 仅把原生程序、系统助手和资源打入便携包，不复制 Chromium。Node 仅用于开发和打包，不是运行依赖。
+
+安装包使用 Inno Setup 6.5+ 编译：`powershell -NoProfile -ExecutionPolicy Bypass -File tools/package-installer.ps1 -Compiler "C:\path\ISCC.exe"`，同时生成安装 EXE、便携 ZIP 和 SHA256SUMS；源码包含完整安装脚本与安装/升级/卸载回归脚本。
 
 ## 实现与边界
 

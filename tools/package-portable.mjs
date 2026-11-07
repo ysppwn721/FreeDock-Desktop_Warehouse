@@ -22,7 +22,7 @@ for (const dir of ['assets']) fs.cpSync(path.join(root, dir), path.join(target, 
 fs.mkdirSync(path.join(target, 'tools'), { recursive: true });
 fs.copyFileSync(path.join(root, 'tools/restart-app.ps1'), path.join(target, 'tools/restart-app.ps1'));
 fs.mkdirSync(path.join(target, 'docs'), { recursive: true });
-for (const file of ['native-migration.md', 'release-review.md', 'electron-implementation-history.md', 'mydockfinder-feature-scope.md']) {
+for (const file of ['native-migration.md', 'release-review.md', 'electron-implementation-history.md', 'mydockfinder-feature-scope.md', 'install.md']) {
   fs.copyFileSync(path.join(root, 'docs', file), path.join(target, 'docs', file));
 }
 fs.writeFileSync(path.join(target, '便携版说明.txt'), '桌面仓库原生版\r\n双击 启动.vbs。无需 Electron、Node 或 VC 运行库。\r\n设置保存到 data/settings.json，自定义图标保存在 data/custom-icons。退出菜单可恢复系统桌面。\r\n旧用户迁移时请先退出程序，再复制整个 data 目录到新目录，原文件路径需仍有效。\r\n', 'utf8');

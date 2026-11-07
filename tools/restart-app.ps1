@@ -1,8 +1,9 @@
 # Restart only verified executables belonging to this checkout. Never kill a tree:
 # applications launched from Dock may still be descendants of the old app.
-param([switch]$SwapNative, [switch]$SwapExe, [switch]$StopOnly, [string]$ExtraArgs = '', [int]$WaitSeconds = 25)
+param([switch]$SwapNative, [switch]$SwapExe, [switch]$StopOnly, [string]$ExtraArgs = '', [int]$WaitSeconds = 25, [string]$InstallRoot = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+if ($InstallRoot) { $root = [IO.Path]::GetFullPath($InstallRoot) }
 $nativeExe = Join-Path $root 'app\bin\DesktopVault.exe'
 $legacyExe = Join-Path $root 'runtime\electron\electron.exe'
 $helperExe = Join-Path $root 'app\bin\DesktopIcons.exe'

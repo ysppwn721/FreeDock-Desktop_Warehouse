@@ -2,6 +2,8 @@
 
 The Dock, top bar, desktop panel, folder stacks and minimize/restore animation now run in C++17 with Win32, Direct2D and DirectComposition. Electron and Chromium are not runtime dependencies. The existing portable settings, pins, favorites, groups and recent items remain compatible.
 
+Download the per-user Windows installer, portable ZIP and SHA256 checksums from [GitHub Releases](https://github.com/ysppwn721/FreeDock-Desktop_Warehouse/releases/latest). The installer adds Start menu entries and an optional desktop shortcut. Upgrades and uninstall preserve personal settings and custom icons. See the [installation guide](docs/install.md) for migration and reproducible installer builds.
+
 Double-click `启动.vbs` or run `app/bin/DesktopVault.exe`. Press Ctrl+Alt+Space to open the panel. Build with `native/build.cmd` using Visual Studio 2022 C++ Desktop Tools and the Windows SDK. The existing tray/system bridge uses the Windows-provided .NET Framework.
 
 Version 2.1.0 adds independent Dock/top bar windows for each display, per-display running apps, portable custom application icons, bidirectional tray pagination, and Windows taskbar progress indicators. Processes, graphics devices and bounded caches are shared across displays. Custom images are normalized to 256×256 PNGs; copy the entire `data` directory when migrating.
