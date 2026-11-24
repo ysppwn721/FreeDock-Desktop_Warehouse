@@ -62,6 +62,12 @@
     void openNotification(Notice n){
         activateApplication(n.exe,n.exe,n.pid,n.key);
     }
+    void dismissNotification(int index){
+        if(index<0||index>=(int)notices.size())return;
+        notices.erase(notices.begin()+index);
+        notificationScroll=std::min(notificationScroll,std::max(0,(int)notices.size()-NoticePage));
+        saveNotifications();paintShells();placeNotifications();
+    }
     static constexpr int NoticePage=3;
     static constexpr float NoticeWidth=356,NoticeHeader=36,NoticeRow=84,NoticeGap=6;
     void placeNotifications(bool redraw=true){
@@ -89,10 +95,10 @@
             s.fill(box(row.left,row.top+13,2,NoticeRow-26),accent(.62f),1);drawIcon(s,n.exe,box(row.left+10,row.top+10,28,28));
             s.text(n.app,box(row.left+47,row.top+3,row.right-row.left-83,19),10,color(.27f,.44f,.58f),true);
             auto close=box(row.right-27,row.top+3,22,22);s.text(L"×",close,15,color(.28f,.45f,.58f),false,DWRITE_TEXT_ALIGNMENT_CENTER);
-            n.row=row;n.dismiss=close;notificationHits.emplace_back(close,[this,index]{if(index>=0&&index<(int)notices.size()){notices.erase(notices.begin()+index);notificationScroll=std::min(notificationScroll,std::max(0,(int)notices.size()-NoticePage));saveNotifications();paintShells();placeNotifications();}});
+            n.row=row;n.dismiss=close;notificationHits.emplace_back(close,[this,index]{dismissNotification(index);});
             s.text(n.title.empty()?L"新通知":n.title,box(row.left+47,row.top+23,row.right-row.left-59,21),11,color(.13f,.28f,.40f),true);
             s.paragraph(n.body,box(row.left+12,row.top+48,row.right-row.left-24,31),10,color(.10f,.22f,.32f));
-            notificationHits.emplace_back(row,[this,n]{openNotification(n);});y+=NoticeRow+NoticeGap;
+            notificationHits.emplace_back(row,[this,index,n]{openNotification(n);dismissNotification(index);});y+=NoticeRow+NoticeGap;
         }
         if(notices.size()>NoticePage)s.text(L"滚动查看较早的通知",box(16,h-25,w-32,19),9,color(.31f,.48f,.61f),false,DWRITE_TEXT_ALIGNMENT_CENTER);
     }

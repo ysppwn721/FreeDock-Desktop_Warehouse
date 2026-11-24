@@ -2,7 +2,7 @@
 
 Windows 11 上的浅水蓝 Dock、顶部菜单栏与桌面分类面板。运行界面已迁移到 C++17 / Win32 / Direct2D / DirectComposition，启动、开机自启和便携包均不再使用 Electron。现有 `data/settings.json`、收藏、分组、最近记录和固定项继续使用。
 
-下载 [GitHub Release](https://github.com/ysppwn721/FreeDock-Desktop_Warehouse/releases/latest)：`DesktopVault-v2.1.0-Setup-win-x64.exe` 为安装包，`native-win-x64.zip` 为免安装便携版，另附 SHA256 校验文件。安装版默认放在当前用户的本地程序目录，支持开始菜单与可选桌面快捷方式；升级、卸载保留个人数据。原便携版迁移与构建方法见 [安装说明](docs/install.md)。
+下载 [GitHub Release](https://github.com/ysppwn721/FreeDock-Desktop_Warehouse/releases/latest)：`DesktopVault-v2.2.0-Setup-win-x64.exe` 为安装包，`DesktopVault-v2.2.0-native-win-x64.zip` 为免安装便携版，另附 SHA256 校验文件。安装版默认放在当前用户的本地程序目录，支持开始菜单与可选桌面快捷方式；升级、卸载保留个人数据。原便携版迁移与构建方法见 [安装说明](docs/install.md)。
 
 双击 `启动.vbs`，或直接运行 `app/bin/DesktopVault.exe`。`Ctrl + Alt + Space` 呼出主面板；Dock 的仓库按钮打开面板，顶部菜单栏可直接打开任务管理器。
 
@@ -57,6 +57,6 @@ app\tools\build-desktop-icons.cmd app\bin\DesktopIcons-next.exe
 
 任务进度读取应用主动上报的 Windows 任务栏进度：蓝色表示正常、黄色暂停、红色错误，未知时长显示滑动短条。同应用多窗口按本屏归属合并；设置可关闭。需要使用“独立宿主”托盘及任务栏替换模式。未上报进度的应用不显示；在 Dock 启动前已经缓存 Explorer 通道的应用可能需要重新打开后才能捕获，程序不会为此重启用户应用。
 
-内存以整个进程组计量，包含主程序、托盘助手和看门狗。40MB 不是已达成的指标；实际测量见 [原生迁移记录](docs/native-migration.md)，当前安全检查、回归结果和设备覆盖限制见 [v2.1.0 发布复查](docs/release-review.md)。
+内存以整个进程组计量，包含主程序、托盘助手和看门狗。40MB 不是已达成的指标；实际测量见 [原生迁移记录](docs/native-migration.md)，当前安全检查、回归结果和设备覆盖限制见 [v2.2.0 发布复查](docs/release-review.md)。
 
 历史 Electron 代码和测试保留作实现参考，已不属于运行入口。历史说明见 [旧实现记录](docs/electron-implementation-history.md)。

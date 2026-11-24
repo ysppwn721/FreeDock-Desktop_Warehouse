@@ -19,6 +19,11 @@ struct Graphics {
 };
 inline D2D1_COLOR_F color(float r,float g,float b,float a=1){return D2D1::ColorF(r,g,b,a);}
 inline D2D1_RECT_F box(float x,float y,float w,float h){return D2D1::RectF(x,y,x+w,y+h);}
+inline bool opaqueWhiteIconPixels(const BYTE*pixels,size_t count){
+    if(!pixels||!count)return false;size_t opaque=0,white=0;
+    for(size_t i=0;i<count;++i){auto p=pixels+i*4;if(p[3]<250)continue;++opaque;if(p[0]>=248&&p[1]>=248&&p[2]>=248)++white;}
+    return opaque*100>=count*90&&white*100>=opaque*98;
+}
 // Keep the live desktop visible through premultiplied composition. Request DWM
 // blur on systems that support it; no screenshot or CPU blur loop is needed.
 inline int enableGlassBackdrop(HWND hwnd){
@@ -38,7 +43,7 @@ inline int enableGlassBackdrop(HWND hwnd){
     return SUCCEEDED(result)?2:1;
 }
 struct Surface {
-    Graphics&g;HWND hwnd=nullptr;float scale=1;int pw=0,ph=0;
+    Graphics&g;HWND hwnd=nullptr;float scale=1;int pw=0,ph=0;bool failed=false;
     ComPtr<IDXGISwapChain1> swap;ComPtr<IDCompositionTarget> target;ComPtr<IDCompositionVisual> visual;
     ComPtr<ID2D1DeviceContext> dc;ComPtr<ID2D1Bitmap1> back;ComPtr<ID2D1SolidColorBrush> brush;ComPtr<ID2D1LinearGradientBrush> glassLight;
     Surface(Graphics&g):g(g){}
@@ -47,7 +52,7 @@ struct Surface {
     void attach(HWND h,float dpi=1){hwnd=h;scale=dpi;dc=g.context;check(dc->CreateSolidColorBrush(color(0,0,0),&brush));dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);check(g.composition->CreateTargetForHwnd(h,FALSE,&target));check(g.composition->CreateVisual(&visual));check(target->SetRoot(visual.Get()));}
     void resize(int w,int h){if(w<=0||h<=0||pw==w&&ph==h)return;dc->SetTarget(nullptr);back.Reset();if(swap)check(swap->ResizeBuffers(0,w,h,DXGI_FORMAT_UNKNOWN,0));else{DXGI_SWAP_CHAIN_DESC1 d={};d.Width=w;d.Height=h;d.Format=DXGI_FORMAT_B8G8R8A8_UNORM;d.SampleDesc.Count=1;d.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;d.BufferCount=2;d.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;d.AlphaMode=DXGI_ALPHA_MODE_PREMULTIPLIED;check(g.factory->CreateSwapChainForComposition(g.d3d.Get(),&d,nullptr,&swap));check(visual->SetContent(swap.Get()));}ComPtr<IDXGISurface> surface;check(swap->GetBuffer(0,IID_PPV_ARGS(&surface)));D2D1_BITMAP_PROPERTIES1 prop=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET|D2D1_BITMAP_OPTIONS_CANNOT_DRAW,D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED),96*scale,96*scale);check(dc->CreateBitmapFromDxgiSurface(surface.Get(),&prop,&back));dc->SetTarget(back.Get());dc->SetDpi(96*scale,96*scale);pw=w;ph=h;}
     void begin(){RECT r;GetClientRect(hwnd,&r);resize(r.right,r.bottom);dc->SetTarget(back.Get());dc->SetDpi(96*scale,96*scale);dc->BeginDraw();dc->SetTransform(D2D1::Matrix3x2F::Identity());dc->Clear(color(0,0,0,0));}
-    void end(){HRESULT hr=dc->EndDraw();if(hr==D2DERR_RECREATE_TARGET){dc->SetTarget(nullptr);back.Reset();swap.Reset();pw=ph=0;return;}check(hr);check(swap->Present(0,0));check(g.composition->Commit());}
+    void end(){HRESULT hr=dc->EndDraw();if(FAILED(hr)){failed=true;invalidate();check(hr);}hr=swap->Present(0,0);if(FAILED(hr))failed=true;check(hr);hr=g.composition->Commit();if(FAILED(hr))failed=true;check(hr);}
     float width()const{return pw/scale;}float height()const{return ph/scale;}
     void fill(D2D1_RECT_F r,D2D1_COLOR_F c,float radius=0){brush->SetColor(c);if(radius>0)dc->FillRoundedRectangle(D2D1::RoundedRect(r,radius,radius),brush.Get());else dc->FillRectangle(r,brush.Get());}
     void stroke(D2D1_RECT_F r,D2D1_COLOR_F c,float radius=0,float thickness=1){brush->SetColor(c);if(radius>0)dc->DrawRoundedRectangle(D2D1::RoundedRect(r,radius,radius),brush.Get(),thickness);else dc->DrawRectangle(r,brush.Get(),thickness);}
@@ -67,7 +72,7 @@ struct Surface {
         UINT width=0,height=0;if(FAILED(converter->GetSize(&width,&height))||!width||!height||width>256||height>256)return b;
         // Flashing tray icons can publish a completely transparent frame. Use
         // the application's shell icon for that frame instead of a blank tile.
-        std::vector<BYTE>pixels((size_t)width*height*4);if(FAILED(converter->CopyPixels(nullptr,width*4,(UINT)pixels.size(),pixels.data())))return b;
+        std::vector<BYTE>pixels((size_t)width*height*4);if(FAILED(converter->CopyPixels(nullptr,width*4,(UINT)pixels.size(),pixels.data()))||opaqueWhiteIconPixels(pixels.data(),(size_t)width*height))return b;
         bool visible=false;for(size_t i=3;i<pixels.size();i+=4)if(pixels[i]){visible=true;break;}
         if(visible)dc->CreateBitmapFromWicBitmap(converter.Get(),nullptr,&b);return b;
     }
@@ -93,13 +98,13 @@ struct Surface {
         ComPtr<IWICBitmap>w;ComPtr<ID2D1Bitmap>b;if(!h||FAILED(g.wic->CreateBitmapFromHICON(h,&w)))return b;
         ComPtr<IWICFormatConverter>converter;if(FAILED(g.wic->CreateFormatConverter(&converter))||FAILED(converter->Initialize(w.Get(),GUID_WICPixelFormat32bppPBGRA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom)))return b;
         UINT width=0,height=0;if(FAILED(converter->GetSize(&width,&height))||!width||!height||width>512||height>512)return b;
-        std::vector<BYTE>pixels((size_t)width*height*4);if(FAILED(converter->CopyPixels(nullptr,width*4,(UINT)pixels.size(),pixels.data())))return b;
+        std::vector<BYTE>pixels((size_t)width*height*4);if(FAILED(converter->CopyPixels(nullptr,width*4,(UINT)pixels.size(),pixels.data()))||opaqueWhiteIconPixels(pixels.data(),(size_t)width*height))return b;
         for(size_t i=3;i<pixels.size();i+=4)if(pixels[i]){dc->CreateBitmapFromWicBitmap(converter.Get(),nullptr,&b);break;}
         return b;
     }
     ComPtr<ID2D1Bitmap> shellBitmap(HBITMAP handle){
         ComPtr<ID2D1Bitmap>b;ComPtr<IWICBitmap> source;ComPtr<IWICFormatConverter> converter;
-        if(handle&&SUCCEEDED(g.wic->CreateBitmapFromHBITMAP(handle,nullptr,WICBitmapUseAlpha,&source))&&SUCCEEDED(g.wic->CreateFormatConverter(&converter))&&SUCCEEDED(converter->Initialize(source.Get(),GUID_WICPixelFormat32bppPBGRA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom)))dc->CreateBitmapFromWicBitmap(converter.Get(),nullptr,&b);
+        if(handle&&SUCCEEDED(g.wic->CreateBitmapFromHBITMAP(handle,nullptr,WICBitmapUseAlpha,&source))&&SUCCEEDED(g.wic->CreateFormatConverter(&converter))&&SUCCEEDED(converter->Initialize(source.Get(),GUID_WICPixelFormat32bppPBGRA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom))){UINT width=0,height=0;if(SUCCEEDED(converter->GetSize(&width,&height))&&width&&height&&width<=512&&height<=512){std::vector<BYTE>pixels((size_t)width*height*4);if(SUCCEEDED(converter->CopyPixels(nullptr,width*4,(UINT)pixels.size(),pixels.data()))&&!opaqueWhiteIconPixels(pixels.data(),(size_t)width*height))dc->CreateBitmapFromWicBitmap(converter.Get(),nullptr,&b);}}
         return b;
     }
     ComPtr<ID2D1Bitmap> fileImage(const fs::path&p){ComPtr<IWICBitmapDecoder> decoder;ComPtr<IWICBitmapFrameDecode> frame;ComPtr<IWICFormatConverter> converter;ComPtr<ID2D1Bitmap> b;if(SUCCEEDED(g.wic->CreateDecoderFromFilename(p.c_str(),nullptr,GENERIC_READ,WICDecodeMetadataCacheOnLoad,&decoder))&&SUCCEEDED(decoder->GetFrame(0,&frame))&&SUCCEEDED(g.wic->CreateFormatConverter(&converter))&&SUCCEEDED(converter->Initialize(frame.Get(),GUID_WICPixelFormat32bppPBGRA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom)))dc->CreateBitmapFromWicBitmap(converter.Get(),nullptr,&b);return b;}

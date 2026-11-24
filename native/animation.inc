@@ -1,17 +1,33 @@
     void requestCapture(HWND h,std::function<void(Screenshot)>done){
+        auto requestedAt=now();
+        if(captureBackoffWindow==h&&captureBackoffCode!=S_OK&&requestedAt<captureBackoffUntil){
+            lastCaptureAttempt=requestedAt;done(Screenshot{});return;
+        }
         captureBusy=true;lastCaptureAttempt=now();++capturesQueued;uint64_t epoch=captureEpoch;auto key=screen().key;
-        worker.add([this,h,done,epoch,key]{
-            Screenshot shot;if(epoch==captureEpoch)shot=windowCapture.grab(h);
-            auto failure=windowCapture.failure;
+        captureWorker.add([this,h,done,epoch,key]{
+            Screenshot shot;HRESULT failureCode=S_OK;if(epoch==captureEpoch)shot=windowCapture.grab(h);
+            auto failure=windowCapture.failure;failureCode=windowCapture.failureCode;
             // A restored window can publish its final bounds one compositor
             // frame later. Discard the mismatched frame, then retry once using
             // the same HWND; never substitute pixels from the desktop.
             if(epoch==captureEpoch&&(failure=="window changed during capture"||failure=="frame size changed"||failure=="surface bounds changed")){
-                Sleep(12);if(epoch==captureEpoch)shot=windowCapture.grab(h);failure=windowCapture.failure;
+                Sleep(12);if(epoch==captureEpoch)shot=windowCapture.grab(h);failure=windowCapture.failure;failureCode=windowCapture.failureCode;
             }
-            post([this,done,shot=std::move(shot),epoch,failure,key]()mutable{
+            if(shot.pixels.empty())windowCapture.release();
+            post([this,h,done,shot=std::move(shot),epoch,failure,failureCode,key]()mutable{
                 --capturesQueued;captureBusy=capturesQueued>0;if(epoch!=captureEpoch||recoveryInProgress||systemSuspended||quitting)return;
-                DisplayScope scope(*this,displayByKey(key));captureDeviceHeld=true;if(!shot.pixels.empty())++windowCaptures;else log("capture unavailable: "+failure);done(std::move(shot));
+                DisplayScope scope(*this,displayByKey(key));
+                if(!shot.pixels.empty()){
+                    captureDeviceHeld=true;++windowCaptures;captureBackoffWindow=nullptr;captureBackoffCode=S_OK;captureBackoffUntil=0;captureBackoffFailures=0;
+                }else{
+                    captureDeviceHeld=false;
+                    if(failureCode!=S_OK){
+                        if(captureBackoffWindow==h&&captureBackoffCode==failureCode)++captureBackoffFailures;else{captureBackoffWindow=h;captureBackoffCode=failureCode;captureBackoffFailures=1;}
+                        auto delay=(uint64_t)5000<<std::min(captureBackoffFailures-1,2);captureBackoffUntil=now()+std::min<uint64_t>(delay,30000);
+                        if(captureBackoffFailures==1||now()-lastCaptureFailureLog>15000){log("capture backoff: "+failure+" retryMs="+std::to_string(captureBackoffUntil-now()));lastCaptureFailureLog=now();}
+                    }else if(now()-lastCaptureFailureLog>15000){log("capture unavailable: "+failure);lastCaptureFailureLog=now();}
+                }
+                done(std::move(shot));
             });
         });
     }
@@ -30,8 +46,8 @@
         if(!external&&IsIconic(h))return;
         if(!motion()){if(!external)ShowWindowAsync(h,SW_MINIMIZE);return;}
         auto shot=snapshot(h);
-        if(external){if(shot)minimizeShot(h,*shot,true);return;}
-        if(shot&&now()-shot->at<500){minimizeShot(h,*shot,false);return;}
+        if(external){if(shot)minimizeShot(h,std::move(*shot),true);return;}
+        if(shot&&now()-shot->at<500){minimizeShot(h,std::move(*shot),false);return;}
         pendingMinimize=h;requestCapture(h,[this,h](Screenshot fresh){pendingMinimize=nullptr;if(!fresh.valid(h)){log("animation fallback: window-only capture unavailable");if(IsWindow(h))ShowWindowAsync(h,SW_MINIMIZE);return;}minimizeShot(h,std::move(fresh),false);});
     }
     void restore(HWND h){if(!IsWindow(h)||IsHungAppWindow(h))return;if(animation.active)finishAnimation();cancelOpening();if(!motion()){focus(h);return;}auto s=snapshot(h);if(IsIconic(h)&&s){beginAnimation(h,*s,true);return;}revealAnimated(h);}

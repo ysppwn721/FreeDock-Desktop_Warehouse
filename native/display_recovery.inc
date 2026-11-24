@@ -1,10 +1,10 @@
     // The dock owns display/power recovery. Broadcasts also reach every panel;
     // coalesce them without repeatedly removing our AppBar reservation.
     void invalidateCapture(){
-        ++captureEpoch;pendingMinimize=nullptr;snapshots.clear();warmShot=Screenshot{};
+        ++captureEpoch;pendingMinimize=nullptr;snapshots.clear();warmShot=Screenshot{};captureBackoffWindow=nullptr;captureBackoffCode=S_OK;captureBackoffUntil=0;captureBackoffFailures=0;lastCaptureFailureLog=0;
         if(captureTrimPending)return;
         captureTrimPending=true;
-        worker.add([this]{windowCapture.release();post([this]{captureTrimPending=false;captureDeviceHeld=false;});});
+        captureWorker.add([this]{windowCapture.release();post([this]{captureTrimPending=false;captureDeviceHeld=false;});});
     }
     void prepareDisplayRecovery(){
         cancelOpening();if(animation.active)finishAnimation();hidePreview();hideOverview();
@@ -73,7 +73,7 @@
             // Build the replacement first so a failed driver allocation leaves
             // the old objects available for the next explicit recovery.
             Graphics replacement;
-            icons.clear();customIconReady.clear();recycleEmptyIcon.Reset();recycleFullIcon.Reset();wallpaper.Reset();trayBitmaps.clear();dockArtwork=DockArtwork{};genie.reset();
+            ++iconEpoch;iconPending.clear();iconRetryAt.clear();icons.clear();customIconReady.clear();recycleEmptyIcon.Reset();recycleFullIcon.Reset();wallpaper.Reset();trayBitmaps.clear();dockArtwork=DockArtwork{};genie.reset();
             for(Window*w:graphicsWindows())w->surface.reset();
             graphics=std::move(replacement);
             for(Window*w:graphicsWindows())if(w->h){w->surface=std::make_unique<Surface>(graphics);w->surface->attach(w->h,w->scale);}
@@ -81,7 +81,7 @@
         }else if(recoveryGraphics){
             // DWM can replace its composition surfaces on resume even while the
             // D3D device is healthy. Recreate buffers without recreating HWNDs.
-            for(Window*w:graphicsWindows())if(w->surface)w->surface->invalidate();
+            for(Window*w:graphicsWindows())if(w->surface){w->surface->invalidate();w->surface->failed=false;}
         }
         recoveryGraphics=false;
     }
@@ -91,11 +91,11 @@
         try{resetDisplayGraphics();}catch(const std::exception&e){log(std::string("display graphics recovery: ")+e.what());}
         reconcileDisplays();merge();for(auto*d:shellDisplays()){DisplayScope scope(*this,d);chooseMonitor(true);placeTop();}
         for(Window*w:{&panel,&stack,&options,&notifications})clampPanel(*w);
-        shellTaskbars=explorerTaskbars();lastTaskbar=lastTaskbarRepair=0;taskbarRepairPending=false;
+        shellTaskbars=explorerTaskbars();lastTaskbar=lastTaskbarRepair=taskbarRepairAt=0;taskbarRepairPending=false;taskbarRepairDegraded=false;taskbarRepairFailures=0;
         if(safe){completeDisplayRecovery(serial);return;}
         syncSystem();
-        // Same worker/pipe as syncSystem: finalize after its reply has arrived.
-        worker.add([this,serial]{post([this,serial]{completeDisplayRecovery(serial);});});
+        // Restore input now; Explorer synchronization continues off the UI thread.
+        completeDisplayRecovery(serial);
     }
     void completeDisplayRecovery(uint64_t serial){
         if(serial!=recoverySerial||systemSuspended||quitting||recoveryPending)return;

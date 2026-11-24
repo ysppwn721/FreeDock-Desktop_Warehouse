@@ -59,7 +59,7 @@ class NativeResumeRegression {
             for(int i=0;i<10;i++){SendMessage(dock,0x7e,IntPtr.Zero,IntPtr.Zero);SendMessage(top,0x7e,IntPtr.Zero,IntPtr.Zero);SendMessage(panel,0x7e,IntPtr.Zero,IntPtr.Zero);}
             app.Refresh();var cpu=app.TotalProcessorTime;Pump(1100);app.Refresh();var sleepCpu=(app.TotalProcessorTime-cpu).TotalMilliseconds;
             Check((bool)State()["displaySuspended"]&&Num(State(),"displayRecoveryCount")==baseCount,"display broadcasts during suspend cannot prematurely restore the shell");
-            Check(!(bool)State()["fastPacing"]&&sleepCpu<200,"suspended instance stops fast animation pacing and stays idle");
+            Check(!(bool)State()["fastPacing"]&&sleepCpu<200,"suspended instance stops fast animation pacing and stays idle (CPU ms="+sleepCpu+")");
             Power(dock,18);Power(top,18);Power(panel,18);Power(dock,7);
             for(int i=0;i<12;i++){SendMessage(dock,0x7e,IntPtr.Zero,IntPtr.Zero);SendMessage(top,0x7e,IntPtr.Zero,IntPtr.Zero);SendMessage(panel,0x7e,IntPtr.Zero,IntPtr.Zero);}
             Check(Wait(Recovered,8000),"paired automatic and interactive resume messages finish one recovery");

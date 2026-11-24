@@ -7,17 +7,13 @@ if ($InstallRoot) { $root = [IO.Path]::GetFullPath($InstallRoot) }
 $nativeExe = Join-Path $root 'app\bin\DesktopVault.exe'
 $legacyExe = Join-Path $root 'runtime\electron\electron.exe'
 $helperExe = Join-Path $root 'app\bin\DesktopIcons.exe'
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public static class VaultRestart {
-  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
-  [DllImport("user32.dll")] public static extern bool EnumWindows(Callback cb, IntPtr p);
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-  public delegate bool Callback(IntPtr h, IntPtr p);
-  public static void Close(int pid) { EnumWindows((h,p) => { uint id; GetWindowThreadProcessId(h,out id); if(id==pid) PostMessage(h,0x10,IntPtr.Zero,IntPtr.Zero); return true; },IntPtr.Zero); }
+function Close-InstalledNativeWindows {
+  if (-not (Test-Path -LiteralPath $helperExe)) { return }
+  try {
+    $windows = @(& $helperExe windows $nativeExe | ConvertFrom-Json)
+    foreach ($window in $windows) { & $helperExe close-window ([string]$window.h) | Out-Null }
+  } catch { }
 }
-"@
 function Wait-Until([scriptblock]$Condition, [int]$Seconds) {
   $deadline = (Get-Date).AddSeconds($Seconds)
   while ((Get-Date) -lt $deadline) { if (& $Condition) { return $true }; Start-Sleep -Milliseconds 150 }
@@ -27,7 +23,7 @@ function Own-Native { @(Get-CimInstance Win32_Process -Filter "Name='DesktopVaul
 function Own-Legacy { @(Get-CimInstance Win32_Process -Filter "Name='electron.exe'" | Where-Object { $_.ExecutablePath -eq $legacyExe }) }
 function Own-Helper { @(Get-CimInstance Win32_Process -Filter "Name='DesktopIcons.exe'" | Where-Object { $_.ExecutablePath -eq $helperExe }) }
 foreach ($process in (Own-Native | Where-Object { $_.CommandLine -notlike '*--watchdog*' })) {
-  [VaultRestart]::Close([int]$process.ProcessId)
+  Close-InstalledNativeWindows
   if (-not (Wait-Until { -not (Get-Process -Id $process.ProcessId -ErrorAction SilentlyContinue) } 15)) { Stop-Process -Id $process.ProcessId -Force }
 }
 foreach ($process in (Own-Legacy | Where-Object { $_.CommandLine -notlike '*--type=*' })) { Stop-Process -Id $process.ProcessId -Force }

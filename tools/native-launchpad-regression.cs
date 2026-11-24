@@ -52,7 +52,7 @@ class NativeLaunchpadRegression {
     static IntPtr XY(int x,int y){return new IntPtr((x&65535)|((y&65535)<<16));}
     static void BeginDrag(string key){var t=Tile(key);SendMessage(panel,0x201,new IntPtr(1),XY((int)Num(t,"x"),(int)Num(t,"y")));}
     static void Drag(string source,string target,bool group){
-        BeginDrag(source);var t=Tile(target);int x=group?(int)Num(t,"x"):(int)Num(t,"left")+5,y=(int)Num(t,"y");
+        BeginDrag(source);var t=Tile(target);int x=group?(int)Num(t,"x"):(int)Num(t,"left")+5,y=(int)Num(t,"y");Rect bounds;GetWindowRect(panel,out bounds);SetCursorPos(bounds.L+x,bounds.T+y);Pump(25);
         SendMessage(panel,0x200,new IntPtr(1),XY(x,y));if(group){for(int i=0;i<40;i++){Pump(40);if((bool)State()["appDropMerge"])break;}}else Pump(20);SendMessage(panel,0x202,IntPtr.Zero,XY(x,y));Pump(160);
     }
     static string Owner(Dictionary<string,object>s,string key){foreach(Dictionary<string,object> f in (ArrayList)((Dictionary<string,object>)s["appLayout"])["folders"])foreach(string member in (ArrayList)f["apps"])if(member==key)return (string)f["id"];return "";}

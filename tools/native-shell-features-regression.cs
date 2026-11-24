@@ -42,7 +42,9 @@ class NativeShellFeaturesRegression {
     static Bitmap Capture(string name,IntPtr window){SendMessage(window,0xF,IntPtr.Zero,IntPtr.Zero);Pump(350);DwmFlush();Rect r;GetWindowRect(window,out r);var b=new Bitmap(r.R-r.L,r.B-r.T);using(var g=Graphics.FromImage(b))g.CopyFromScreen(r.L,r.T,0,0,b.Size);b.Save(Path.Combine(dir,name+".png"));return b;}
     static void Key(IntPtr window,int key){SendMessage(window,0x100,new IntPtr(key),IntPtr.Zero);Pump(60);}
     static void FocusFixture(Form form){uint self=GetCurrentThreadId(),other=GetWindowThreadProcessId(GetForegroundWindow(),IntPtr.Zero);bool attached=self!=other&&other!=0&&AttachThreadInput(self,other,true);try{BringWindowToTop(form.Handle);SetForegroundWindow(form.Handle);}finally{if(attached)AttachThreadInput(self,other,false);}form.Activate();Pump(160);}
-    static IntPtr Open(bool scoped,IntPtr origin){Inspect(scoped?29:28,origin);Pump(200);return new IntPtr(Num(State(),"overview"));}
+    // Programmatic inspection commands do not carry a real Dock click's last-input
+    // foreground entitlement. The fixture owns the foreground and grants it here.
+    static IntPtr Open(bool scoped,IntPtr origin){Inspect(scoped?29:28,origin);IntPtr window=new IntPtr(Num(State(),"overview"));SetForegroundWindow(window);Pump(200);return window;}
     static double Channel(double value){value/=255;return value<=.04045?value/12.92:Math.Pow((value+.055)/1.055,2.4);}
     static double Lum(Color c){return .2126*Channel(c.R)+.7152*Channel(c.G)+.0722*Channel(c.B);}
     static double Contrast(Bitmap b,Rectangle r){var samples=new List<double>();r.Intersect(new Rectangle(0,0,b.Width,b.Height));for(int y=r.Top;y<r.Bottom;y++)for(int x=r.Left;x<r.Right;x++)samples.Add(Lum(b.GetPixel(x,y)));samples.Sort();return (samples[(int)(samples.Count*.90)]+.05)/(samples[0]+.05);}

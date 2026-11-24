@@ -10,6 +10,8 @@ Version 2.1.0 adds independent Dock/top bar windows for each display, per-displa
 
 Task progress comes from applications that report through Windows ITaskbarList3. Blue indicates normal progress, yellow paused, red error, and an animated segment represents unknown duration. It requires tray-host/taskbar replacement mode and can be disabled in settings. Applications that cached Explorer's endpoint before the Dock started may bypass the bridge until reopened; this app never restarts them. Multi-window progress is aggregated within the application's display group.
 
+Version 2.2.0 adds draggable warehouse and launchpad windows, weather and CPU information in the top bar, and refinements to the control center, tray handling, display recovery, and window animations.
+
 The native UI includes opening/minimize/restore genie animations, smooth warehouse icon magnification, a glass calendar, a tray panel with real application icons and click callbacks, and a control center for Wi-Fi, brightness, volume and media. Opening animations track launches from this app; protected windows may open normally. Unsaved Wi-Fi networks use Windows settings for password entry, and brightness requires a supported display interface.
 
 Genie frames use Windows Graphics Capture for the target HWND, preserving alpha and excluding overlapping windows, and a continuous Direct3D shader with pixel coverage antialiasing. The real opening window is temporarily masked before capture, with cleanup on failure, cancellation and watchdog recovery. Store shortcut identities also merge pinned GPT icons with their running windows.

@@ -34,6 +34,19 @@ class NativeTrayRegression : Form {
         Array.Copy(BitConverter.GetBytes(timeoutOrVersion),0,bytes,808,4);
         Call("TrayHostParseCompact",bytes,bytes.Length);
     }
+    void GuidPacket(int message, uint uid, Guid guid, uint version=0, bool owner=true, int length=968) {
+        var bytes=new byte[968];
+        Array.Copy(BitConverter.GetBytes(0x34753423u),0,bytes,0,4);
+        Array.Copy(BitConverter.GetBytes(message),0,bytes,4,4);
+        Array.Copy(BitConverter.GetBytes(956),0,bytes,8,4);
+        Array.Copy(BitConverter.GetBytes(owner?unchecked((int)Handle.ToInt64()):0),0,bytes,12,4);
+        Array.Copy(BitConverter.GetBytes(uid),0,bytes,16,4);
+        Array.Copy(BitConverter.GetBytes(0x25u),0,bytes,20,4);
+        Array.Copy(BitConverter.GetBytes((uint)Callback),0,bytes,24,4);
+        Array.Copy(BitConverter.GetBytes(version),0,bytes,808,4);
+        Array.Copy(guid.ToByteArray(),0,bytes,944,16);
+        Call("TrayHostParseCompact",bytes,length);
+    }
     string Key(uint uid) { return Handle.ToInt64()+":"+uid+":"+Guid.Empty.ToString("N"); }
     bool LegacyRight(uint uid) {
         received.Clear();Call("TrayHostClick",Key(uid),"right",false);Pump();
@@ -80,6 +93,12 @@ class NativeTrayRegression : Form {
                 Check(form.received.Count==1 && (form.received[0][1]>>16)==202 && (form.received[0][1]&0xffff)==0x7b, "v4 right click sends one standard WM_CONTEXTMENU callback");
                 form.received.Clear();Call("TrayHostClick",modernKey,"open",false);form.Pump();
                 Check(form.received.Count==4&&(form.received[2][1]&0xffff)==0x203&&(form.received[3][1]&0xffff)==0x400,"v4 explicit open includes double click with correctly packed identity");
+                form.received.Clear();
+                DesktopIcons.TrayHostCommand(new[]{"tray-host","click",modernKey,"--button=right","--x=-120","--y=314"});form.Pump();
+                Check(form.received.Count==1&&(short)(form.received[0][0]&0xffff)==-120&&(short)((form.received[0][0]>>16)&0xffff)==314,"context callback keeps the original click position including negative monitor coordinates");
+                form.received.Clear();
+                DesktopIcons.TrayHostCommand(new[]{"tray-host","click",modernKey,"--button=double"});form.Pump();
+                Check(form.received.Count==2&&(form.received[0][1]&0xffff)==0x203&&(form.received[1][1]&0xffff)==0x400,"second half of a double click never repeats the initial single click");
                 form.received.Clear();
                 Check(!(bool)Parse(Call("TrayHostClick", "0:202:"+Guid.Empty.ToString("N"), "left", false))["ok"], "stale tray identity is rejected");
                 form.Pump(); Check(form.received.Count==0, "stale identity never clicks another icon");
@@ -136,6 +155,43 @@ class NativeTrayRegression : Form {
                     Check(!(bool)Parse(Call("TrayHostClick",staleKey,"right",false))["ok"],"destroyed owner window reports failure instead of success");
                 }
                 var bounded=(System.Collections.IList)typeof(DesktopIcons).GetField("trayHostEntries",PrivateStatic).GetValue(null);
+                foreach(var entry in bounded)Call("TrayHostReleaseIcon",entry);bounded.Clear();
+                var guidA=Guid.NewGuid();var guidB=Guid.NewGuid();
+                var migration=Path.Combine(Path.GetTempPath(),"vault-tray-migration-"+Guid.NewGuid().ToString("N")+".bin");
+                try {
+                    Call("TrayHostUpsert",form.Handle,42u,Guid.Empty,5u,(uint)Callback,IntPtr.Zero,"old cache",0u);
+                    Call("TrayHostSaveRegistrations",migration);
+                    foreach(var entry in bounded)Call("TrayHostReleaseIcon",entry);bounded.Clear();
+                    Call("TrayHostLoadRegistrations",migration);
+                    form.GuidPacket(0,42,guidA);
+                    Check(bounded.Count==1,"fresh GUID registration removes its legacy numeric cache alias");
+                    Call("TrayHostLoadRegistrations",migration);
+                    Check(bounded.Count==1,"late cache restore cannot resurrect an alias after fresh GUID registration");
+                    Call("TrayHostUpsert",form.Handle,42u,Guid.Empty,5u,(uint)Callback,IntPtr.Zero,"separate live icon",0u);
+                    form.GuidPacket(1,42,guidA);
+                    Check(bounded.Count==2,"fresh numeric icons coexist with GUID icons sharing an owner and id");
+                } finally { if(File.Exists(migration))File.Delete(migration); }
+                foreach(var entry in bounded)Call("TrayHostReleaseIcon",entry);bounded.Clear();
+                form.GuidPacket(0,42,guidA);form.GuidPacket(0,42,guidB);
+                Check(bounded.Count==2,"two GUID registrations sharing an owner and numeric id remain distinct");
+                string guidKey=form.Handle.ToInt64()+":42:"+guidA.ToString("N");
+                Check((bool)Parse(Call("TrayHostClick",guidKey,"right",true))["ok"],"GUID registration keeps its clickable stable identity");
+                form.GuidPacket(4,999,guidA,4,false);
+                form.received.Clear();Call("TrayHostClick",guidKey,"right",false);form.Pump();
+                Check(form.received.Count==1&&(form.received[0][1]&0xffff)==0x7b,"GUID-only version update selects the matching icon without an owner or numeric id");
+                form.GuidPacket(2,999,guidB,0,false);
+                Check(bounded.Count==1&&(bool)Parse(Call("TrayHostClick",guidKey,"right",true))["ok"],"GUID-only deletion leaves the other icon usable");
+                form.GuidPacket(0,42,Guid.NewGuid(),0,true,950);
+                Check(bounded.Count==1,"truncated GUID packet cannot create or replace a registration");
+                using(var replacement=new Form()) {
+                    Call("TrayHostUpsert",replacement.Handle,99u,guidA,5u,(uint)Callback,IntPtr.Zero,"updated owner",0u);
+                    Check(bounded.Count==1,"updated GUID owner replaces the old registration without leaving a duplicate");
+                    string newKey=replacement.Handle.ToInt64()+":99:"+guidA.ToString("N");
+                    Check((bool)Parse(Call("TrayHostClick",newKey,"left",true))["ok"]&&!(bool)Parse(Call("TrayHostClick",guidKey,"left",true))["ok"],"updated GUID registration targets only the new live callback");
+                    form.GuidPacket(0,42,guidB);
+                    var rebound=Parse(Call("TrayHostClickCurrent",guidKey,System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName,"right",true));
+                    Check((bool)rebound["ok"]&&(string)rebound["t"]=="updated owner","stale GUID key resolves its updated owner even with another account in the same executable");
+                }
                 foreach(var entry in bounded)Call("TrayHostReleaseIcon",entry);bounded.Clear();
                 Call("TrayHostUpsert",IntPtr.Zero,1u,Guid.Empty,5u,(uint)Callback,IntPtr.Zero,"invalid owner",0u);
                 Call("TrayHostUpsert",form.Handle,2u,Guid.Empty,5u,0x10u,IntPtr.Zero,"invalid callback",0u);

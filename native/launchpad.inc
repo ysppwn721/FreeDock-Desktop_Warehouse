@@ -120,6 +120,7 @@
         key(panel,k);return true;
     }
     void dumpLaunchpad(Json&j){
+        dumpInteraction(j);
         j["appFolder"]=utf8(appFolder);j["appFolders"]=(int)appLayout.folders.size();j["appDragging"]=appDragging;j["appDropMerge"]=appDropMerge;
         if(!safe)return;j["appLayout"]=appLayout.json();Json list=Json::Array{},tiles=Json::Array{};
         for(int tile:appVisible){Json info=Json::Object{};if(auto f=appTileFolder(tile)){info["name"]=utf8(f->name);info["path"]=utf8(f->id);info["identity"]=utf8(f->id);info["group"]="";info["folder"]=true;}
@@ -135,7 +136,7 @@
         float tx=22;for(auto c:{color(1,.42f,.40f),color(1,.76f,.33f),color(.32f,.79f,.51f)}){s.fill(box(tx,23,12,12),c,6);tx+=20;}
         hits.emplace_back(box(17,18,39,23),[this]{ShowWindow(panel.h,SW_HIDE);});hits.emplace_back(box(57,18,19,23),[this]{showOptions();});
         s.text(L"应用启动台",box(94,12,190,40),17,color(.14f,.28f,.41f),true);
-        auto field=box(302,19,std::max(120.f,w-550),32);s.fill(field,color(1,1,1,.32f),7);s.stroke(field,color(.60f,.77f,.9f,.55f),7);
+        auto field=box(302,19,std::max(120.f,w-550),32);s.fill(field,color(1,1,1,.32f),7);s.stroke(field,color(.60f,.77f,.9f,.55f),7);s.text(query.empty()?L"搜索应用名称、分类…":query,box(312,19,field.right-field.left-20,32),12,query.empty()?color(.46f,.60f,.70f):color(.14f,.26f,.36f));
         button(box(w-222,17,48,29),appsBusy?L"扫描中":L"刷新",[this]{scanApps();});button(box(w-165,17,105,29),L"桌面仓库",[this]{setPanelMode(false);});button(box(w-42,17,26,29),L"×",[this]{ShowWindow(panel.h,SW_HIDE);});
         auto sectionButton=[&](float y,const std::wstring&id,const std::wstring&label){button(box(14,y,162,33),label,[this,id]{appSectionSelect(id);},appSection==id&&appFolder.empty());};
         sectionButton(86,L"all",L"全部应用");sectionButton(125,L"pinned",L"已固定到 Dock");sectionButton(164,L"recent",L"最近打开");

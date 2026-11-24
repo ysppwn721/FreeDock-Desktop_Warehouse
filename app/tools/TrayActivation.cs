@@ -78,7 +78,7 @@ public static partial class DesktopIcons
                 for (int i = 0; i < count; ++i) {
                     var e = new TrayHostEntry { Hwnd = new IntPtr(reader.ReadInt64()), Uid = reader.ReadUInt32(), Guid = new Guid(reader.ReadBytes(16)),
                         Callback = reader.ReadUInt32(), Version = reader.ReadUInt32(), OwnerPid = reader.ReadUInt32(), OwnerStarted = reader.ReadInt64(),
-                        OwnerClass = reader.ReadString(), NotificationExe = reader.ReadString(), Tip = reader.ReadString() };
+                        OwnerClass = reader.ReadString(), NotificationExe = reader.ReadString(), Tip = reader.ReadString(), Restored = true };
                     int size = reader.ReadInt32(); if (size < 0 || size > 65536) return;
                     byte[] pixels = reader.ReadBytes(size); if (pixels.Length != size) return;
                     if (e.Callback < 0x400 || e.Callback > 0xffff || e.Version > 4 || !TrayHostOwnerAlive(e)
@@ -86,10 +86,13 @@ public static partial class DesktopIcons
                     lock (trayHostLock) {
                         // An app may already have registered against the new host.
                         // Its fresh callback/version always win over the snapshot.
+                        if (e.Guid == Guid.Empty && trayHostEntries.Exists(delegate(TrayHostEntry item) {
+                            return !item.Restored && item.Guid != Guid.Empty && item.Hwnd == e.Hwnd && item.Uid == e.Uid;
+                        })) continue;
                         var current = trayHostEntries.Find(delegate(TrayHostEntry item) { return item.Hwnd == e.Hwnd && item.Uid == e.Uid && item.Guid == e.Guid; });
                         if (current != null) {
                             // An early icon-only MODIFY is not a registration.
-                            if (current.Callback == 0 && TrayHostOwnerAlive(current)) { current.Callback = e.Callback; current.Version = e.Version; }
+                            if (current.Callback == 0 && TrayHostOwnerAlive(current)) { current.Callback = e.Callback; current.Version = e.Version; current.Restored = true; }
                             continue;
                         }
                         try { if (pixels.Length > 0) using (var stream = new MemoryStream(pixels)) using (var icon = new Icon(stream)) e.Icon = CopyIcon(icon.Handle); } catch { }
@@ -187,6 +190,11 @@ public static partial class DesktopIcons
 
     private static string TrayHostClickCurrent(string key, string exe, string button, bool dry)
     {
+        return TrayHostClickCurrentAt(key, exe, button, dry, null);
+    }
+
+    private static string TrayHostClickCurrentAt(string key, string exe, string button, bool dry, NATIVE_POINT? clickPoint, NATIVE_RECT? bounds = null)
+    {
         // Retry resolution, never delivery: a failed stale identity must not
         // turn into two callbacks which toggle the same context menu twice.
         string result = TrayHostClick(key, button, true);
@@ -197,14 +205,19 @@ public static partial class DesktopIcons
         }
         if (result.IndexOf("\"ok\":true", StringComparison.Ordinal) < 0 && !string.IsNullOrEmpty(exe)) {
             TrayHostEntry match = null;
+            Guid stableGuid = Guid.Empty;
+            string[] identity = key.Split(':');
+            bool byGuid = identity.Length == 3 && Guid.TryParse(identity[2], out stableGuid) && stableGuid != Guid.Empty;
+            if (!byGuid) stableGuid = Guid.Empty;
             lock (trayHostLock) foreach (var e in trayHostEntries) {
                 if (e.Callback == 0 || !TrayHostOwnerAlive(e) || !string.Equals(exe, TrayHostExe(e.Hwnd), StringComparison.OrdinalIgnoreCase)) continue;
+                if (byGuid && e.Guid != stableGuid) continue;
                 if (match != null) return "{\"ok\":false,\"error\":\"AMBIGUOUS_IDENTITY\"}";
                 match = e;
             }
             if (match == null) return result;
             key = match.Hwnd.ToInt64() + ":" + match.Uid + ":" + match.Guid.ToString("N");
         }
-        return TrayHostClick(key, button, dry);
+        return TrayHostClickAt(key, button, dry, clickPoint, bounds);
     }
 }

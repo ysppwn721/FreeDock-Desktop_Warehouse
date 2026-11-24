@@ -21,12 +21,13 @@ class WindowCapture {
     ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;
 public:
     std::string failure;
+    HRESULT failureCode=S_OK;
     // Called on the same worker after idle: release the capture device and its
     // driver caches rather than keeping a second graphics device resident.
     void release(){if(context){context->ClearState();context->Flush();}context.Reset();device.Reset();}
     Screenshot grab(HWND hwnd){
         using namespace winrt::Windows::Graphics;
-        failure="window not visible";Screenshot result;if(!IsWindow(hwnd)||IsIconic(hwnd)||!IsWindowVisible(hwnd))return result;
+        failure="window not visible";failureCode=S_OK;Screenshot result;if(!IsWindow(hwnd)||IsIconic(hwnd)||!IsWindowVisible(hwnd))return result;
         DWORD affinity=0;if(GetWindowDisplayAffinity(hwnd,&affinity)&&affinity!=WDA_NONE){failure="protected window";return result;}
         DWORD pid=0;GetWindowThreadProcessId(hwnd,&pid);RECT before={};DwmGetWindowAttribute(hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,&before,sizeof(before));
         Capture::Direct3D11CaptureFramePool pool{nullptr};Capture::GraphicsCaptureSession session{nullptr};
@@ -67,7 +68,7 @@ public:
             if(bounds.right-bounds.left!=size.Width||bounds.bottom-bounds.top!=size.Height){failure="surface bounds changed";return {};}
             bool visible=false;for(size_t i=3;i<result.pixels.size();i+=4)if(result.pixels[i]){visible=true;break;}if(!visible){failure="transparent compositor frame";return {};}
             result.hwnd=hwnd;result.pid=pid;result.rect=bounds;result.at=now();failure.clear();return result;
-        }catch(const winrt::hresult_error&e){failure+=" HRESULT "+std::to_string((unsigned)e.code().value);try{close();}catch(...){}release();return {};}
+        }catch(const winrt::hresult_error&e){failureCode=e.code().value;failure+=" HRESULT "+std::to_string((unsigned)e.code().value);try{close();}catch(...){}release();return {};}
         catch(...){try{close();}catch(...){}release();return {};}
     }
 };

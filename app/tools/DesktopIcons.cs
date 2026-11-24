@@ -175,6 +175,8 @@ public static partial class DesktopIcons
         string m = (mode ?? "query").ToLowerInvariant();
         IntPtr tray = FindTrayWin();
         if (tray == IntPtr.Zero) return "NOTFOUND";
+        bool pinVisible = m == "restore-visible";
+        if (pinVisible) m = "show";
 
         if (m == "hide") {
             // Hiding Shell_TrayWnd alone leaves its AppBar reservation behind;
@@ -185,8 +187,15 @@ public static partial class DesktopIcons
             ShowWindow(tray, 0);
         }
         else if (m == "show") {
-            SetTaskbarAutoHide(tray, false);
-            ShowWindow(tray, 5);
+            SetTaskbarAutoHide(tray, false, pinVisible);
+            bool autoHide = !pinVisible && (GetAppBarState(tray) & 1u) != 0;
+            var wait = Stopwatch.StartNew();
+            do {
+                ShowWindowAsync(tray, SwShowNa);
+                Pause(60);
+                if (IsWindowVisible(tray) && (autoHide || !TaskbarOffscreen(tray))) break;
+            } while (wait.ElapsedMilliseconds < 1800);
+            if (!IsWindowVisible(tray) || (!autoHide && TaskbarOffscreen(tray))) return "FAILED";
         }
         else if (m != "query") return "BADMODE";
 
@@ -213,7 +222,10 @@ public static partial class DesktopIcons
 
         // 任务栏隐藏后把"工作区"扩到整屏，否则最大化窗口底部仍留一条
         if (m == "hide") ApplyWorkArea("full");
-        else if (m == "show") ApplyWorkArea("normal");
+        else if (m == "show") {
+            if (ApplyWorkArea(pinVisible ? "visible" : "normal") == "FAILED") return "FAILED";
+            try { File.Delete(TaskbarStateFile()); } catch { }
+        }
 
         return after ? "SHOWN" : "HIDDEN";
     }
@@ -247,7 +259,7 @@ public static partial class DesktopIcons
         return Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "data", "tmp", "taskbar-appbar-state.txt"));
     }
 
-    private static void SetTaskbarAutoHide(IntPtr tray, bool hide) {
+    private static void SetTaskbarAutoHide(IntPtr tray, bool hide, bool pinVisible=false) {
         var data = new APPBARDATA { cbSize = (uint)Marshal.SizeOf(typeof(APPBARDATA)), hWnd = tray };
         uint current = (uint)SHAppBarMessage(4, ref data).ToUInt64(); // ABM_GETSTATE
         string file = TaskbarStateFile();
@@ -258,15 +270,13 @@ public static partial class DesktopIcons
             }
             data.lParam = new IntPtr(current | 1); // ABS_AUTOHIDE, keep other flags
         } else {
-            if (!File.Exists(file)) return;
-            uint original;
-            if (!uint.TryParse(File.ReadAllText(file), out original)) return;
-            data.lParam = new IntPtr(original);
+            uint original = current;
+            if (File.Exists(file)) { uint saved; if (uint.TryParse(File.ReadAllText(file), out saved)) original = saved; }
+            data.lParam = new IntPtr(pinVisible ? original & ~1u : original);
         }
         // Reapplying the same AppBar state still makes Explorer recalculate
         // reservations and animate. Recovery must not restart that transition.
         if (data.lParam.ToInt64() != current) SHAppBarMessage(10, ref data); // ABM_SETSTATE
-        if (!hide) { try { File.Delete(file); } catch { } }
     }
 
     public static string WorkAreaState() {
@@ -346,7 +356,7 @@ public static partial class DesktopIcons
             } catch { }
             IntPtr tray = FindTrayWin();
             NATIVE_RECT trayRect;
-            if (!restored && tray != IntPtr.Zero && GetWindowRect(tray, out trayRect))
+            if ((!restored || mode == "visible") && tray != IntPtr.Zero && GetWindowRect(tray, out trayRect))
             {
                 if (trayRect.Right - trayRect.Left >= trayRect.Bottom - trayRect.Top) {
                     if (trayRect.Top > height / 2) rect.Bottom = trayRect.Top;
@@ -3871,6 +3881,9 @@ public static partial class DesktopIcons
         public uint OwnerPid;
         public long OwnerStarted;
         public string OwnerClass;
+        public bool Restored;
+        public NATIVE_RECT PanelBounds;
+        public long BoundsTimestamp;
     }
 
     private sealed class TrayNotice
@@ -4045,6 +4058,41 @@ public static partial class DesktopIcons
         catch { }
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TrayRectQuery {
+        public uint Magic, Corner, Size, Padding, Owner, Id;
+        public Guid Guid;
+    }
+
+    private static bool TryTrayPanelCorner(ThCopyData data, out IntPtr corner)
+    {
+        corner = IntPtr.Zero;
+        if (data.dwData != new IntPtr(3) || data.lpData == IntPtr.Zero || data.cbData != Marshal.SizeOf(typeof(TrayRectQuery))) return false;
+        var query = (TrayRectQuery)Marshal.PtrToStructure(data.lpData, typeof(TrayRectQuery));
+        if (query.Corner != 1 && query.Corner != 2) return false;
+        var owner = new IntPtr(unchecked((int)query.Owner));
+        lock (trayHostLock) foreach (var entry in trayHostEntries) {
+            if (!TrayHostMatches(entry, owner, query.Id, query.Guid) || entry.BoundsTimestamp == 0
+                || Stopwatch.GetTimestamp() - entry.BoundsTimestamp > Stopwatch.Frequency * 4) continue;
+            var bounds = entry.PanelBounds;
+            int x = query.Corner == 1 ? bounds.Left : bounds.Right;
+            int y = query.Corner == 1 ? bounds.Top : bounds.Bottom;
+            corner = new IntPtr((x & 0xffff) | ((y & 0xffff) << 16));
+            return true;
+        }
+        return false;
+    }
+
+    private static NATIVE_RECT? ParseTrayBounds(string value)
+    {
+        string[] parts = value.Split(',');
+        NATIVE_RECT bounds = new NATIVE_RECT();
+        if (parts.Length != 4 || !int.TryParse(parts[0], out bounds.Left) || !int.TryParse(parts[1], out bounds.Top)
+            || !int.TryParse(parts[2], out bounds.Right) || !int.TryParse(parts[3], out bounds.Bottom)
+            || bounds.Right <= bounds.Left || bounds.Bottom <= bounds.Top) return null;
+        return bounds;
+    }
+
     private static IntPtr TrayHostOnCopyData(IntPtr sender, IntPtr lParam)
     {
         ThCopyData cds = (ThCopyData)Marshal.PtrToStructure(lParam, typeof(ThCopyData));
@@ -4053,6 +4101,7 @@ public static partial class DesktopIcons
         // release Explorer's reservation while our host owns the class lookup.
         // Forward every COPYDATA packet and preserve the actual Shell reply.
         IntPtr result = IntPtr.Zero;
+        if (TryTrayPanelCorner(cds, out result)) return result;
         IntPtr explorer = ThExplorerTray();
         if (explorer != IntPtr.Zero)
         {
@@ -4140,9 +4189,18 @@ public static partial class DesktopIcons
         int bodySize = BitConverter.ToInt32(buffer, 8);
         if (bodySize < 20 || bodySize > 4096) bodySize = size - 12;
         IntPtr owner = new IntPtr(BitConverter.ToInt32(buffer, 12));
-        if (owner == IntPtr.Zero) return;
         uint uid = BitConverter.ToUInt32(buffer, 16);
         uint flags = BitConverter.ToUInt32(buffer, 20);
+        Guid guid = Guid.Empty;
+        if ((flags & 0x20u) != 0) {
+            // The DWORD at offset 8 is cbSize of the packed 32-bit NID.
+            // guidItem is NID+936, including cbSize, hence packet+944.
+            if (size < 960 || bodySize < 952) return;
+            var guidBytes = new byte[16]; Array.Copy(buffer, 944, guidBytes, 0, 16);
+            guid = new Guid(guidBytes);
+            if (guid == Guid.Empty) return;
+        }
+        if (owner == IntPtr.Zero && (guid == Guid.Empty || (notifyMessage != 2 && notifyMessage != 4))) return;
         uint callback = BitConverter.ToUInt32(buffer, 24);
         IntPtr icon = new IntPtr(BitConverter.ToInt32(buffer, 28));
         string tip = TrayHostReadWString(buffer, 32, 128);
@@ -4167,7 +4225,7 @@ public static partial class DesktopIcons
                 for (int i = trayHostEntries.Count - 1; i >= 0; i--)
                 {
                     TrayHostEntry item = trayHostEntries[i];
-                    if (item.Hwnd == owner && item.Uid == uid) { TrayHostReleaseIcon(item); trayHostEntries.RemoveAt(i); }
+                    if (TrayHostMatches(item, owner, uid, guid)) { TrayHostReleaseIcon(item); trayHostEntries.RemoveAt(i); }
                 }
             }
             return;
@@ -4178,7 +4236,7 @@ public static partial class DesktopIcons
             {
                 foreach (TrayHostEntry item in trayHostEntries)
                 {
-                    if (item.Hwnd == owner && item.Uid == uid) { if (version <= 4) item.Version = version; return; }
+                    if (TrayHostMatches(item, owner, uid, guid)) { if (version <= 4) item.Version = version; return; }
                 }
             }
             return;
@@ -4186,8 +4244,8 @@ public static partial class DesktopIcons
         if (notifyMessage != 0 && notifyMessage != 1) return;
         // uTimeout and uVersion share storage. Only NIM_SETVERSION carries a
         // callback version; NIM_ADD starts a fresh legacy registration.
-        if (notifyMessage == 0) TrayHostResetVersion(owner, uid, Guid.Empty);
-        TrayHostUpsert(owner, uid, Guid.Empty, flags, callback, icon, tip, 0);
+        if (notifyMessage == 0) TrayHostResetVersion(owner, uid, guid);
+        TrayHostUpsert(owner, uid, guid, flags, callback, icon, tip, 0);
     }
 
     private static void TrayHostParseLegacy(byte[] buffer, int size)
@@ -4239,10 +4297,15 @@ public static partial class DesktopIcons
         TrayHostUpsert(owner, uid, guid, flags, callback, icon, tip, 0);
     }
 
+    private static bool TrayHostMatches(TrayHostEntry item, IntPtr owner, uint uid, Guid guid)
+    {
+        return guid != Guid.Empty ? item.Guid == guid : item.Guid == Guid.Empty && item.Hwnd == owner && item.Uid == uid;
+    }
+
     private static void TrayHostResetVersion(IntPtr owner, uint uid, Guid guid)
     {
         lock (trayHostLock) foreach (TrayHostEntry item in trayHostEntries)
-            if (item.Hwnd == owner && item.Uid == uid && item.Guid == guid) item.Version = 0;
+            if (TrayHostMatches(item, owner, uid, guid)) item.Version = 0;
     }
 
     private static void TrayHostReleaseIcon(TrayHostEntry item)
@@ -4266,12 +4329,21 @@ public static partial class DesktopIcons
         }
         lock (trayHostLock)
         {
+            // Previous builds did not decode GUIDs and saved these icons as
+            // HWND/uID entries. Retire only restored aliases; fresh numeric
+            // registrations and separate application accounts remain intact.
+            if (guid != Guid.Empty) for (int i = trayHostEntries.Count - 1; i >= 0; --i) {
+                var old = trayHostEntries[i];
+                if (old.Restored && old.Guid == Guid.Empty && old.Hwnd == owner && old.Uid == uid) {
+                    TrayHostReleaseIcon(old); trayHostEntries.RemoveAt(i);
+                }
+            }
             TrayHostEntry entry = null;
             foreach (TrayHostEntry item in trayHostEntries)
             {
-                if (item.Hwnd == owner && item.Uid == uid && item.Guid == guid) {
+                if (TrayHostMatches(item, owner, uid, guid)) {
                     uint currentPid;GetWindowThreadProcessId(owner, out currentPid);
-                    if (currentPid == item.OwnerPid && ((flags & 1) == 0 || TrayHostOwnerAlive(item))) entry = item;
+                    if (item.Hwnd == owner && currentPid == item.OwnerPid && TrayHostOwnerAlive(item)) entry = item;
                     else { TrayHostReleaseIcon(item); trayHostEntries.Remove(item); }
                     break;
                 }
@@ -4293,7 +4365,7 @@ public static partial class DesktopIcons
             if (entry.OwnerPid == 0) TrayHostIdentify(entry);
             // MODIFY fields without their NIF_* flag are undefined. Icon blink
             // packets must never replace a working callback with stale memory.
-            if ((flags & 1) != 0) entry.Callback = callback;
+            if ((flags & 1) != 0) { entry.Callback = callback; entry.Restored = false; }
             if (version != 0) entry.Version = version;
             if ((flags & 4) != 0) entry.Tip = tip ?? "";
             NotificationObserveTray(entry, flags, icon);
@@ -4615,6 +4687,11 @@ public static partial class DesktopIcons
 
     private static string TrayHostClick(string target, string button, bool dry)
     {
+        return TrayHostClickAt(target, button, dry, null);
+    }
+
+    private static string TrayHostClickAt(string target, string button, bool dry, NATIVE_POINT? clickPoint, NATIVE_RECT? bounds = null)
+    {
         var watch = Stopwatch.StartNew();
         if (string.IsNullOrEmpty(button)) button = "left";
         button = button.ToLowerInvariant();
@@ -4655,13 +4732,15 @@ public static partial class DesktopIcons
             return "{\"ok\":true,\"how\":\"WOULD_CLICK\",\"dry\":true,\"button\":\"" + button + "\",\"i\":" + hitIndex +
                    ",\"n\":\"" + JsonEscape(label) + "\",\"t\":\"" + JsonEscape(hit.Tip != null ? hit.Tip : "") + "\",\"ms\":" + watch.ElapsedMilliseconds + "}";
         }
+        if (bounds.HasValue) lock (trayHostLock) { hit.PanelBounds = bounds.Value; hit.BoundsTimestamp = Stopwatch.GetTimestamp(); }
         trayHostPostOk = 0;
         trayHostPostFail = 0;
 
         NATIVE_POINT cursor;
         int x = 0;
         int y = 0;
-        if (GetCursorPos(out cursor)) { x = cursor.X; y = cursor.Y; }
+        if (clickPoint.HasValue) { x = clickPoint.Value.X; y = clickPoint.Value.Y; }
+        else if (GetCursorPos(out cursor)) { x = cursor.X; y = cursor.Y; }
         uint pid;
         GetWindowThreadProcessId(hit.Hwnd, out pid);
         IntPtr cursorPoint = new IntPtr(((y & 0xFFFF) << 16) | (x & 0xFFFF));
@@ -4681,6 +4760,10 @@ public static partial class DesktopIcons
         bool sendDown = evMode != "up";
         bool sendUp = evMode != "down";
         if (v4 && button == "right") PostIconEvent(hit, ThWmContextMenu, cursorPoint);
+        else if (button == "double") {
+            PostIconEvent(hit, 0x203 /*WM_LBUTTONDBLCLK*/, cursorPoint);
+            PostIconEvent(hit, v4 ? ThNinSelect : ThWmLButtonUp, cursorPoint);
+        }
         else if (button == "open") {
             PostIconEvent(hit, ThWmLButtonDown, cursorPoint);
             PostIconEvent(hit, v4 ? ThNinSelect : ThWmLButtonUp, cursorPoint);
@@ -4760,6 +4843,9 @@ public static partial class DesktopIcons
             string target = args.Length > 2 ? args[2] : "";
             string button = "left";
             string exe = "";
+            NATIVE_RECT? bounds = null;
+            int clickX = 0, clickY = 0;
+            bool hasX = false, hasY = false;
             bool dry = false;
             trayHostForceV4 = false;
             trayHostRightUp = true;
@@ -4767,11 +4853,14 @@ public static partial class DesktopIcons
             {
                 if (args[i].StartsWith("--button=")) button = args[i].Substring(9);
                 else if (args[i].StartsWith("--exe=")) exe = args[i].Substring(6);
+                else if (args[i].StartsWith("--bounds=")) bounds = ParseTrayBounds(args[i].Substring(9));
+                else if (args[i].StartsWith("--x=")) hasX = int.TryParse(args[i].Substring(4), out clickX);
+                else if (args[i].StartsWith("--y=")) hasY = int.TryParse(args[i].Substring(4), out clickY);
                 else if (args[i] == "--dry") dry = true;
                 else if (args[i] == "--forcev4") trayHostForceV4 = true;
                 else if (args[i] == "--rmode=context") trayHostRightUp = false;
             }
-            try { return TrayHostClickCurrent(target, exe, button, dry); }
+            try { return TrayHostClickCurrentAt(target, exe, button, dry, hasX && hasY ? (NATIVE_POINT?)new NATIVE_POINT { X = clickX, Y = clickY } : null, bounds); }
             finally { trayHostForceV4 = false; trayHostRightUp = true; }
         }
         return "{\"ok\":false,\"error\":\"BADMODE\"}";

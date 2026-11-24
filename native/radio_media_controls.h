@@ -16,7 +16,20 @@ inline Json bluetoothState(bool devices=false){
     using namespace winrt::Windows::Devices;Json j=Json::Object{};j["available"]=false;j["on"]=false;j["devices"]=Json::Array{};
     try{auto radios=controlAwait(Radios::Radio::GetRadiosAsync());for(auto radio:radios)if(radio.Kind()==Radios::RadioKind::Bluetooth){j["available"]=true;auto state=radio.State();j["on"]=state==Radios::RadioState::On;j["controllable"]=state!=Radios::RadioState::Disabled&&state!=Radios::RadioState::Unknown;j["name"]=utf8(std::wstring(radio.Name()));}
         if(devices&&j["available"].boolean()&&j["on"].boolean()){
-            auto list=controlAwait(Enumeration::DeviceInformation::FindAllAsync(Bluetooth::BluetoothDevice::GetDeviceSelectorFromPairingState(true)));int count=0;for(auto d:list){if(++count>64)break;Json row=Json::Object{};row["name"]=utf8(std::wstring(d.Name()));row["paired"]=d.Pairing().IsPaired();row["enabled"]=d.IsEnabled();j["devices"].items().push_back(std::move(row));}
+            auto properties=winrt::single_threaded_vector<winrt::hstring>({L"System.Devices.Aep.IsConnected",L"System.Devices.ContainerId"});
+            std::set<std::wstring> seen;
+            for(auto selector:{Bluetooth::BluetoothDevice::GetDeviceSelectorFromPairingState(true),Bluetooth::BluetoothLEDevice::GetDeviceSelectorFromPairingState(true)}){
+                auto list=controlAwait(Enumeration::DeviceInformation::FindAllAsync(selector,properties,Enumeration::DeviceInformationKind::AssociationEndpoint),2500);
+                for(auto d:list){
+                    if(j["devices"].items().size()>=64)break;
+                    auto props=d.Properties();auto name=std::wstring(d.Name());if(name.empty())continue;
+                    auto id=std::wstring(d.Id());if(auto container=props.TryLookup(L"System.Devices.ContainerId")){auto guid=winrt::unbox_value_or<winrt::guid>(container,{});if(guid!=winrt::guid{})id=winrt::to_hstring(guid).c_str();}
+                    bool connected=winrt::unbox_value_or<bool>(props.TryLookup(L"System.Devices.Aep.IsConnected"),false);
+                    if(!seen.insert(id).second){if(connected)for(auto& row:j["devices"].items())if(row["id"].str()==utf8(id))row["connected"]=true;continue;}
+                    Json row=Json::Object{};row["id"]=utf8(id);row["name"]=utf8(name);row["paired"]=d.Pairing().IsPaired();row["connected"]=connected;j["devices"].items().push_back(std::move(row));
+                }
+            }
+            std::stable_sort(j["devices"].items().begin(),j["devices"].items().end(),[](const Json& a,const Json& b){return a["connected"].boolean()>b["connected"].boolean();});
         }if(!j["available"].boolean())j["error"]="未找到可用蓝牙适配器";
     }catch(...){j["error"]="Windows 未提供蓝牙状态，可在系统设备设置中查看";}return j;
 }

@@ -21,6 +21,7 @@
     }
     bool prepareOpening(HWND h){
         if(openingMask.masked)return openingMask.target==h;
+        if(!supportsOpeningMask(h))return false;
         auto&a=openingMask;a=Animation{};a.target=h;GetWindowThreadProcessId(h,&a.targetPid);
         DwmGetWindowAttribute(h,DWMWA_TRANSITIONS_FORCEDISABLED,&a.oldTransition,sizeof(BOOL));
         if(!maskOpening(a)){a=Animation{};return false;}

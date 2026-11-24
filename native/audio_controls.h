@@ -4,6 +4,7 @@
 #include <endpointvolume.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <audioclient.h>
+#include <audiopolicy.h>
 
 // Windows has no public desktop setter for the default render endpoint.
 // Isolate the system policy interface and verify/rollback the two render roles.
@@ -38,6 +39,13 @@ inline Json audioState(){
         }}if(!j["available"].boolean())j["error"]="没有可用的声音输出设备";return j;
 }
 inline bool audioSetVolume(int value,const std::wstring&id={}){auto v=audioVolume(id);return v&&SUCCEEDED(v->SetMasterVolumeLevelScalar(std::clamp(value,0,100)/100.f,nullptr));}
+inline bool audioSetSystemVolume(int value){
+    // The home slider controls the current playback device, including after hot-plug.
+    auto endpoint=audioVolume();
+    if(!endpoint||FAILED(endpoint->SetMasterVolumeLevelScalar(std::clamp(value,0,100)/100.f,nullptr)))return false;
+    BOOL muted=FALSE;
+    return value<=0||(SUCCEEDED(endpoint->GetMute(&muted))&&(!muted||SUCCEEDED(endpoint->SetMute(FALSE,nullptr))));
+}
 inline bool audioSetMute(bool mute,const std::wstring&id={}){auto v=audioVolume(id);return v&&SUCCEEDED(v->SetMute(mute,nullptr));}
 inline bool audioSelect(const std::wstring&id){
     if(id.empty())return false;auto e=audioEnumerator();ComPtr<IMMDevice>d;DWORD state=0;if(!e||FAILED(e->GetDevice(id.c_str(),&d))||FAILED(d->GetState(&state))||state!=DEVICE_STATE_ACTIVE)return false;
@@ -46,4 +54,45 @@ inline bool audioSelect(const std::wstring&id){
     bool ok=SUCCEEDED(policy->SetDefaultEndpoint(id.c_str(),eConsole))&&SUCCEEDED(policy->SetDefaultEndpoint(id.c_str(),eMultimedia));
     ok=ok&&audioId(defaultAudio(e.Get()).Get())==id&&audioId(defaultAudio(e.Get(),eConsole).Get())==id;
     if(!ok){if(!oldConsole.empty())policy->SetDefaultEndpoint(oldConsole.c_str(),eConsole);if(!oldMedia.empty())policy->SetDefaultEndpoint(oldMedia.c_str(),eMultimedia);}return ok;
+}
+
+inline Json audioMixer(const Json* target=nullptr,int value=0,bool mute=false,bool* applied=nullptr){
+    Json rows=Json::Array{};auto devices=audioEnumerator();auto endpoint=defaultAudio(devices.Get());
+    auto endpointId=utf8(audioId(endpoint.Get()));ComPtr<IAudioSessionManager2> manager;
+    ComPtr<IAudioSessionEnumerator> sessions;int count=0;
+    if(!endpoint||(target&&(*target)["endpoint"].str()!=endpointId)||
+       FAILED(endpoint->Activate(__uuidof(IAudioSessionManager2),CLSCTX_ALL,nullptr,(void**)manager.GetAddressOf()))||
+       FAILED(manager->GetSessionEnumerator(&sessions))||FAILED(sessions->GetCount(&count)))return rows;
+    std::map<std::string,size_t> groups;bool matched=false,success=true;
+    for(int i=0;i<count;++i){
+        ComPtr<IAudioSessionControl> base;ComPtr<IAudioSessionControl2> session;ComPtr<ISimpleAudioVolume> volume;
+        AudioSessionState state;
+        if(FAILED(sessions->GetSession(i,&base))||FAILED(base.As(&session))||FAILED(base.As(&volume))||
+           FAILED(base->GetState(&state))||state==AudioSessionStateExpired)continue;
+        DWORD pid=0;session->GetProcessId(&pid);std::wstring name,key;
+        if(session->IsSystemSoundsSession()==S_OK){key=L"system-sounds";name=L"系统声音";}
+        else{
+            wchar_t path[32768];DWORD length=ARRAYSIZE(path);HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+            if(process){if(QueryFullProcessImageNameW(process,0,path,&length)){key=lower(path);name=fs::path(path).stem().wstring();}CloseHandle(process);}
+            if(key.empty()){LPWSTR instance=nullptr;if(FAILED(session->GetSessionInstanceIdentifier(&instance))||!instance)continue;key=instance;CoTaskMemFree(instance);name=L"音频会话 "+std::to_wstring(pid);}
+        }
+        auto id=utf8(key);
+        if(target){
+            if(id!=(*target)["id"].str())continue;
+            matched=true;HRESULT hr=mute?volume->SetMute(value!=0,nullptr):volume->SetMasterVolume(std::clamp(value,0,100)/100.f,nullptr);
+            if(!mute&&value>0&&SUCCEEDED(hr))hr=volume->SetMute(FALSE,nullptr);
+            success=success&&SUCCEEDED(hr);continue;
+        }
+        float level=0;BOOL muted=FALSE;if(FAILED(volume->GetMasterVolume(&level))||FAILED(volume->GetMute(&muted)))continue;
+        auto it=groups.find(id);
+        if(it==groups.end()){
+            Json row=Json::Object{};row["id"]=id;row["endpoint"]=endpointId;row["name"]=utf8(name);
+            row["level"]=(int)std::lround(level*100);row["muted"]=muted!=FALSE;
+            groups[id]=rows.items().size();rows.items().push_back(std::move(row));
+        }else{
+            auto& row=rows.items()[it->second];row["level"]=std::max((int)row["level"].num(),(int)std::lround(level*100));row["muted"]=row["muted"].boolean()&&muted;
+        }
+    }
+    if(applied)*applied=matched&&success;
+    return rows;
 }
