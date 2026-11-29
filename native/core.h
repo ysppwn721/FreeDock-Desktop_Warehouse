@@ -22,6 +22,21 @@ using Microsoft::WRL::ComPtr;
 namespace fs=std::filesystem;
 inline std::wstring wide(const std::string&s){if(s.empty())return {};int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),(int)s.size(),nullptr,0);if(!n)throw std::runtime_error("Invalid UTF-8");std::wstring r(n,0);MultiByteToWideChar(CP_UTF8,0,s.data(),(int)s.size(),&r[0],n);return r;}
 inline std::string utf8(const std::wstring&s){if(s.empty())return {};int n=WideCharToMultiByte(CP_UTF8,0,s.data(),(int)s.size(),nullptr,0,nullptr,nullptr);std::string r(n,0);WideCharToMultiByte(CP_UTF8,0,s.data(),(int)s.size(),&r[0],n,nullptr,nullptr);return r;}
+inline std::wstring winShunSearchUri(const std::wstring&query){
+    constexpr char hex[]="0123456789ABCDEF";std::string encoded;
+    for(unsigned char c:utf8(query)){
+        bool unreserved=(c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='.'||c=='_'||c=='~';
+        if(unreserved)encoded+=(char)c;
+        else{encoded+='%';encoded+=hex[c>>4];encoded+=hex[c&15];}
+    }
+    return wide("winshun://search?q="+encoded);
+}
+inline bool winShunUriInstalled(){
+    HKEY key=nullptr;if(RegOpenKeyExW(HKEY_CLASSES_ROOT,L"winshun\\shell\\open\\command",0,KEY_READ,&key)!=ERROR_SUCCESS)return false;
+    wchar_t command[32768]={};DWORD size=sizeof(command),type=0;
+    LONG result=RegQueryValueExW(key,nullptr,nullptr,&type,(BYTE*)command,&size);RegCloseKey(key);
+    return result==ERROR_SUCCESS&&(type==REG_SZ||type==REG_EXPAND_SZ)&&command[0]!=0;
+}
 inline std::wstring lower(std::wstring s){std::transform(s.begin(),s.end(),s.begin(),towlower);return s;}
 inline std::wstring pathKey(const fs::path&p){auto s=lower(p.wstring());if(s.rfind(L"shell:",0)==0)return s;return lower(fs::absolute(p).lexically_normal().wstring());}
 inline std::wstring quote(const std::wstring&s){std::wstring o=L"\"";unsigned sl=0;for(wchar_t c:s){if(c=='\\'){++sl;continue;}if(c=='"')o.append(sl*2+1,L'\\');else o.append(sl,L'\\');sl=0;o+=c;}o.append(sl*2,L'\\');return o+L'"';}

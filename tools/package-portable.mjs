@@ -15,6 +15,7 @@ for (const exe of ['DesktopVault.exe', 'DesktopIcons.exe']) {
 fs.rmSync(target, { recursive: true, force: true });
 fs.mkdirSync(path.join(target, 'app/bin'), { recursive: true });
 for (const exe of ['DesktopVault.exe', 'DesktopIcons.exe']) fs.copyFileSync(path.join(root, 'app/bin', exe), path.join(target, 'app/bin', exe));
+fs.writeFileSync(path.join(target, 'app/version.txt'), `${pkg.version}\n`, 'utf8');
 for (const file of ['启动.vbs', '紧急恢复桌面图标.cmd', '使用说明.md', 'README.md', 'README.en.md', 'LICENSE']) {
   if (fs.existsSync(path.join(root, file))) fs.copyFileSync(path.join(root, file), path.join(target, file));
 }

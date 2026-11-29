@@ -85,7 +85,11 @@ class NativeShellRegression : Form {
             observe=false;var bars=Bars();ShowWindowAsync(bars[0],8);Check(Wait(()=>!AnyBar(),4000),"guard hides a resurfaced real taskbar despite same-name host");VerifyClosed();
             // Change only this test instance's in-memory setting, never settings.json.
             Inspect(23);Check(Wait(()=>AnyBar(),8000),"optional coexistence mode restores system taskbar");Pump(500);
-            Open();Inspect(22);Check(Wait(()=>Phase()=="idle",8000),"coexistence tray closes normally");Pump(800);Check(AnyBar(),"closing tray preserves taskbar when replacement is disabled");
+            System.Drawing.Rectangle coexistWork=Screen.FromHandle(Handle).WorkingArea;Rect coexistFrame;GetWindowRect(Handle,out coexistFrame);
+            Open();Check(Screen.FromHandle(Handle).WorkingArea==coexistWork,"opening the tray in coexistence mode preserves the Windows work area");
+            Inspect(22);Check(Wait(()=>Phase()=="idle",8000),"coexistence tray closes normally");Pump(800);Check(AnyBar(),"closing tray preserves taskbar when replacement is disabled");
+            Rect afterCoexistFrame;GetWindowRect(Handle,out afterCoexistFrame);
+            Check(Screen.FromHandle(Handle).WorkingArea==coexistWork&&afterCoexistFrame.L==coexistFrame.L&&afterCoexistFrame.T==coexistFrame.T&&afterCoexistFrame.R==coexistFrame.R&&afterCoexistFrame.B==coexistFrame.B,"coexistence tray leaves the maximized window in place");
             Inspect(24);Check(Wait(()=>!AnyBar(),8000),"returning to replacement mode hides taskbar");
             Open();PostMessage(dock,0x10,IntPtr.Zero,IntPtr.Zero);Check(Wait(()=>app.HasExited,12000),"shutdown completes while native tray is open");Check(Flyout()==IntPtr.Zero&&!File.Exists(Path.Combine(root,"data","tmp","native-tray-state.txt")),"shutdown removes Shell session and flyout");
             File.WriteAllText(Path.Combine(output,"results.json"),json.Serialize(new{passed=passed,failed=0,samples=samples,overlaps=overlaps,workChanges=workChanges,frameChanges=frameChanges}));

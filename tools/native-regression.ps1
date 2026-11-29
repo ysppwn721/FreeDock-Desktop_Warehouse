@@ -1,4 +1,4 @@
-﻿param([switch]$SkipBuild, [string]$NativeExe = 'app\bin\DesktopVault.exe', [string]$HelperExe='')
+﻿param([switch]$SkipBuild, [string]$NativeExe = 'app\bin\DesktopVault.exe', [string]$HelperExe='', [switch]$PreviewOnly, [switch]$SequenceOnly)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
@@ -14,12 +14,17 @@ try {
   $fixtureExe = Join-Path $root 'data\tmp\NativeOpening.exe'
   & $compiler /nologo /target:winexe /out:$fixtureExe /r:System.Windows.Forms.dll /r:System.Drawing.dll tools\fixtures\NativeOpening.cs
   if ($LASTEXITCODE) { throw 'Opening fixture build failed' }
+  & $compiler /nologo /target:winexe /define:PRINTABLE /out:data\tmp\NativeOpeningPrintable.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll tools\fixtures\NativeOpening.cs
+  if ($LASTEXITCODE) { throw 'Printable opening fixture build failed' }
   & $compiler /nologo /target:winexe /out:data\tmp\NativeLaunchWrapper.exe tools\fixtures\NativeLaunchWrapper.cs
   if ($LASTEXITCODE) { throw 'Launch wrapper fixture build failed' }
   $nativePath = Join-Path $root $NativeExe
   $unit = Start-Process -FilePath $nativePath -ArgumentList '--self-test' -WindowStyle Hidden -Wait -PassThru
   if ($unit.ExitCode) { throw 'Native core tests failed' }
-  $integration = Start-Process -FilePath $testExe -ArgumentList ('"{0}" "{1}"' -f $root,$nativePath) -WindowStyle Hidden -Wait -PassThru
+  $integrationArgs = '"{0}" "{1}"' -f $root,$nativePath
+  if ($PreviewOnly) { $integrationArgs += ' --preview-only' }
+  if ($SequenceOnly) { $integrationArgs += ' --sequence-only' }
+  $integration = Start-Process -FilePath $testExe -ArgumentList $integrationArgs -WindowStyle Hidden -Wait -PassThru
   Get-Content data\tmp\native-regression\checks.txt
   if ($integration.ExitCode) { throw (Get-Content data\tmp\native-regression\error.txt -Raw) }
   Get-Content data\tmp\native-test-results.json

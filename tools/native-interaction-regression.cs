@@ -16,6 +16,7 @@ class NativeInteractionRegression {
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr p);
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
     [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="SendMessageW")] static extern IntPtr Text(IntPtr h,uint m,IntPtr w,string s);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h,int n);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
@@ -29,7 +30,19 @@ class NativeInteractionRegression {
     [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint dx,uint dy,uint data,UIntPtr extraInfo);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr h);
-    class CompositorFixture:Form {protected override CreateParams CreateParams {get {var p=base.CreateParams;p.ExStyle|=0x00200000;return p;}}}
+    class CompositorFixture:Form {
+        protected override CreateParams CreateParams {get {var p=base.CreateParams;p.ExStyle|=0x00200000;return p;}}
+        bool minimized;
+        public int Restores {get; private set;}
+        protected override void WndProc(ref Message msg){
+            if(msg.Msg==0x0005){
+                bool nowMinimized=msg.WParam.ToInt32()==1;
+                if(minimized&&!nowMinimized)++Restores;
+                minimized=nowMinimized;
+            }
+            base.WndProc(ref msg);
+        }
+    }
     static IntPtr dock;static string root,dir;static int passed;static JavaScriptSerializer json=new JavaScriptSerializer();
     static void Pump(int ms){var sw=Stopwatch.StartNew();while(sw.ElapsedMilliseconds<ms){Application.DoEvents();Thread.Sleep(5);}}
     static bool Wait(Func<bool> fn,int ms=5000){var sw=Stopwatch.StartNew();while(sw.ElapsedMilliseconds<ms){if(fn())return true;Pump(30);}return fn();}
@@ -63,7 +76,7 @@ class NativeInteractionRegression {
             Check(Wait(()=>{try{var s=json.Deserialize<Dictionary<string,object>>(File.ReadAllText(Path.Combine(root,"data/tmp/native-safe-state.json")));if(N(s,"pid")!=app.Id||!(bool)s["initialized"])return false;dock=new IntPtr(N(s,"dock"));return true;}catch{return false;}},15000),"safe instance starts");
             Mode(true);var state=State();
             Check((bool)state["remoteCompatibility"]&&(bool)state["dockVisible"],"remote mode keeps Dock visible away from the bottom edge");
-            Check(!(bool)state["capturePending"]&&!(bool)state["openingMasked"],"remote mode leaves no masked window or queued capture");
+            Check(!(bool)state["capturePending"]&&!(bool)state["animationActive"],"remote mode leaves the display ready for direct activation");
             Rect dr;GetWindowRect(dock,out dr);var desktop=new Point{X=dr.L+(int)N(state,"desktopHitX"),Y=dr.T+(int)N(state,"desktopHitY")};
             Check(WindowFromPoint(desktop)==dock,"show-desktop button receives pointer input");
             long animations=N(state,"animations");ShowWindow(fixture.Handle,6);PostMessage(dock,0x8004,new IntPtr(2),fixture.Handle);
@@ -107,13 +120,40 @@ class NativeInteractionRegression {
             SendMessage(dock,0x8029,new IntPtr(2),IntPtr.Zero);Pump(160);
             Check(IsIconic(fixture.Handle)&&(string)State()["desktopMethod"]=="async-minimize","repeated show-desktop never restores hidden windows");
             Mode(false);Check(!(bool)State()["remoteCompatibility"],"leaving remote mode restores normal behavior");
-            fixture.Dispose();fixture=new CompositorFixture{Text="Vault shell fixture compositor safety",Width=720,Height=430};fixture.Show();ShowWindow(fixture.Handle,6);Inspect(18);long before=N(State(),"openingAnimations");
-            PostMessage(dock,0x8004,new IntPtr(2),fixture.Handle);Check(Wait(()=>!IsIconic(fixture.Handle)),"unsupported compositor window restores without an opening mask");Pump(650);
-            state=State();Check(N(state,"openingAnimations")==before&&!(bool)state["openingMasked"]&&(GetWindowLong(fixture.Handle,-20)&0x80000)==0,"compositor app never receives a foreign layered style");
-            Check(!File.Exists(Path.Combine(root,"data/tmp/native-opening-"+app.Id+".json")),"fallback leaves no stale opening recovery record");
+            fixture.Dispose();
+            var compositor=new CompositorFixture{Text="Vault shell fixture compositor safety",Width=720,Height=430};
+            fixture=compositor;fixture.Show();ShowWindow(fixture.Handle,6);
+            Check(Wait(()=>IsIconic(fixture.Handle)&&!(bool)State()["animationActive"]),"compositor is minimized before requesting the restore");
+            Inspect(18);
+            long before=N(State(),"animations");
+            int restoresBefore=compositor.Restores;
+            PostMessage(dock,0x8004,new IntPtr(2),fixture.Handle);
+            bool synthetic=false;
+            Check(Wait(()=>{
+                state=State();synthetic|=(bool)state["animationOutline"];
+                return !(bool)state["animationActive"]&&!IsIconic(fixture.Handle)&&
+                       IsWindowVisible(fixture.Handle)&&compositor.Restores==restoresBefore+1;
+            }),"a window with no redirected bitmap becomes visible exactly once after an uncached restore");
+            Check(!synthetic&&N(State(),"animations")<=before+1,"uncached compositor restore never substitutes a contour or replays the transition");
+            Check((GetWindowLong(fixture.Handle,-20)&0x00280000)==0x00200000,"compositor retains its original redirection and layered styles");
+            using(var other=new Form{Text="Vault shell fixture foreground switch",Width=400,Height=250}){
+                other.Show();other.Activate();SetForegroundWindow(other.Handle);
+                long animationsBeforeFocus=N(State(),"animations");
+                SendMessage(dock,0x8004,new IntPtr(2),fixture.Handle);Pump(700);
+                Check(IsWindowVisible(fixture.Handle)&&!IsIconic(fixture.Handle)&&compositor.Restores==restoresBefore+1&&
+                      N(State(),"animations")==animationsBeforeFocus,"activating an already visible window does not replay its restore");
+            }
             Check(File.ReadAllText(Path.Combine(root,"data/settings.json"))==settings,"regression preserves real settings");
             Inspect(9);Check(app.WaitForExit(10000),"safe application shuts down cleanly");File.WriteAllText(Path.Combine(dir,"results.json"),json.Serialize(new{passed=passed,failed=0}));return 0;
         }catch(Exception e){File.WriteAllText(Path.Combine(dir,"error.txt"),e.ToString());return 1;}
-        finally{if(fixture!=null)fixture.Dispose();if(app!=null&&!app.HasExited){Inspect(9);app.WaitForExit(10000);}SetCursorPos(cursor.X,cursor.Y);if(fg!=IntPtr.Zero)SetForegroundWindow(fg);}
+        finally{
+            if(fixture!=null)fixture.Dispose();
+            if(app!=null&&!app.HasExited){
+                uint owner;GetWindowThreadProcessId(dock,out owner);
+                if(owner==app.Id)PostMessage(dock,0x8028,new IntPtr(9),IntPtr.Zero);
+                if(!app.WaitForExit(5000)){app.Kill();app.WaitForExit(1500);}
+            }
+            SetCursorPos(cursor.X,cursor.Y);if(fg!=IntPtr.Zero)SetForegroundWindow(fg);
+        }
     }
 }

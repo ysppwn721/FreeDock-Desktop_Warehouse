@@ -3400,7 +3400,7 @@ public static partial class DesktopIcons
             // Keep ABS_AUTOHIDE. Removing it reserves the bottom work area and
             // briefly resizes maximized windows even if SPI_SETWORKAREA follows.
             Phase("appbar", ph);
-            EnsureFullWorkArea();             // 工作区保持全屏，避免 Dock / 已最大化窗口跳位
+            if (!keepTaskbar) EnsureFullWorkArea(); // Dock 模式不让临时任务栏显示改变最大化窗口的位置
             Phase("wa1", ph);
             // 用异步版：同步 ShowWindow 在 explorer 重建托盘区时实测会阻塞近 1 秒
             ShowWindowAsync(tray, SwShowNa);
@@ -3429,7 +3429,7 @@ public static partial class DesktopIcons
                 if (GetWindowRect(tray, out edge))
                     SetCursorPos((edge.Left + edge.Right) / 2, GetSystemMetrics(1) - 1);
             }
-            EnsureFullWorkArea();             // explorer 有时会把 AppBar 预留还回来，再压一次
+            if (!keepTaskbar) EnsureFullWorkArea(); // 共存模式保留 Windows 自己的工作区
             Phase("wa2", ph);
 
             // explorer 偶尔对第一次 SW_SHOWNA 不响应（弹层/开始菜单的动画还没结束），补几次
@@ -3877,7 +3877,7 @@ public static partial class DesktopIcons
         public string Icon48;
         public string Icon32;
         public string NotificationExe;
-        public IconAttention AttentionIcon;
+        public bool HasUnreadTip;
         public uint OwnerPid;
         public long OwnerStarted;
         public string OwnerClass;
@@ -4368,7 +4368,7 @@ public static partial class DesktopIcons
             if ((flags & 1) != 0) { entry.Callback = callback; entry.Restored = false; }
             if (version != 0) entry.Version = version;
             if ((flags & 4) != 0) entry.Tip = tip ?? "";
-            NotificationObserveTray(entry, flags, icon);
+            NotificationObserveTray(entry, flags);
             if (iconCopy != IntPtr.Zero)
             {
                 IntPtr previous = entry.Icon;

@@ -24,10 +24,23 @@
     Notice readNotice(const Json&raw){
         Notice n;n.badgeSeen=raw["badgeSeen"].boolean();n.unreadCount=(int)raw["unreadCount"].num(-1);if(n.unreadCount<0||n.unreadCount>1000000)n.unreadCount=-1;n.seq=(uint64_t)raw["seq"].num();n.at=notificationTime(raw["at"]);n.app=wide(raw["app"].str("应用"));n.title=wide(raw["title"].str());n.body=wide(raw["body"].str());n.exe=wide(raw["exe"].str());n.key=wide(raw["key"].str());n.source=wide(raw["source"].str());n.owner=(HWND)(intptr_t)raw["hwnd"].num();n.pid=(DWORD)raw["pid"].num();return n;
     }
-    bool attentionNotice(const Notice&n){return n.source==L"shell-attention"||n.source==L"tray-attention"||n.source==L"popup-attention";}
+    bool unconfirmedLegacyNotice(const Notice& n) {
+        return n.unreadCount<=0 && (n.source==L"shell-attention" || n.source==L"popup-attention" || n.source==L"tray-attention");
+    }
+    bool attentionNotice(const Notice& n) {
+        return n.source==L"unread-tooltip" || n.source==L"tray-attention" || n.source==L"shell-attention" || n.source==L"popup-attention";
+    }
     void loadNotifications(){
-        if(safe)return;try{auto saved=Json::parse(readFile(data/L"notifications.json"));for(auto&raw:saved.items()){auto n=readNotice(raw);if(n.at&&(!n.title.empty()||!n.body.empty()))notices.push_back(std::move(n));}if(notices.size()>30)notices.erase(notices.begin(),notices.begin()+(notices.size()-30));}catch(...){}
-        for(auto&n:notices)notificationCursor=std::max(notificationCursor,n.at);
+        if(safe)return;
+        try{
+            auto saved=Json::parse(readFile(data/L"notifications.json"));
+            for(auto&raw:saved.items()){
+                auto n=readNotice(raw);
+                notificationCursor=std::max(notificationCursor,n.at);
+                if(n.at && !unconfirmedLegacyNotice(n) && (!n.title.empty() || !n.body.empty()))notices.push_back(std::move(n));
+            }
+            if(notices.size()>30)notices.erase(notices.begin(),notices.end()-30);
+        }catch(...){}
     }
     void saveNotifications(){
         if(safe)return;Json saved=Json::Array{};for(auto&n:notices){Json x=Json::Object{};x["badgeSeen"]=n.badgeSeen;x["unreadCount"]=n.unreadCount;x["seq"]=(long long)n.seq;x["at"]=(long long)n.at;x["app"]=utf8(n.app);x["title"]=utf8(n.title);x["body"]=utf8(n.body);x["exe"]=utf8(n.exe);x["key"]=utf8(n.key);x["source"]=utf8(n.source);x["hwnd"]=(long long)(intptr_t)n.owner;x["pid"]=(long long)n.pid;saved.items().push_back(x);}try{atomicWrite(data/L"notifications.json",saved.dump()+"\n");}catch(...){}
@@ -36,7 +49,7 @@
         bool changed=false;auto before=notificationCursor;HWND foreground=GetForegroundWindow();
         auto foregroundExe=appWindow(foreground)?std::wstring():exeOf(foreground);
         for(auto&raw:batch.items()){
-            auto n=readNotice(raw);if(n.at<=before)continue;
+            auto n=readNotice(raw);if(n.at<=before||unconfirmedLegacyNotice(n))continue;
             bool inFront=!n.exe.empty()&&!foregroundExe.empty()&&pathKey(n.exe)==pathKey(foregroundExe);
             if(inFront)for(auto&old:notices)if(!old.badgeSeen&&!old.exe.empty()&&pathKey(old.exe)==pathKey(n.exe)){old.badgeSeen=true;changed=true;}
             if(n.source==L"badge-state"){

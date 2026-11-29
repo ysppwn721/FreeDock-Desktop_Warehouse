@@ -8,7 +8,7 @@
         if(nativeTraySession()){closeNativeTray();return;}
         nativeTrayPhase=NativeTrayPhase::Opening;nativeTrayAt=now();nativeTrayMissingAt=0;
         closePopovers();hideDockForShell();dump();
-        helper(L"native-tray open",[this](std::string raw){
+        helper(flag("dockReplaceTaskbar")?L"native-tray open":L"native-tray open --keep-taskbar",[this](std::string raw){
             auto result=parseOr(raw);
             if(nativeTrayPhase!=NativeTrayPhase::Opening)return;
             log("native tray open: "+raw);
@@ -26,7 +26,7 @@
         });
     }
     void shellSessionTick(uint64_t n){
-        if((nativeTrayPhase==NativeTrayPhase::Opening||nativeTrayPhase==NativeTrayPhase::Closing)&&n-nativeTrayAt>4000){nativeTrayPhase=NativeTrayPhase::Idle;nativeTrayMissingAt=0;shellDockSuppressed=false;log("native tray request expired; dock input restored");}
+        if((nativeTrayPhase==NativeTrayPhase::Opening||nativeTrayPhase==NativeTrayPhase::Closing)&&n-nativeTrayAt>15000){nativeTrayPhase=NativeTrayPhase::Idle;nativeTrayMissingAt=0;shellDockSuppressed=false;log("native tray request expired; dock input restored");}
         if(nativeTrayPhase==NativeTrayPhase::Open){
             if(nativeTrayFlyoutVisible())nativeTrayMissingAt=0;
             else{

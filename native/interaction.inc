@@ -11,7 +11,11 @@
         bool desired=remoteFixture>=0?remoteFixture!=0:!safe&&(remoteSession()||flag("remoteCompatibility")||n<injectedInputUntil);
         if(desired==remoteMode)return;remoteMode=desired;
         log(desired?"remote compatibility enabled":"remote compatibility disabled");
-        if(desired){cancelOpening();if(animation.active)finishAnimation();invalidateCapture();genie.reset();}
+        if(desired){
+            if(animation.active&&animation.restore)animationTick();
+            if(animation.active)finishAnimation();
+            invalidateCapture();genie.reset();
+        }
         if(!safe&&initialized&&flag("hideDesktopIcons"))helper(desired?L"show":L"hide");
         for(auto*d:shellDisplays()){
             DisplayScope scope(*this,d);d->dockRegionRect={-1,-1,-1,-1};d->revealTarget=d->reveal=desired?1.f:0.f;
@@ -63,7 +67,7 @@
         return true;
     }
     void showDesktop(){
-        cancelOpening();if(animation.active)finishAnimation();hidePreview();hideOverview();closePopovers();
+        if(animation.active)finishAnimation();hidePreview();hideOverview();closePopovers();
         for(Window*w:{&panel,&stack,&options})if(w->h)ShowWindow(w->h,SW_HIDE);
         // Do not synthesize Win+D: remote clients can intercept the Windows
         // key, and a second Win+D can restore windows instead of hiding them.
@@ -80,15 +84,9 @@
         if(!controlWindow.h||!IsWindowVisible(controlWindow.h))controls();
         controlView("weather");
     }
-    // Adding WS_EX_LAYERED to a DirectComposition, Chromium, Qt or WinUI
-    // window can permanently invalidate its swap chain. Only known GDI
-    // window classes support this legacy opening technique reliably.
-    bool supportsOpeningMask(HWND h)const{
-        if(remoteMode||GetWindowLongPtrW(h,GWL_EXSTYLE)&WS_EX_NOREDIRECTIONBITMAP)return false;
-        wchar_t name[128]={};GetClassNameW(h,name,128);std::wstring cls=name;
-        return cls.rfind(L"WindowsForms10.",0)==0||cls==L"Notepad";
-    }
     void dumpInteraction(Json&j){
+        j["warehouseHitX"]=(int)((screen().dockPanelHit.left+screen().dockPanelHit.right)/2*screen().dock.scale);
+        j["warehouseHitY"]=(int)((screen().dockPanelHit.top+screen().dockPanelHit.bottom)/2*screen().dock.scale);
         j["remoteCompatibility"]=remoteMode;j["desktopRequests"]=(long long)desktopRequests;j["desktopMethod"]=desktopMethod;
         j["desktopHitX"]=(int)((screen().dockDesktopHit.left+screen().dockDesktopHit.right)/2*screen().dock.scale);
         j["desktopHitY"]=(int)((screen().dockDesktopHit.top+screen().dockDesktopHit.bottom)/2*screen().dock.scale);

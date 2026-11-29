@@ -4,29 +4,20 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Automation;
 
 public static partial class DesktopIcons
 {
-    [DllImport("user32.dll")] private static extern bool RegisterShellHookWindow(IntPtr hwnd);
-    [DllImport("user32.dll")] private static extern bool DeregisterShellHookWindow(IntPtr hwnd);
     private static IntPtr notificationHwnd, notificationShowHook;
     private static Thread notificationThread;
     private static ThWndProcDelegate notificationProc;
     private static WindowEventCallback notificationEvent;
-    private static uint notificationShellMessage;
-    private static bool notificationShellRegistered;
     private static int notificationPopupBusy;
     private static long notificationSignals, notificationPopups;
     private static string notificationPopupError = "";
     private sealed class AttentionState { public long Seen; }
-    private sealed class IconAttention
-    {
-        public ulong Last, Previous;
-        public long Changed;
-        public int Alternations;
-    }
     private static readonly Dictionary<string, AttentionState> notificationAttention = new Dictionary<string, AttentionState>();
     private static readonly Dictionary<long, long> notificationPopupSeen = new Dictionary<long, long>();
     private static long NotificationNow() { return (DateTime.UtcNow.Ticks - 621355968000000000L) / 10000; }
@@ -67,7 +58,7 @@ public static partial class DesktopIcons
         if (!NotificationAllowed(exe)) return false;
         return NotificationRecord(owner, uid, title, body, source, exe, NotificationApp(exe));
     }
-    private static bool NotificationRecord(IntPtr owner, uint uid, string title, string body, string source, string exe, string app)
+    private static bool NotificationRecord(IntPtr owner, uint uid, string title, string body, string source, string exe, string app, int unreadCount = -1)
     {
         title = (title ?? "").Trim(); body = (body ?? "").Trim();
         if (title.Length == 0 && body.Length == 0) return false;
@@ -80,16 +71,15 @@ public static partial class DesktopIcons
                 if (old.Pid == pid && old.Exe == exe && old.Title == title && old.Body == body && stamp - old.Time < 3000) return true;
             trayHostLastNoticeTime = stamp;
             trayHostNotices.Add(new TrayNotice { Sequence = ++trayHostNoticeSequence, Time = stamp, Owner = owner, Uid = uid,
-                Pid = pid, App = app, Exe = exe, Title = title, Body = body, Source = source, Key = NotificationTrayKey(owner, uid) });
+                Pid = pid, App = app, Exe = exe, Title = title, Body = body, Source = source, Key = NotificationTrayKey(owner, uid), UnreadCount = unreadCount });
             while (trayHostNotices.Count > 100) trayHostNotices.RemoveAt(0);
         }
         return true;
     }
-    private static void NotificationAttention(IntPtr owner, uint uid, string source)
+    private static void NotificationAttention(TrayHostEntry entry, int unreadCount)
     {
-        if (!IsWindow(owner)) return;
-        string exe = TrayHostExe(owner); if (!NotificationAllowed(exe)) return;
-        uint pid, foreground; GetWindowThreadProcessId(owner, out pid); GetWindowThreadProcessId(GetForegroundWindow(), out foreground);
+        string exe = entry.NotificationExe;
+        uint pid = entry.OwnerPid, foreground; GetWindowThreadProcessId(GetForegroundWindow(), out foreground);
         string key = pid + ":" + exe; long stamp = NotificationNow();
         lock (trayHostLock) {
             AttentionState state;
@@ -106,26 +96,15 @@ public static partial class DesktopIcons
                 if (old.Pid == pid && old.Source != "badge-state" && stamp - old.Time < 5000) return;
         }
         string app = NotificationApp(exe);
-        TrayHostRecordNotice(owner, uid, app + "有新消息", "点击查看未读消息。", source);
-    }
-    private static ulong NotificationIconHash(IntPtr icon)
-    {
-        using (var bitmap = new System.Drawing.Bitmap(16, 16, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
-        using (var graphics = System.Drawing.Graphics.FromImage(bitmap)) {
-            graphics.Clear(System.Drawing.Color.Transparent); IntPtr dc = graphics.GetHdc();
-            try { DrawIconEx(dc, 0, 0, icon, 16, 16, 0, IntPtr.Zero, 3); } finally { graphics.ReleaseHdc(dc); }
-            ulong hash = 1469598103934665603UL;
-            for (int y = 0; y < 16; ++y) for (int x = 0; x < 16; ++x) unchecked { hash = (hash ^ (uint)bitmap.GetPixel(x, y).ToArgb()) * 1099511628211UL; }
-            return hash;
-        }
+        NotificationRecord(entry.Hwnd, entry.Uid, app + "有新消息", "点击查看未读消息。", "unread-tooltip", exe, app, unreadCount);
     }
     private static int NotificationUnreadCount(string tip)
     {
         tip = (tip ?? "").ToLowerInvariant();
-        if (tip.Contains("无未读") || tip.Contains("没有未读") || tip.Contains("no unread")) return 0;
+        if (Regex.IsMatch(tip, @"(?:没有|无)(?:任何)?(?:未读|新的?消息)|\bno (?:new messages?|unread)\b")) return 0;
         // Only explicit unread-message labels qualify; dates and arbitrary
         // message-body numbers never become a Dock count.
-        var match = System.Text.RegularExpressions.Regex.Match(tip, @"(?<!\d)(\d{1,6})\s*条\s*(?:未读(?:消息)?|新消息)|(?<!\d)(\d{1,6})\s+unread(?:\s+messages?)?\b");
+        var match = Regex.Match(tip, @"(?<!\d)(\d{1,6})\s*条\s*(?:未读(?:消息)?|新消息)|(?<!\d)(\d{1,6})\s+(?:unread(?:\s+messages?)?|new messages?)\b");
         int count;return match.Success && int.TryParse(match.Groups[1].Success ? match.Groups[1].Value : match.Groups[2].Value, out count) ? count : -1;
     }
     private static void NotificationBadgeState(TrayHostEntry entry, int count)
@@ -145,24 +124,29 @@ public static partial class DesktopIcons
         }
     }
     private static uint ThPid(IntPtr hwnd) {uint pid;GetWindowThreadProcessId(hwnd,out pid);return pid;}
-    private static void NotificationObserveTray(TrayHostEntry entry, uint flags, IntPtr icon)
+    private static bool NotificationUnreadLabel(string tip, string exe)
     {
-        if (notificationHwnd == IntPtr.Zero) return;
+        // Match a complete status label. Login prompts and settings such as
+        // “登录后接收新消息” contain the same words but describe no unread state.
+        string label = tip.Trim();
+        foreach (string prefix in new[] { NotificationApp(exe), Path.GetFileNameWithoutExtension(exe) })
+            if (prefix.Length > 0 && label.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) {
+                label = label.Substring(prefix.Length).TrimStart(' ', '\t', '\r', '\n', '-', '–', '—', ':', '：');
+                break;
+            }
+        return Regex.IsMatch(label, @"^(?:(?:(?:你|您)?(?:有|收到)(?:了)?)?(?:未读|新的?)消息|(?:you have )?(?:a |an )?(?:unread|new) messages?)[。.!！]?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    }
+    private static void NotificationObserveTray(TrayHostEntry entry, uint flags)
+    {
+        if (notificationHwnd == IntPtr.Zero || (flags & 4) == 0) return;
         if (entry.NotificationExe == null) entry.NotificationExe = TrayHostExe(entry.Hwnd);
         if (!NotificationAllowed(entry.NotificationExe)) return;
         string tip = (entry.Tip ?? "").ToLowerInvariant();
         int unread=NotificationUnreadCount(tip);
-        if ((flags & 4) != 0) NotificationBadgeState(entry,unread);
-        if ((flags & 4) != 0 && (tip.Contains("新消息") || tip.Contains("未读") || tip.Contains("new message") || tip.Contains("unread"))
-            && !tip.Contains("没有") && !tip.Contains("无未读") && unread != 0 && !tip.Contains("no unread"))
-            NotificationAttention(entry.Hwnd, entry.Uid, "tray-attention");
-        if ((flags & 2) == 0 || icon == IntPtr.Zero || unread==0) return;
-        if (entry.AttentionIcon == null) entry.AttentionIcon = new IconAttention();
-        IconAttention state = entry.AttentionIcon; ulong hash = NotificationIconHash(icon); long stamp = NotificationNow();
-        if (hash == state.Last) return;
-        state.Alternations = stamp - state.Changed < 2500 && hash == state.Previous ? state.Alternations + 1 : 0;
-        state.Previous = state.Last; state.Last = hash; state.Changed = stamp;
-        if (state.Alternations >= 2) NotificationAttention(entry.Hwnd, entry.Uid, "tray-attention");
+        NotificationBadgeState(entry,unread);
+        bool hasUnread = unread > 0 || (unread < 0 && NotificationUnreadLabel(tip, entry.NotificationExe));
+        if (hasUnread && !entry.HasUnreadTip) NotificationAttention(entry, unread);
+        entry.HasUnreadTip = hasUnread;
     }
     private static string TrayHostNotifications(string[] args)
     {
@@ -185,7 +169,7 @@ public static partial class DesktopIcons
     }
     private static string NotificationStatus()
     {
-        return "{\"running\":" + (notificationHwnd != IntPtr.Zero ? "true" : "false") + ",\"shell\":" + (notificationShellRegistered ? "true" : "false")
+        return "{\"running\":" + (notificationHwnd != IntPtr.Zero ? "true" : "false") + ",\"shell\":false"
             + ",\"popupHook\":" + (notificationShowHook != IntPtr.Zero ? "true" : "false") + ",\"attentionSignals\":" + Interlocked.Read(ref notificationSignals)
             + ",\"popupSignals\":" + Interlocked.Read(ref notificationPopups) + ",\"popupError\":\"" + JsonEscape(notificationPopupError) + "\"}";
     }
@@ -210,12 +194,13 @@ public static partial class DesktopIcons
         var cls = new StringBuilder(128); GetClassName(hwnd, cls, cls.Capacity); string name = cls.ToString().ToLowerInvariant();
         bool named = name.Contains("notification") || name.Contains("toast");
         bool shell = name == "windows.ui.core.corewindow" || name.Contains("xamlexplorerhostislandwindow");
-        if (!named && !shell && (GetWindowLong(hwnd, -20) & 0x08000000) == 0) return false;
+        if (!named && !shell) return false;
+        if ((GetWindowLong(hwnd, -16) & 0x40000000) != 0) return false;
+        string exe = TrayHostExe(hwnd);
         var screen = System.Windows.Forms.Screen.FromHandle(hwnd).WorkingArea;
         bool corner = rect.Right >= screen.Right - 120 && (rect.Bottom >= screen.Bottom - 160 || rect.Top <= screen.Top + 160);
         if (!named && !corner) return false;
-        string exe = TrayHostExe(hwnd);
-        if (NotificationAllowed(exe)) return named || (GetWindowLong(hwnd, -20) & 0x08000000) != 0;
+        if (NotificationAllowed(exe)) return named;
         string file = Path.GetFileNameWithoutExtension(exe).ToLowerInvariant();
         return shell && (file == "shellexperiencehost" || file == "sihost" || file == "explorer");
     }
@@ -224,7 +209,6 @@ public static partial class DesktopIcons
         if (!NotificationPopupCandidate(hwnd)) return;
         string exe = TrayHostExe(hwnd), app = NotificationAllowed(exe) ? NotificationApp(exe) : "";
         IntPtr owner = hwnd; uint uid = 0;
-        if (app.Length > 0) NotificationAttention(hwnd, 0, "popup-attention");
         var text = new List<string>(); var labels = new HashSet<string>(StringComparer.OrdinalIgnoreCase); var positions = new Dictionary<string, System.Windows.Rect>(); var queue = new Queue<AutomationElement>();
         queue.Enqueue(AutomationElement.FromHandle(hwnd)); var watch = Stopwatch.StartNew();
         for (int visited = 0; queue.Count > 0 && visited < 64 && watch.ElapsedMilliseconds < 500; ++visited) {
@@ -254,7 +238,6 @@ public static partial class DesktopIcons
     private static IntPtr NotificationWndProc(IntPtr hwnd, uint msg, IntPtr w, IntPtr l)
     {
         try {
-            if (msg == notificationShellMessage && w.ToInt64() == 0x8006) { NotificationAttention(l, 0, "shell-attention"); return IntPtr.Zero; }
             if (msg == ThWmClose) { DestroyWindow(hwnd); return IntPtr.Zero; }
             if (msg == ThWmDestroy) { PostQuitMessage(0); return IntPtr.Zero; }
         } catch { }
@@ -278,14 +261,14 @@ public static partial class DesktopIcons
                     if (RegisterClassW(ref wc) == 0) return;
                     hwnd = CreateWindowExW(ThWsExToolWindow | ThWsExNoActivate, cls, cls, ThWsPopup, 0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
                     if (hwnd == IntPtr.Zero) return;
-                    notificationHwnd = hwnd; notificationShellMessage = RegisterWindowMessageW("SHELLHOOK"); notificationShellRegistered = RegisterShellHookWindow(hwnd);
+                    notificationHwnd = hwnd;
                     notificationEvent = new WindowEventCallback(NotificationShowEvent);
                     notificationShowHook = SetWinEventHook(0x8002, 0x8002, IntPtr.Zero, notificationEvent, 0, 0, 2);
                     ready.Set(); ThMsg message; while (GetMessageW(out message, IntPtr.Zero, 0, 0) > 0) { TranslateMessage(ref message); DispatchMessageW(ref message); }
                 } catch { } finally {
                     if (notificationShowHook != IntPtr.Zero) UnhookWinEvent(notificationShowHook); notificationShowHook = IntPtr.Zero;
-                    if (hwnd != IntPtr.Zero) { DeregisterShellHookWindow(hwnd); if (IsWindow(hwnd)) DestroyWindow(hwnd); }
-                    notificationShellRegistered = false; notificationHwnd = IntPtr.Zero; ready.Set(); UnregisterClassW(cls, GetModuleHandleW(null));
+                    if (IsWindow(hwnd)) DestroyWindow(hwnd);
+                    notificationHwnd = IntPtr.Zero; ready.Set(); UnregisterClassW(cls, GetModuleHandleW(null));
                 }
             });
             notificationThread.IsBackground = true; notificationThread.SetApartmentState(ApartmentState.MTA); notificationThread.Start(); ready.Wait(2000);

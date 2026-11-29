@@ -55,8 +55,9 @@ float4 ps(float4 position:SV_Position):SV_Target {
         D3D11_SUBRESOURCE_DATA data={shot.pixels.data(),(UINT)shot.w*4,0};ComPtr<ID3D11Texture2D>texture;check(device->CreateTexture2D(&desc,&data,&texture));check(device->CreateShaderResourceView(texture.Get(),nullptr,&image));
     }
     void releaseImage(){image.Reset();}
+    void useImage(ID3D11ShaderResourceView* content){image=content;}
     void draw(ID3D11Texture2D*target,const Params&p){
-        if(!image)return;ComPtr<ID3D11RenderTargetView>view;check(device->CreateRenderTargetView(target,nullptr,&view));float clear[4]={};context->ClearRenderTargetView(view.Get(),clear);
+        ComPtr<ID3D11RenderTargetView>view;check(device->CreateRenderTargetView(target,nullptr,&view));float clear[4]={};context->ClearRenderTargetView(view.Get(),clear);
         context->UpdateSubresource(constants.Get(),0,nullptr,&p,0,0);ID3D11RenderTargetView*rt=view.Get();context->OMSetRenderTargets(1,&rt,nullptr);context->OMSetBlendState(blend.Get(),nullptr,~0u);
         D3D11_VIEWPORT viewport={0,0,p.viewport[0],p.viewport[1],0,1};context->RSSetViewports(1,&viewport);context->RSSetState(nullptr);context->IASetInputLayout(nullptr);context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         context->VSSetShader(vertex.Get(),nullptr,0);context->PSSetShader(pixel.Get(),nullptr,0);ID3D11Buffer*b=constants.Get();context->PSSetConstantBuffers(0,1,&b);ID3D11SamplerState*s=sampler.Get();context->PSSetSamplers(0,1,&s);ID3D11ShaderResourceView*v=image.Get();context->PSSetShaderResources(0,1,&v);context->Draw(3,0);

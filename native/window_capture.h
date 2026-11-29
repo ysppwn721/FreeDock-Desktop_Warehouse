@@ -1,5 +1,6 @@
 #pragma once
 #include "core.h"
+#include <array>
 #include <d3d11.h>
 #include <dwmapi.h>
 #include <windows.graphics.capture.interop.h>
@@ -25,6 +26,84 @@ public:
     // Called on the same worker after idle: release the capture device and its
     // driver caches rather than keeping a second graphics device resident.
     void release(){if(context){context->ClearState();context->Flush();}context.Reset();device.Reset();}
+    // DWM keeps many minimized windows' last client image. Capture a temporary
+    // off-screen thumbnail destination, so the source stays minimized and an
+    // overlapping desktop window can never appear in the result.
+    Screenshot grabMinimized(HWND hwnd){
+        failure="no retained thumbnail";failureCode=S_OK;
+        DWORD pid=0,affinity=0;GetWindowThreadProcessId(hwnd,&pid);
+        WINDOWPLACEMENT placement={sizeof(placement)};
+        MONITORINFO mi={sizeof(mi)};
+        if(!pid||!IsIconic(hwnd)||!IsWindowVisible(hwnd)||!GetWindowPlacement(hwnd,&placement)||
+            !GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&mi)||
+            (GetWindowDisplayAffinity(hwnd,&affinity)&&affinity!=WDA_NONE))return {};
+        RECT bounds=placement.rcNormalPosition;
+        if(placement.flags&WPF_RESTORETOMAXIMIZED)bounds=mi.rcWork;
+        else if(!(GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&WS_EX_TOOLWINDOW))
+            OffsetRect(&bounds,mi.rcWork.left-mi.rcMonitor.left,mi.rcWork.top-mi.rcMonitor.top);
+        if(IsRectEmpty(&bounds))return {};
+        struct ThumbnailHost {
+            HWND hwnd=nullptr;HTHUMBNAIL thumbnail=nullptr;
+            ~ThumbnailHost(){if(thumbnail)DwmUnregisterThumbnail(thumbnail);if(hwnd)DestroyWindow(hwnd);}
+        } host;
+        const int x=GetSystemMetrics(SM_XVIRTUALSCREEN)-2048,y=GetSystemMetrics(SM_YVIRTUALSCREEN);
+        host.hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"STATIC",nullptr,WS_POPUP|SS_BLACKRECT,
+            x,y,1,1,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+        if(!host.hwnd||FAILED(DwmRegisterThumbnail(host.hwnd,hwnd,&host.thumbnail))){failure="thumbnail registration unavailable";return {};}
+        SIZE size={};
+        if(FAILED(DwmQueryThumbnailSourceSize(host.thumbnail,&size))){failure="no thumbnail dimensions";return {};}
+        // With an application-provided iconic bitmap this can be the size of
+        // the minimized frame, even when the supplied document image is much
+        // larger. Request the normal aspect ratio for the first real frame.
+        bool retainedSize=size.cx>=(bounds.right-bounds.left)/3&&size.cy>=(bounds.bottom-bounds.top)/3;
+        BOOL customBitmap=FALSE;
+        bool declared=SUCCEEDED(DwmGetWindowAttribute(hwnd,DWMWA_HAS_ICONIC_BITMAP,&customBitmap,sizeof(customBitmap)))&&customBitmap;
+        int sourceWidth=retainedSize?size.cx:bounds.right-bounds.left,sourceHeight=retainedSize?size.cy:bounds.bottom-bounds.top;
+        double scale=std::min({1.,1400./sourceWidth,1000./sourceHeight});
+        int width=(int)std::lround(sourceWidth*scale),height=(int)std::lround(sourceHeight*scale);
+        SetWindowPos(host.hwnd,nullptr,x,y,width,height,SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        UpdateWindow(host.hwnd);
+        DWM_THUMBNAIL_PROPERTIES props={};
+        props.dwFlags=DWM_TNP_RECTDESTINATION|DWM_TNP_VISIBLE|DWM_TNP_OPACITY;
+        props.rcDestination={0,0,width,height};props.fVisible=TRUE;props.opacity=255;
+        if(FAILED(DwmUpdateThumbnailProperties(host.thumbnail,&props))){failure="thumbnail update unavailable";return {};}
+        DwmFlush();
+        if(!retainedSize){
+            // A window offering an iconic bitmap receives its DWM request
+            // only after there is a visible, sized thumbnail destination.
+            Sleep(30);
+            DwmFlush();
+        }
+        auto shot=grab(host.hwnd);
+        DWORD currentPid=0;GetWindowThreadProcessId(hwnd,&currentPid);
+        if(shot.pixels.empty()||pid!=currentPid||!IsIconic(hwnd)||(GetWindowDisplayAffinity(hwnd,&affinity)&&affinity!=WDA_NONE))return {};
+        // A compositor with no retained frame displays the black host backing.
+        // Disregard the outer border so a DWM decoration cannot pass this test.
+        int samples=0,documentRows=0;std::array<int,512> histogram{};
+        for(int row=shot.h/8;row<shot.h-shot.h/8;row+=3){
+            const BYTE* left=&shot.pixels[((size_t)row*shot.w+shot.w/8)*4];
+            int details=0;
+            for(int col=shot.w/8;col<shot.w-shot.w/8;col+=3){
+                const BYTE* pixel=&shot.pixels[((size_t)row*shot.w+col)*4];
+                ++samples;
+                int bin=pixel[3]<=32?0:((pixel[0]>>5)<<6)|((pixel[1]>>5)<<3)|(pixel[2]>>5);
+                ++histogram[bin];
+                if(col<shot.w*3/8||col>shot.w*5/8){
+                    int delta=std::max({std::abs(pixel[0]-left[0]),std::abs(pixel[1]-left[1]),std::abs(pixel[2]-left[2])});
+                    if(delta>18)++details;
+                }
+            }
+            if(details>shot.w/60)++documentRows;
+        }
+        // DWM may substitute a centered app icon on a solid background. It
+        // is appropriate as a taskbar thumbnail, not as a full-window frame.
+        if(!samples||*std::max_element(histogram.begin(),histogram.end())>samples*.94){failure="no retained thumbnail";return {};}
+        // Older versions of DWM expose HAS_ICONIC_BITMAP as set-only. Their
+        // default icon surface has a gray vertical gradient behind a centered
+        // icon. For icon-sized sources require image detail away from it.
+        if(!retainedSize&&!declared&&documentRows<shot.h/60){failure="only a system icon is available";return {};}
+        shot.hwnd=hwnd;shot.pid=pid;shot.rect=bounds;return shot;
+    }
     Screenshot grab(HWND hwnd){
         using namespace winrt::Windows::Graphics;
         failure="window not visible";failureCode=S_OK;Screenshot result;if(!IsWindow(hwnd)||IsIconic(hwnd)||!IsWindowVisible(hwnd))return result;
@@ -66,7 +145,18 @@ public:
             RECT outer={};GetWindowRect(hwnd,&outer);RECT bounds=before;
             if(outer.right-outer.left==size.Width&&outer.bottom-outer.top==size.Height)bounds=outer;
             if(bounds.right-bounds.left!=size.Width||bounds.bottom-bounds.top!=size.Height){failure="surface bounds changed";return {};}
-            bool visible=false;for(size_t i=3;i<result.pixels.size();i+=4)if(result.pixels[i]){visible=true;break;}if(!visible){failure="transparent compositor frame";return {};}
+            bool visible=false;for(size_t i=3;i<result.pixels.size();i+=4)if(result.pixels[i]){visible=true;break;}
+            if(!visible){
+                // Some opaque GDI redirection surfaces supply BGRX (unused
+                // alpha) even though the capture pool requests BGRA.
+                bool opaqueWindow=!(GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&(WS_EX_LAYERED|WS_EX_NOREDIRECTIONBITMAP));
+                bool hasColor=false;
+                if(opaqueWindow)for(size_t i=0;i<result.pixels.size();i+=4){
+                    if(result.pixels[i]||result.pixels[i+1]||result.pixels[i+2]){hasColor=true;break;}
+                }
+                if(!hasColor){failure="transparent compositor frame";return {};}
+                for(size_t i=3;i<result.pixels.size();i+=4)result.pixels[i]=255;
+            }
             result.hwnd=hwnd;result.pid=pid;result.rect=bounds;result.at=now();failure.clear();return result;
         }catch(const winrt::hresult_error&e){failureCode=e.code().value;failure+=" HRESULT "+std::to_string((unsigned)e.code().value);try{close();}catch(...){}release();return {};}
         catch(...){try{close();}catch(...){}release();return {};}

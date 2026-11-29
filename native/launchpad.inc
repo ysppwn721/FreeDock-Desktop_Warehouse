@@ -27,13 +27,10 @@
     void selectAppKey(const std::wstring&key){for(int i=0;i<(int)appVisible.size();++i)if(appViewKey(i)==key){appSelected=i;appPage=i/appPageSize;break;}paint(panel);}
     void appSectionSelect(const std::wstring&id){appFolder.clear();appSection=id;filterApps();}
     void setPanelMode(bool apps){
-        cancelAppDrag();launchpad=apps;appFolder.clear();query.clear();if(search){SetWindowTextW(search,L"");SendMessageW(search,EM_SETCUEBANNER,TRUE,(LPARAM)(apps?L"搜索应用名称、分类…":L"搜索桌面项目…"));SetFocus(search);}
+        cancelAppDrag();launchpad=apps;appFolder.clear();query.clear();if(search){SetWindowTextW(search,L"");SendMessageW(search,EM_SETCUEBANNER,TRUE,(LPARAM)(apps?L"搜索应用名称、分类…":L"搜索桌面项目…"));if(IsWindowVisible(panel.h))SetFocus(search);}
         if(apps){filterApps();if(!appsLoaded||now()-appsScannedAt>60000)scanApps();}else filter();paint(panel);
     }
-    void showLaunchpad(){hideOverview();
-        if(panel.h&&IsWindowVisible(panel.h)){if(launchpad){cancelAppDrag();ShowWindow(panel.h,SW_HIDE);return;}setPanelMode(true);return;}
-        showPanel();setPanelMode(true);
-    }
+    void showLaunchpad(){togglePanel(true,false);}
     int appPages()const{return std::max(1,((int)appVisible.size()+appPageSize-1)/appPageSize);}
     void appPageStep(int step){int next=std::clamp(appPage+step,0,appPages()-1);if(next==appPage)return;appPage=next;appSelected=appPage*appPageSize;gridZoom.clear();paint(panel);}
     void openAppFolder(const std::wstring&id){if(!appLayout.folder(id))return;appSection=L"all";appFolder=id;query.clear();if(search)SetWindowTextW(search,L"");filterApps();SetFocus(panel.h);}
@@ -49,10 +46,9 @@
     void removeAppFromFolder(const std::wstring&key){auto owner=appLayout.owner(key);if(!owner.empty()&&appLayout.move(key,{},owner,true)){saveAppLayout();message(L"已移回全部应用");}}
     void openApplication(int index){
         if(index<0||index>=(int)appVisible.size())return;int tile=appVisible[index];if(auto f=appTileFolder(tile)){openAppFolder(f->id);return;}Entry e=applications[tile].entry;
-        RECT origin={};for(auto&hit:gridHits[2])if(hit.index==index){auto r=hit.rect;int cx=windowX(panel)+(int)((r.left+r.right)/2*panel.scale),cy=windowY(panel)+(int)((r.top+35)*panel.scale),size=(int)(48*panel.scale);origin={cx-size/2,cy-size/2,cx+size/2,cy+size/2};break;}
-        openInstalledEntry(e,origin);
+        openInstalledEntry(e);
     }
-    void openInstalledEntry(const Entry&e,RECT origin={}){try{launchAnimated(e.path,origin);settings["lastOpened"][utf8(e.path)]=timestamp();save();ShowWindow(panel.h,SW_HIDE);}catch(const std::exception&e){message(wide(e.what()));}}
+    void openInstalledEntry(const Entry&e){try{launchApplication(e.path);settings["lastOpened"][utf8(e.path)]=timestamp();save();ShowWindow(panel.h,SW_HIDE);}catch(const std::exception&e){message(wide(e.what()));}}
     void applicationMenu(float x,float y){
         cancelAppDrag();int selected=appHit(x,y);
         if(selected<0||selected>=(int)appVisible.size()){int id=popup(panel,{{L"新建文件夹",1},{L"刷新应用",2}});if(id==1)newAppFolder();if(id==2)scanApps();return;}

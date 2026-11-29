@@ -31,7 +31,7 @@ int wmain(int argc,wchar_t**argv){HWND target=nullptr,occluder=nullptr;CoInitial
     LONG_PTR original=GetWindowLongPtrW(target,GWL_EXSTYLE);SetWindowLongPtrW(target,GWL_EXSTYLE,original|WS_EX_LAYERED);SetLayeredWindowAttributes(target,0,0,LWA_ALPHA);
     Screenshot masked;ready=false;std::thread maskedCapture([&]{CoInitializeEx(nullptr,COINIT_MULTITHREADED);{WindowCapture cap;masked=cap.grab(target);}CoUninitialize();ready=true;});while(!ready)pump(5);maskedCapture.join();SetWindowLongPtrW(target,GWL_EXSTYLE,original);
     int maskedCyan=0;for(size_t i=0;i<masked.pixels.size();i+=4)if(masked.pixels[i]>150&&masked.pixels[i+1]>100&&masked.pixels[i+2]<70&&masked.pixels[i+3]>200)++maskedCyan;
-    verify(!masked.pixels.empty()&&maskedCyan>masked.w*masked.h*.97,"window-only capture remains valid while real window is masked before opening");
+    verify(!masked.pixels.empty()&&maskedCyan>masked.w*masked.h*.97,"app-owned translucent windows retain their own color in window-only capture");
     DestroyWindow(occluder);occluder=nullptr;DestroyWindow(target);target=nullptr;
     Graphics graphics;png(graphics,out/L"isolated-window.png",shot.pixels,shot.w,shot.h);
     GenieRenderer renderer(graphics.d3d.Get());renderer.upload(shot);D3D11_TEXTURE2D_DESC desc={};desc.Width=1024;desc.Height=900;desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;desc.Usage=D3D11_USAGE_DEFAULT;desc.BindFlags=D3D11_BIND_RENDER_TARGET;ComPtr<ID3D11Texture2D>texture;check(graphics.d3d->CreateTexture2D(&desc,nullptr,&texture));
@@ -56,7 +56,18 @@ int wmain(int argc,wchar_t**argv){HWND target=nullptr,occluder=nullptr;CoInitial
     }
     Screenshot marker=shot;for(int y=0;y<marker.h;++y)for(int x=0;x<marker.w;++x){auto*pixel=marker.pixels.data()+((size_t)y*marker.w+x)*4;pixel[0]=y>=marker.h/2?255:0;pixel[1]=x>=marker.w/2?255:0;pixel[2]=y<marker.h/2&&x<marker.w/2?255:0;pixel[3]=255;}renderer.upload(marker);
     for(int direction:{0,1,2}){p.motion[0]=0;p.motion[1]=(float)direction;renderer.draw(texture.Get(),p);auto pixels=readback(graphics.d3d.Get(),texture.Get());auto sample=[&](float u,float v,int channel){int x=(int)(p.source[0]+p.source[2]*u),y=(int)(p.source[1]+p.source[3]*v);return pixels[((size_t)y*desc.Width+x)*4+channel];};verify(sample(.2f,.2f,2)>240&&sample(.8f,.2f,1)>240&&sample(.2f,.8f,0)>240,"direction transform preserves the original window orientation");}
-    renderer.upload(shot);p.motion[1]=0;
+    renderer.releaseImage();
+    p.motion[1]=0;
+    for(float progress:{.25f,.50f,.75f}){
+        p.motion[0]=progress;
+        // Exercise the previous outline selector as well as the default path.
+        for(float mode:{0.f,2.f}){
+            p.motion[2]=mode;renderer.draw(texture.Get(),p);
+            auto empty=readback(graphics.d3d.Get(),texture.Get());
+            verify(std::all_of(empty.begin(),empty.end(),[](BYTE value){return value==0;}),"missing source image has zero coverage throughout the animation");
+        }
+    }
+    renderer.upload(shot);p.motion[2]=0;
     auto start=now();for(int i=0;i<60;++i){p.motion[0]=i/60.f;renderer.draw(texture.Get(),p);}readback(graphics.d3d.Get(),texture.Get());double ms=(now()-start)/60.;verify(ms<25,"continuous GPU rendering completes within the frame budget");
     auto gpt=resolve(known(FOLDERID_Desktop)/fs::path(L"ChatGPT.lnk"));verify(gpt.appId==L"OpenAI.Codex_2p2nqsd0c76g0!App","Store shortcut resolves the same identity as the running GPT window");
     Json result=Json::Object{};result["passed"]=passed;result["failed"]=0;result["gpuMsPerFrame"]=ms;atomicWrite(out/L"results.json",result.dump());std::cout<<result.dump()<<std::endl;return 0;

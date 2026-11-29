@@ -35,28 +35,34 @@ class NativeNotificationRegression {
         anchor=new Form{Text="Vault shell fixture passive monitor focus",Width=360,Height=180};anchor.Show();anchor.Activate();SetForegroundWindow(anchor.Handle);Application.DoEvents();foreground=GetForegroundWindow();
         IntPtr taskbar=FindWindow("Shell_TrayWnd",null);bool taskbarVisible=IsWindowVisible(taskbar);Rect before;SystemParametersInfo(48,0,out before,0);
         var status=Parse(Call("NotificationMonitor",new object[]{new string[]{"notification-monitor","start"}}));
-        Check((bool)status["running"]&&(bool)status["shell"]&&(bool)status["popupHook"],"passive monitor starts shell and popup event hooks");
+        Check((bool)status["running"] && (bool)status["popupHook"],"passive monitor starts the popup event hook");
         fixture=Process.Start(new ProcessStartInfo(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"QQ.exe")){UseShellExecute=false,RedirectStandardOutput=true,CreateNoWindow=true});
         owner=new IntPtr(long.Parse(fixture.StandardOutput.ReadLine()));Thread.Sleep(250);
         Check(Notices().Count==0,"ordinary application window creates no notification");
         SendMessage(owner,0x8600,IntPtr.Zero,IntPtr.Zero);
-        Check(Wait(()=>Notices().Count>0,3000),"real FlashWindowEx event reaches notification monitor");
-        var message=(Dictionary<string,object>)Notices()[0];
-        Check((string)message["source"]=="shell-attention"&&(string)message["app"]=="QQ"&&(string)message["body"]=="点击查看未读消息。","attention signal produces an honest generic QQ new-message notice");
-        SendMessage(owner,0x8600,IntPtr.Zero,IntPtr.Zero);Thread.Sleep(300);
-        Check(Notices().Count==1,"repeated taskbar flashes do not flood the notification queue");
+        Check(!Wait(()=>AllNotices().Count>0,650),"taskbar flashing during startup leaves the card queue and badge empty");
         SendMessage(owner,0x8603,IntPtr.Zero,IntPtr.Zero);Thread.Sleep(250);
+        IntPtr login=SendMessage(owner,0x8606,IntPtr.Zero,IntPtr.Zero);
+        Check(IsWindowVisible(login) && !(bool)Call("NotificationPopupCandidate",login),"a non-activating corner login panel with accessible text is excluded");
+        Check(!Wait(()=>AllNotices().Count>0,650),"showing a login panel creates no message card or badge");
+        SendMessage(owner,0x8608,IntPtr.Zero,IntPtr.Zero);
         Reset();
         Call("TrayHostUpsert",owner,818u,Guid.Empty,7u,0x8800u,SystemIcons.Information.Handle,"QQ",0u);
         Call("TrayHostUpsert",owner,818u,Guid.Empty,2u,0u,SystemIcons.Warning.Handle,"",0u);
         Call("TrayHostUpsert",owner,818u,Guid.Empty,2u,0u,SystemIcons.Information.Handle,"",0u);
         Call("TrayHostUpsert",owner,818u,Guid.Empty,2u,0u,SystemIcons.Warning.Handle,"",0u);
-        Check(Notices().Count==1&&(string)((Dictionary<string,object>)Notices()[0])["source"]=="tray-attention","alternating registered tray icons produce a new-message notice");
-        for(int i=0;i<8;++i)Call("TrayHostUpsert",owner,818u,Guid.Empty,2u,0u,i%2==0?SystemIcons.Information.Handle:SystemIcons.Warning.Handle,"",0u);
-        Check(Notices().Count==1,"continuous tray blinking stays one pending attention episode");
+        Check(AllNotices().Count==0,"alternating login tray icons alone leave the card queue and badge empty");
+        foreach(string tip in new[]{"QQ - 登录后接收新消息","QQ - Enable new message notifications","QQ - Sign in to read unread messages"})
+            Call("TrayHostUpsert",owner,818u,Guid.Empty,4u,0u,IntPtr.Zero,tip,0u);
+        Check(AllNotices().Count==0,"login and preference tooltips mentioning messages create no cards");
+        Call("TrayHostUpsert",owner,818u,Guid.Empty,4u,0u,IntPtr.Zero,"QQ - 有新消息",0u);
+        var message=(Dictionary<string,object>)Notices()[0];
+        Check((string)message["source"]=="unread-tooltip" && Convert.ToInt32(message["unreadCount"])==-1,"explicit new-message tooltip without a count produces one card");
+        Call("TrayHostUpsert",owner,818u,Guid.Empty,4u,0u,IntPtr.Zero,"QQ - 没有新消息",0u);
+        Check(Notices().Count==1,"explicit absence of new messages creates no further card");
         Reset();Call("TrayHostUpsert",owner,818u,Guid.Empty,4u,0u,IntPtr.Zero,"QQ - 2 条未读消息",0u);
         Check(Notices().Count==1,"new-message tray tooltip works without a system balloon");
-        message=(Dictionary<string,object>)Notices()[0];Check(((string)message["key"]).Contains(":818:"),"notice retains the exact registered tray identity for activation");
+        message=(Dictionary<string,object>)Notices()[0];Check(((string)message["key"]).Contains(":818:") && Convert.ToInt32(message["unreadCount"])==2,"counted notice retains its unread count and registered tray identity");
         Check((int)Call("NotificationUnreadCount","QQ - 2 条未读消息")==2&&(int)Call("NotificationUnreadCount","QQ 15 unread messages")==15,"unread count parses only an explicit localized unread label");
         Check((int)Call("NotificationUnreadCount","QQ - 2026/11/7 联系人 12")==-1,"dates and unrelated tooltip numbers cannot become unread counts");
         bool countFound=false;foreach(Dictionary<string,object> n in AllNotices())if((string)n["source"]=="badge-state"&&Convert.ToInt32(n["unreadCount"])==2)countFound=true;
@@ -77,10 +83,15 @@ class NativeNotificationRegression {
         var consumed=Parse(Call("TrayHostNotifications",new object[]{new string[]{"notification-monitor","notifications",timestamp.ToString()}}));
         Check(((ArrayList)consumed["notices"]).Count==0,"notification cursor prevents replaying an already consumed message");
         using(var unrelated=new Form()){var handle=unrelated.Handle;Check(!(bool)Call("TrayHostRecordNotice",handle,0u,"Unrelated updater","Ignore this","balloon"),"unsupported applications are not silently consumed by the notification bridge");}
-        Reset();SendMessage(owner,0x8601,IntPtr.Zero,IntPtr.Zero);
+        Reset();
+        SendMessage(owner,0x8601,new IntPtr(1),IntPtr.Zero);
+        var emptyToast=SendMessage(owner,0x8604,IntPtr.Zero,IntPtr.Zero);
+        Check((bool)Call("NotificationPopupCandidate",emptyToast) && !Wait(()=>Notices().Count>0,700),"empty accessible toast contains no message to forward");
+        SendMessage(owner,0x8602,IntPtr.Zero,IntPtr.Zero);
+        SendMessage(owner,0x8601,IntPtr.Zero,IntPtr.Zero);
         Func<Dictionary<string,object>> popup=()=>{foreach(Dictionary<string,object> n in Notices())if((string)n["source"]=="popup")return n;return null;};
         bool captured=Wait(()=>popup()!=null,4000);
-        if(!captured){var popupHandle=SendMessage(owner,0x8604,IntPtr.Zero,IntPtr.Zero);Console.WriteLine("fixture popup candidate="+Call("NotificationPopupCandidate",popupHandle)+" monitor="+Call("NotificationStatus"));Call("NotificationReadPopup",popupHandle);}
+        if(!captured){var popupHandle=SendMessage(owner,0x8604,IntPtr.Zero,IntPtr.Zero);Console.WriteLine("fixture popup candidate="+Call("NotificationPopupCandidate",popupHandle)+" monitor="+Call("NotificationStatus"));}
         Check(captured,"accessible application notification popup is captured without opening its chat window");
         message=popup();Check((string)message["title"]=="Synthetic sender"&&((string)message["body"]).Contains("Synthetic popup body"),"custom popup forwards the exposed sender and message text in visual order");
         SendMessage(owner,0x8602,IntPtr.Zero,IntPtr.Zero);

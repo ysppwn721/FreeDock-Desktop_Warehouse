@@ -7,13 +7,13 @@
         captureWorker.add([this]{windowCapture.release();post([this]{captureTrimPending=false;captureDeviceHeld=false;});});
     }
     void prepareDisplayRecovery(){
-        cancelOpening();if(animation.active)finishAnimation();hidePreview();hideOverview();
+        if(animation.active)finishAnimation();hidePreview();hideOverview();
         cancelAppDrag(false);sliderDrag=0;sliderValue=-1;screen().drag=-1;screen().dragging=false;
         if(HWND capture=GetCapture();capture&&appWindow(capture))ReleaseCapture();
         closePopovers();gridZoom.clear();gridAnimating=false;
         invalidateCapture();lastCaptureAttempt=now();genie.reset();
         for(auto*d:shellDisplays()){d->dockRegionRect={-1,-1,-1,-1};d->dockLabelRect={};d->hover=-1;d->hoverMix=0;d->edgeAt=d->lastDockOver=0;d->lastActive=nullptr;d->drag=-1;d->dragging=false;d->fullscreen=false;}oldCursor={};active=lastForeground=nullptr;screen().fullscreen=false;
-        pacing(false);KillTimer(primary.dock.h,4);
+        pacing(false);
     }
     void suspendDisplay(){clearTaskProgress();
         if(quitting||systemSuspended)return;

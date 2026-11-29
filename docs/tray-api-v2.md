@@ -56,10 +56,10 @@
 `notification-monitor start|stop|status` 控制独立的被动通知监听窗口，与托盘面板模式无关。
 `notification-monitor notifications <after>` 返回 `notices`、`next` 和 `monitor` 诊断；原有
 `tray-host notifications <after>` 保留兼容。时间戳统一为 Unix 毫秒。每条通知可包含 `key`
-（托盘稳定身份）、`hwnd`、`pid`、`source`（`balloon`、`shell-attention`、`tray-attention`、`popup-attention` 或 `popup`）。
-只转发支持的通信应用；没有正文的未读信号显示明确的通用新消息提醒，不推断聊天内容。
-监听不显示任务栏、不改变焦点、不读取聊天数据库。重复闪烁合并为一次未读提醒；应用自己的
-小型通知弹窗仅在可访问性接口提供文本时读取。未接管的系统气泡仍完整转发给 Explorer。
+（托盘稳定身份）、`hwnd`、`pid`、`source`（`balloon`、`unread-tooltip`、`badge-state` 或 `popup`）。
+`unread-tooltip` 表示托盘提示明确有新消息，`unreadCount` 是应用报告的数量，无数量时为 -1。
+`badge-state` 用于更新数字或清除角标。专用通知窗口通过可访问性接口提供消息文本。
+未接管的系统气泡仍完整转发给 Explorer。
 
 ### 1. `tray-list [--diag] [-reg]`
 
