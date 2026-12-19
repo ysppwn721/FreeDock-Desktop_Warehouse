@@ -11,6 +11,8 @@ using System.Windows.Forms;
 // Exercises only this application's --safe test messages and disposable windows.
 class NativeRegression {
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr c);
+    [DllImport("user32.dll")] static extern IntPtr GetThreadDpiAwarenessContext();
+    [DllImport("user32.dll")] static extern int GetAwarenessFromDpiAwarenessContext(IntPtr c);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h,int cmd);
@@ -93,6 +95,15 @@ class NativeRegression {
             uint packed=((uint)(ushort)icon.X)|((uint)(ushort)icon.Y<<16);
             long hit=SendMessage(dock,0x84,IntPtr.Zero,new IntPtr(unchecked((int)packed))).ToInt64();
             Check(hit==1,"visible Dock returns HTCLIENT inside its actual hit region (hit="+hit+", occluding window="+actual+")");Shot("dock",dock);
+            using(var card=new Form{FormBorderStyle=FormBorderStyle.None,TopMost=true,StartPosition=FormStartPosition.Manual,
+                Bounds=new Rectangle(icon.X-100,icon.Y-80,200,160),BackColor=Color.White}){
+                SetCursorPos(upper.X,upper.Y);
+                card.Show();SetWindowPos(card.Handle,new IntPtr(-1),0,0,0,0,0x13);
+                Check(WindowFromPoint(icon)==card.Handle,"the test card actually covers the Dock hit point");
+                SetCursorPos(icon.X,icon.Y);Pump(950);
+                Check(IsWindowVisible(dock)&&WindowFromPoint(icon)==dock,"a covered Dock again receives input under the pointer");
+                card.Close();Pump(300);
+            }
         }
     }
     const uint FixtureAppearances=0x8141, FixtureLayeredChanges=0x8142;
@@ -293,19 +304,30 @@ class NativeRegression {
     }
     static IntPtr HoverFixturePreview(IntPtr dock,int expectedWindows=1){
         Rect dockRect;GetWindowRect(dock,out dockRect);
-        SetCursorPos((dockRect.L+dockRect.R)/2,dockRect.B-1);
-        SendMessage(dock,0x8028,new IntPtr(3),IntPtr.Zero);
         string fixturePath=Application.ExecutablePath;
         var elapsed=Stopwatch.StartNew();
+        string last="not sampled";
         while(elapsed.ElapsedMilliseconds<6000){
-            Pump(60);SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);var state=State();
+            if(!SetCursorPos((dockRect.L+dockRect.R)/2,dockRect.B-1))throw new Exception("Cannot position the cursor on the Dock edge");
+            Pump(160);SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);var state=State();
+            Point actual;GetCursorPos(out actual);
+            last="pointer="+actual.X+","+actual.Y+" reveal="+json.Serialize(state.ContainsKey("displays")?state["displays"]:null)
+                +" visible="+(state.ContainsKey("dockVisible")?state["dockVisible"]:null)
+                +" guard="+(state.ContainsKey("dockGuardRaisesLast")?state["dockGuardRaisesLast"]:null)+" keys="+state.Count;
+            if(actual.X<(dockRect.L+dockRect.R)/2-1||actual.X>(dockRect.L+dockRect.R)/2+1||actual.Y<dockRect.B-4||actual.Y>=dockRect.B)continue;
             if(!state.ContainsKey("dockItems")||!state.ContainsKey("dockVisible")||!(bool)state["dockVisible"])continue;
             foreach(Dictionary<string,object> item in (System.Collections.IEnumerable)state["dockItems"]){
                 if(!string.Equals((string)item["path"],fixturePath,StringComparison.OrdinalIgnoreCase)||Num(item,"windows")!=expectedWindows)continue;
                 int x=dockRect.L+(int)Num(item,"hitX"),y=dockRect.T+(int)Num(item,"hitY");
                 if(y>=dockRect.B||y<dockRect.T)break;
-                SetCursorPos(x,y);Pump(750);
-                SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);var preview=new IntPtr(Num(State(),"preview"));Rect bounds;
+                if(!SetCursorPos(x,y)||!GetCursorPos(out actual)||actual.X!=x||actual.Y!=y)continue;
+                Pump(750);
+                SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);var hover=State();var preview=new IntPtr(Num(hover,"preview"));Rect bounds;
+                // Hover lives on the display record, not at the top level.
+                string icon="?";
+                if(hover.ContainsKey("displays"))foreach(Dictionary<string,object> d in (System.Collections.IEnumerable)hover["displays"])
+                    if(d.ContainsKey("hover")){icon=Convert.ToString(d["hover"]);break;}
+                last="icon="+icon+" reveal="+json.Serialize(hover.ContainsKey("displays")?hover["displays"]:null)+" visible="+(hover.ContainsKey("dockVisible")?hover["dockVisible"]:null)+" preview="+preview+" pointer="+actual.X+","+actual.Y+" target="+x+","+y;
                 if(IsWindowVisible(preview)&&GetWindowRect(preview,out bounds)&&bounds.R-bounds.L>=(expectedWindows*230-2)*GetDpiForWindow(preview)/96.0){
                     SetCursorPos((bounds.L+bounds.R)/2,bounds.T+15);
                     return preview;
@@ -313,7 +335,8 @@ class NativeRegression {
                 break;
             }
         }
-        throw new Exception("Hovering the fixture's Dock icon did not open its preview");
+        File.WriteAllText(Path.Combine(dir,"hover-probe.txt"),last);
+        throw new Exception("Hovering the fixture's Dock icon did not open its preview: "+last);
     }
     static bool CardHasFixtureColors(Bitmap image,int start,int cardWidth,bool swapped){
         int hits=0;
@@ -368,7 +391,18 @@ class NativeRegression {
         using(var form=new PreviewForm{Text="Vault shell fixture preview close",Width=550,Height=320,StartPosition=FormStartPosition.Manual,Location=new System.Drawing.Point(work.Left+24,work.Top+50)}){
             form.Show();IntPtr target=form.Handle;ShowWindow(target,5);form.Activate();Pump(100);bool cancel=true;int requests=0;
             form.FormClosing+=(sender,e)=>{requests++;e.Cancel=cancel;};
+            foreach(var popup in new[]{new{op=12,key="trayPanel"},new{op=11,key="calendar"},new{op=10,key="controls"}}){
+                SendMessage(dock,0x8028,new IntPtr(popup.op),IntPtr.Zero);
+                var window=new IntPtr(Num(State(),popup.key));
+                Check(IsWindowVisible(window),popup.key+" opens before the preview test");
+                SendMessage(window,0x10,IntPtr.Zero,IntPtr.Zero);
+                Check(!IsWindowVisible(window),popup.key+" closes without leaving a visible panel");
+            }
+            form.Activate();
             var preview=HoverFixturePreview(dock);
+            Pump(380);
+            SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);
+            Check(IsWindowVisible(preview)&&Num(State(),"preview")==preview.ToInt64(),"preview survives pointer entry after tray, calendar and controls have closed");
             Check(PreviewShowsFixture(preview,false,"preview"),"hovering the Dock icon visibly presents both colored halves of the live application");
             form.SwapColors=true;form.Refresh();
             bool updated=PreviewShowsFixture(preview,true,"preview-updated");
@@ -403,7 +437,11 @@ class NativeRegression {
         }
     }
     [STAThread] static int Main(string[] args){root=Path.GetFullPath(args[0]);dir=Path.Combine(root,"data","tmp","native-regression");Directory.CreateDirectory(dir);File.WriteAllText(Path.Combine(dir,"checks.txt"),"");Process native=null,opening=null;Form fixture=null;IntPtr dock=IntPtr.Zero;Point original;GetCursorPos(out original);try{
-        SetProcessDpiAwarenessContext(new IntPtr(-4));Application.EnableVisualStyles();
+        // EnableVisualStyles initializes WinForms' DPI state; request physical
+        // pixel coordinates afterward so WinForms cannot reset our context.
+        Application.EnableVisualStyles();
+        if(!SetProcessDpiAwarenessContext(new IntPtr(-4))||GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext())!=2)
+            throw new Exception("Cannot enable physical-pixel pointer routing for the regression harness");
         native=Process.Start(new ProcessStartInfo(args.Length>1?args[1]:Path.Combine(root,"app","bin","DesktopVault.exe"),"--safe"){UseShellExecute=false,CreateNoWindow=true});
         for(int i=0;i<150;i++){Pump(80);var state=State();if(Num(state,"pid")==native.Id&&Num(state,"catalog")>0){dock=new IntPtr(Num(state,"dock"));break;}}
         Check(dock!=IntPtr.Zero,"native initializes and scans desktop");
@@ -442,8 +480,15 @@ class NativeRegression {
             File.WriteAllText(Path.Combine(dir,"results.json"),"{\"passed\":"+passed+",\"failed\":0}");return 0;
         }
         var initial=State();for(int i=0;i<40&&(!initial.ContainsKey("recycleQueryOk")||!(bool)initial["recycleQueryOk"]);i++){Pump(50);initial=State();}Check(initial.ContainsKey("recycleQueryOk")&&(bool)initial["recycleQueryOk"]&&Num(initial,"recycleItems")>=0,"recycle bin state is queried without changing its contents");Check(Num(initial,"recycleHitX")>0&&Num(initial,"recycleHitY")>0,"recycle bin has a Dock hit region");Check(Num(initial,"pins")==((System.Collections.ArrayList)json.Deserialize<Dictionary<string,object>>(File.ReadAllText(Path.Combine(root,"data","settings.json")))["dockPins"]).Count,"existing configured pins retained");Check(Num(initial,"catalog")>=100,"desktop catalog preserved");
-        SendMessage(dock,0x8028,new IntPtr(1),IntPtr.Zero);Pump(1400);var s=State();IntPtr panel=new IntPtr(Num(s,"panel"));Check(panel!=IntPtr.Zero&&IsWindowVisible(panel),"native main panel opens");IntPtr edit=FindWindowEx(panel,IntPtr.Zero,"Edit",null);Check(edit!=IntPtr.Zero&&IsWindowVisible(edit),"native search field exists and is visible");SendText(edit,0xC,IntPtr.Zero,"native-search-no-match");Pump(120);SendMessage(dock,0x8028,new IntPtr(6),IntPtr.Zero);Check(Num(State(),"filtered")==0,"native search filters catalog");Shot("search",panel);SendText(edit,0xC,IntPtr.Zero,"");Pump(180);Shot("panel",panel);
-        SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);s=State();Rect panelRect;GetWindowRect(panel,out panelRect);SetWindowPos(panel,new IntPtr(-1),0,0,0,0,0x13);SetForegroundWindow(panel);for(int i=0;i<30;i++){SetCursorPos(panelRect.L+(int)Num(s,"gridFirstX"),panelRect.T+(int)Num(s,"gridFirstY"));Pump(50);SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);s=State();if(Convert.ToDouble(s["gridHoverMix"])>.9)break;}Check(Convert.ToDouble(s["gridHoverMix"])>.9,"warehouse icon enlarges smoothly on hover");Shot("warehouse-hover",panel);SetCursorPos(panelRect.L+90,panelRect.T+85);Pump(800);SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);Check(Convert.ToDouble(State()["gridHoverMix"])<.02,"warehouse hover returns to rest after pointer leaves");
+        long animationsBefore=Num(State(),"animations");SendMessage(dock,0x8028,new IntPtr(1),IntPtr.Zero);Pump(1400);var s=State();IntPtr panel=new IntPtr(Num(s,"panel"));Check(panel!=IntPtr.Zero&&IsWindowVisible(panel),"native main panel opens");Check(Num(s,"animations")>animationsBefore,"panel opening flies from its Dock icon instead of cutting in");IntPtr edit=FindWindowEx(panel,IntPtr.Zero,"Edit",null);Check(edit!=IntPtr.Zero&&IsWindowVisible(edit),"native search field exists and is visible");SendText(edit,0xC,IntPtr.Zero,"native-search-no-match");Pump(120);SendMessage(dock,0x8028,new IntPtr(6),IntPtr.Zero);Check(Num(State(),"filtered")==0,"native search filters catalog");Shot("search",panel);SendText(edit,0xC,IntPtr.Zero,"");Pump(180);Shot("panel",panel);
+        long openCount=Num(s,"animations");
+        SendMessage(panel,0x10,IntPtr.Zero,IntPtr.Zero);Pump(90);
+        SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);s=State();
+        Check((bool)s["animationActive"]&&!IsWindowVisible(panel)&&Num(s,"animations")==openCount+1,"closing animates with the interactive panel hidden");
+        SendMessage(dock,0x312,new IntPtr(1),IntPtr.Zero);Pump(650);
+        SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);s=State();
+        Check(!(bool)s["animationActive"]&&IsWindowVisible(panel)&&Num(s,"animations")==openCount+2,"hotkey reverses a closing flight and hands off once");
+        Rect panelRect;GetWindowRect(panel,out panelRect);SetWindowPos(panel,new IntPtr(-1),0,0,0,0,0x13);SetForegroundWindow(panel);for(int i=0;i<30;i++){SetCursorPos(panelRect.L+(int)Num(s,"gridFirstX"),panelRect.T+(int)Num(s,"gridFirstY"));Pump(50);SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);s=State();if(Convert.ToDouble(s["gridHoverMix"])>.9)break;}Check(Convert.ToDouble(s["gridHoverMix"])>.9,"warehouse icon enlarges smoothly on hover");Shot("warehouse-hover",panel);SetCursorPos(panelRect.L+90,panelRect.T+85);Pump(800);SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);Check(Convert.ToDouble(State()["gridHoverMix"])<.02,"warehouse hover returns to rest after pointer leaves");
         SendMessage(dock,0x8028,new IntPtr(11),IntPtr.Zero);Pump(180);s=State();IntPtr calendar=new IntPtr(Num(s,"calendar"));Check(calendar!=IntPtr.Zero&&IsWindowVisible(calendar),"custom glass calendar opens");int month=(int)Num(s,"calendarMonth"),year=(int)Num(s,"calendarYear");SendMessage(dock,0x8028,new IntPtr(14),IntPtr.Zero);s=State();Check(Num(s,"calendarMonth")==month%12+1&&Num(s,"calendarYear")==year+(month==12?1:0),"calendar advances through month and year boundary");SendMessage(dock,0x8028,new IntPtr(15),IntPtr.Zero);Check(Num(State(),"calendarMonth")==month,"calendar navigates back");Shot("calendar",calendar);SendMessage(calendar,0x10,IntPtr.Zero,IntPtr.Zero);
         SendMessage(dock,0x8028,new IntPtr(10),IntPtr.Zero);Pump(200);s=State();IntPtr controls=new IntPtr(Num(s,"controls"));Check(controls!=IntPtr.Zero&&IsWindowVisible(controls),"custom control center opens");for(int i=0;i<80;i++){Pump(100);SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);s=State();if(s.ContainsKey("quickBusy")&&!(bool)s["quickBusy"])break;}Check(s.ContainsKey("quick")&&((Dictionary<string,object>)s["quick"]).ContainsKey("brightness"),"control center queries real brightness capability without changing it");Shot("control-center",controls);SendMessage(dock,0x8028,new IntPtr(13),IntPtr.Zero);Pump(160);Shot("wifi",controls);SendMessage(controls,0x10,IntPtr.Zero,IntPtr.Zero);
         SendMessage(dock,0x8028,new IntPtr(12),IntPtr.Zero);Pump(350);s=State();IntPtr trayPanel=new IntPtr(Num(s,"trayPanel"));Check(trayPanel!=IntPtr.Zero&&IsWindowVisible(trayPanel),"custom system tray opens without exposing taskbar");Shot("tray",trayPanel);
@@ -459,6 +504,8 @@ class NativeRegression {
         fixture.Show();ShowWindow(fixture.Handle,5);fixture.Activate();SetForegroundWindow(fixture.Handle);Pump(700);
         SendMessage(dock,0x8028,new IntPtr(3),IntPtr.Zero);Pump(300);
         Check(IsWindowVisible(fixture.Handle),"fixture is actually visible before capture");PostMessage(dock,0x8004,new IntPtr(1),fixture.Handle);Pump(100);Shot("minimize-frame",fixture.Handle);Check(AnimationSettled(dock,fixture.Handle,true),"minimize transitions real native window");
+        SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);s=State();
+        Check(Num(s,"snapshotBytes")>0&&Num(s,"snapshotBytes")<=Num(s,"snapshotBudget")&&Num(s,"snapshotBudget")==16*1024*1024,"cached window shares a bounded 16 MiB snapshot budget");
         CheckRestoreOrder(dock,native.Id,fixture.Handle,"cached restore");
         SendMessage(dock,0x8028,new IntPtr(3),IntPtr.Zero);Pump(100);s=State();Check(Num(s,"animations")>=2,"both animations use native renderer");
         var originalBounds=fixture.Bounds;var work=Screen.PrimaryScreen.WorkingArea;

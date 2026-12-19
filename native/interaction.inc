@@ -17,9 +17,17 @@
             invalidateCapture();genie.reset();
         }
         if(!safe&&initialized&&flag("hideDesktopIcons"))helper(desired?L"show":L"hide");
+        // Remote/RustDesk sessions keep the Dock resident, but never beside
+        // Explorer's real taskbar: check live presence here so enabling this
+        // mode does not flash the Dock over a visible system taskbar.
+        bool replace=!safe&&flag("dockReplaceTaskbar");
+        bool yieldToTaskbar=replace&&(refreshTaskbarPresence(n,true)||n<dockYieldUntil);
         for(auto*d:shellDisplays()){
             DisplayScope scope(*this,d);d->dockRegionRect={-1,-1,-1,-1};d->revealTarget=d->reveal=desired?1.f:0.f;
-            if(desired){ShowWindow(d->dock.h,SW_SHOWNOACTIVATE);d->topShown=flag("topbarEnabled");ShowWindow(d->top.h,d->topShown?SW_SHOWNOACTIVATE:SW_HIDE);}
+            if(desired&&!dockMustYieldToTaskbar(nativeTraySession(),replace,yieldToTaskbar)){
+                ShowWindow(d->dock.h,SW_SHOWNOACTIVATE);
+            }else if(desired)d->reveal=d->revealTarget=0;
+            if(desired){d->topShown=flag("topbarEnabled");ShowWindow(d->top.h,d->topShown?SW_SHOWNOACTIVATE:SW_HIDE);}
             paint(d->dock);paint(d->top);
         }
         pacing(false);dump();
@@ -88,6 +96,13 @@
         j["warehouseHitX"]=(int)((screen().dockPanelHit.left+screen().dockPanelHit.right)/2*screen().dock.scale);
         j["warehouseHitY"]=(int)((screen().dockPanelHit.top+screen().dockPanelHit.bottom)/2*screen().dock.scale);
         j["remoteCompatibility"]=remoteMode;j["desktopRequests"]=(long long)desktopRequests;j["desktopMethod"]=desktopMethod;
+        auto trayArea=topbarAreas(screen().top.surface->width()).tray;
+        j["topTrayHitX"]=(int)((trayArea.left+trayArea.right)*screen().top.scale/2);
+        j["dockTrayHitX"]=(int)((screen().dockTrayHit.left+screen().dockTrayHit.right)*screen().dock.scale/2);
+        j["dockTrayHitY"]=(int)((screen().dockTrayHit.top+screen().dockTrayHit.bottom)*screen().dock.scale/2);
+        j["traySource"]=trayItems["src"].str();
+        j["trayMode"]=settings["trayPanel"].str("host");
+        j["replaceTaskbar"]=flag("dockReplaceTaskbar");
         j["desktopHitX"]=(int)((screen().dockDesktopHit.left+screen().dockDesktopHit.right)/2*screen().dock.scale);
         j["desktopHitY"]=(int)((screen().dockDesktopHit.top+screen().dockDesktopHit.bottom)/2*screen().dock.scale);
         j["weatherHitX"]=(int)((screen().dockWeatherHit.left+screen().dockWeatherHit.right)/2*screen().dock.scale);

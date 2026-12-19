@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -199,18 +199,39 @@ public static partial class DesktopIcons
         }
         else if (m != "query") return "BADMODE";
 
-        // 多显示器副任务栏
+        // 多显示器副任务栏（只处理 Explorer 自己的窗口）
+        uint trayPid;
+        GetWindowThreadProcessId(tray, out trayPid);
         EnumWindows((hwnd, state) => {
+            uint ownerPid;
+            GetWindowThreadProcessId(hwnd, out ownerPid);
+            if (ownerPid != trayPid) return true;
             var name = new StringBuilder(128);
             GetClassName(hwnd, name, name.Capacity);
             if (name.ToString() == "Shell_SecondaryTrayWnd") {
-                if (m == "hide") ShowWindow(hwnd, 0);
-                else if (m == "show") ShowWindow(hwnd, 5);
+                if (m == "hide") ShowWindowAsync(hwnd, SwHide);
+                else if (m == "show") ShowWindowAsync(hwnd, SwShowNa);
             }
             return true;
         }, IntPtr.Zero);
 
         bool after = IsWindowVisible(tray);
+        if (m == "hide") {
+            if (IsWindowVisible(tray)) {
+            // ShowWindow posts to Explorer's UI thread. Wait for the visibility
+            // flip and re-send the hide until it lands, so HIDDEN is a truthful
+            // reply to the native side instead of a short-lived false failure.
+            var settle = Stopwatch.StartNew();
+            int hiddenStreak = 0;
+            do {
+                if (IsWindowVisible(tray)) { hiddenStreak = 0; ShowWindowAsync(tray, SwHide); }
+                else if (++hiddenStreak >= 4) break;
+                Pause(20);
+            } while (settle.ElapsedMilliseconds < 900);
+            }
+            after = IsWindowVisible(tray);
+            if (after) return "FAILED";
+        }
         if (m == "hide" && after) return "FAILED";
         if (m == "show" && !after) return "FAILED";
 
@@ -232,15 +253,29 @@ public static partial class DesktopIcons
 
     // 任务栏窗口整块滑到屏幕外（自动隐藏的收回位）时返回 true。
     // 注意 IsWindowVisible 对它仍然是 true —— 收起 ≠ 不可见，必须看几何位置。
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
     private static bool TaskbarOffscreen(IntPtr tray)
     {
         NATIVE_RECT r;
         if (!GetWindowRect(tray, out r)) return false;
-        int screenW = GetSystemMetrics(0);
-        int screenH = GetSystemMetrics(1);
-        if (r.Bottom <= 0 || r.Top >= screenH - 4) return true;
-        if (r.Right <= 0 || r.Left >= screenW - 4) return true;
-        return false;
+        var info = new SHELL_MONITORINFO { Size = Marshal.SizeOf(typeof(SHELL_MONITORINFO)) };
+        if (!GetMonitorInfo(MonitorFromWindow(tray, 2), ref info)) return false;
+        // Use the taskbar's own monitor, not the primary screen metrics: on a
+        // secondary monitor (or vertical taskbar) the old GetSystemMetrics test
+        // declared a fully visible taskbar "offscreen".
+        NATIVE_RECT mon = info.Monitor;
+        long left = Math.Max(r.Left, mon.Left), top = Math.Max(r.Top, mon.Top);
+        long right = Math.Min(r.Right, mon.Right), bottom = Math.Min(r.Bottom, mon.Bottom);
+        long visibleW = right - left, visibleH = bottom - top;
+        if (visibleW <= 0 || visibleH <= 0) return true;
+        // Auto-hide leaves a 2-DIP activation strip at the edge. At 250% DPI that
+        // strip is 5 px thick; compare the short axis against a DPI-scaled margin.
+        double scale = 1.0;
+        uint dpi = GetDpiForWindow(tray);
+        if (dpi >= 96) scale = dpi / 96.0;
+        int minThickness = Math.Max(6, (int)Math.Round(8.0 * scale));
+        bool horizontal = (r.Right - r.Left) >= (r.Bottom - r.Top);
+        return (horizontal ? visibleH : visibleW) < minThickness;
     }
 
     [StructLayout(LayoutKind.Sequential)]

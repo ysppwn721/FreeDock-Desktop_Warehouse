@@ -16,10 +16,16 @@ class NativeMultiDisplayRegression {
  [StructLayout(LayoutKind.Sequential)] struct Point {public int X,Y;}
  [StructLayout(LayoutKind.Sequential)] struct Rect {public int Left,Top,Right,Bottom;}
  [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr c);
+ [DllImport("user32.dll")] static extern IntPtr GetThreadDpiAwarenessContext();
+ [DllImport("user32.dll")] static extern int GetAwarenessFromDpiAwarenessContext(IntPtr c);
  [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
  [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h,int cmd);
  [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+ [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int width,int height,uint flags);
+ [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h,int index);
+ [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rect r);
  [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
  [DllImport("user32.dll")] static extern bool GetCursorPos(out Point p);
@@ -39,7 +45,9 @@ class NativeMultiDisplayRegression {
  static int WindowCount(string key,string path){foreach(Dictionary<string,object> i in (ArrayList)Display(key)["items"])if(string.Equals((string)i["path"],path,StringComparison.OrdinalIgnoreCase))return (int)N(i,"windows");return 0;}
  static void IconFixture(string path,string source){File.WriteAllText(Path.Combine(root,"data","tmp","native-custom-icon-fixture.json"),json.Serialize(new{path=path,source=source}));}
  [STAThread] static int Main(string[] args){
-  SetProcessDpiAwarenessContext(new IntPtr(-4));Application.EnableVisualStyles();root=Path.GetFullPath(args[0]);dir=Path.Combine(root,"data","tmp","native-multidisplay-regression");Directory.CreateDirectory(dir);File.WriteAllText(Path.Combine(dir,"checks.txt"),"");Point cursor;GetCursorPos(out cursor);
+  Application.EnableVisualStyles();
+  if(!SetProcessDpiAwarenessContext(new IntPtr(-4))||GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext())!=2)throw new Exception("Cannot enable physical-pixel pointer routing for the regression harness");
+  root=Path.GetFullPath(args[0]);dir=Path.Combine(root,"data","tmp","native-multidisplay-regression");Directory.CreateDirectory(dir);File.WriteAllText(Path.Combine(dir,"checks.txt"),"");Point cursor;GetCursorPos(out cursor);
   byte[] original=File.ReadAllBytes(Path.Combine(root,"data","settings.json"));Form left=null,right=null;
   try{
    app=Process.Start(new ProcessStartInfo(args[1],"--safe"){UseShellExecute=false,CreateNoWindow=true});
@@ -67,6 +75,21 @@ class NativeMultiDisplayRegression {
    Check(Wait(()=>Convert.ToDouble(Display("fixture-primary")["reveal"])>.9&&Convert.ToDouble(Display("fixture-second")["reveal"])<.05,5000),"bottom-edge reveal affects only the pointed display");
    if(!SetCursorPos(mid+area.Width/4,area.Bottom-2))throw new Exception("Cannot position cursor for the secondary edge fixture");
    Check(Wait(()=>Convert.ToDouble(Display("fixture-second")["reveal"])>.9&&Convert.ToDouble(Display("fixture-primary")["reveal"])<.05,5000),"moving to the second bottom edge leaves the first dock independent");
+   int center=mid+area.Width/4, bottom=area.Bottom-140;
+   Layouts(Layout("fixture-primary",area.Left,area.Top,mid,area.Bottom,1),Layout("fixture-second",mid,area.Top,area.Right,bottom,1.5));
+   SetCursorPos(center,bottom-300);
+   Check(Wait(()=>Convert.ToDouble(Display("fixture-second")["reveal"])<.01,2500),"secondary dock settles hidden before entry");
+   Check(SetWindowPos(secondDock,new IntPtr(-2),0,0,0,0,0x13),"simulate a lost topmost style without moving the dock");
+   var foreground=GetForegroundWindow();
+   SetCursorPos(center,bottom-5);
+   Check(Wait(()=>Convert.ToDouble(Display("fixture-second")["reveal"])>.9,1200),"150 percent scale accepts edge entry five physical pixels from the bottom");
+   Check((GetWindowLong(secondDock,-20)&8)!=0&&WindowFromPoint(new Point{X=center,Y=bottom-45})==secondDock,"edge reveal repairs stacking and the dock receives input");
+   Check(GetForegroundWindow()==foreground,"revealing the dock preserves foreground focus");
+   SetCursorPos(center,bottom-9);Pump(800);
+   Check(Convert.ToDouble(Display("fixture-second")["reveal"])>.9,"crossing the gap below the dock does not retract it");
+   SetCursorPos(center,bottom-300);
+   Check(Wait(()=>Convert.ToDouble(Display("fixture-second")["reveal"])<.01,2500),"leaving the dock still auto-hides it");
+   Layouts(Layout("fixture-primary",area.Left,area.Top,mid,area.Bottom,1),Layout("fixture-second",mid,area.Top,area.Right,area.Bottom,1.5));
    left.Bounds=new Rectangle(mid+180,area.Top+220,500,360);Pump(150);Op(3);
    Check(Wait(()=>WindowCount("fixture-primary",exe)==0&&WindowCount("fixture-second",exe)==2,5000),"moving a window between displays updates its dock grouping");
    SendMessage(dock,0x218,new IntPtr(4),IntPtr.Zero);

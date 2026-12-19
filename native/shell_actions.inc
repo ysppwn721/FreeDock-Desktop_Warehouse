@@ -5,7 +5,21 @@
     void topContext(float x){
         auto areas=topbarAreas(screen().top.surface->width());
         Window& bar=screen().top;
-        if(contains(areas.manager,x,15)){
+        if(x<areas.cornerLeft.right){cornerMenu(true);return;}
+        if(x>=areas.cornerRight.left){cornerMenu(false);return;}
+        if(areas.desktop.right>areas.desktop.left&&contains(areas.desktop,x,15)){showDesktop();return;}
+        if(areas.notices.right>areas.notices.left&&contains(areas.notices,x,15)){toggleNotificationCenter();return;}
+        if(areas.wifi.right>areas.wifi.left&&contains(areas.wifi,x,15)){controlPageFromBar("wifi");return;}
+        if(areas.bluetooth.right>areas.bluetooth.left&&contains(areas.bluetooth,x,15)){controlPageFromBar("bluetooth");return;}
+        if(contains(areas.clipboard,x,15)){
+            int id=popup(bar,{{L"打开剪贴板历史",1},{L"清空未固定条目",2},{L"暂停记录剪贴板",3}});
+            if(id==1)toggleClipboardPanel();if(id==2)clipboardClearUnpinned();if(id==3){settings["clipboardHistoryEnabled"]=false;save();syncClipboardListener();paintShells();}
+            return;
+        }
+        if(contains(areas.resources,x,15)){
+            int id=popup(bar,{{L"任务管理器",1},{L"资源监视器",2},{L"关闭",3}});
+            if(id==1&&!safe)launch(L"taskmgr.exe");if(id==2&&!safe)launch(L"resmon.exe");if(id==3)closePopovers();
+        }else if(contains(areas.manager,x,15)){
             int id=popup(bar,{{L"打开任务管理器",1},{L"打开资源监视器",2}});
             if(id&&!safe)launch(id==1?L"taskmgr.exe":L"resmon.exe");
         }else if(contains(areas.controls,x,15)){

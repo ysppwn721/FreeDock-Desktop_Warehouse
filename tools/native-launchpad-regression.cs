@@ -108,11 +108,14 @@ class NativeLaunchpadRegression {
     static void FillFolderDialog(string caption,string text){
         IntPtr dialog=IntPtr.Zero,field=IntPtr.Zero;
         for(int i=0;i<80&&field==IntPtr.Zero;i++){
-            Pump(30);dialog=FindWindowEx(IntPtr.Zero,IntPtr.Zero,"STATIC",caption);
-            if(dialog!=IntPtr.Zero&&IsWindowVisible(dialog)&&GetWindowThreadProcessId(dialog,IntPtr.Zero)==GetWindowThreadProcessId(panel,IntPtr.Zero))
+            Pump(30);dialog=IntPtr.Zero;
+            while((dialog=FindWindowEx(IntPtr.Zero,dialog,"STATIC",caption))!=IntPtr.Zero){
+                if(!IsWindowVisible(dialog)||GetWindowThreadProcessId(dialog,IntPtr.Zero)!=GetWindowThreadProcessId(panel,IntPtr.Zero))continue;
                 field=FindWindowEx(dialog,IntPtr.Zero,"EDIT",null);
+                if(field!=IntPtr.Zero)break;
+            }
         }
-        if(field==IntPtr.Zero||SendText(field,0xC,IntPtr.Zero,text)==IntPtr.Zero)throw new Exception("Cannot fill folder dialog "+caption);
+        if(field==IntPtr.Zero||SendText(field,0xC,IntPtr.Zero,text)==IntPtr.Zero)throw new Exception("Cannot fill folder dialog "+caption+" panel="+panel+" visible="+IsWindowVisible(panel)+" dialog="+dialog+" field="+field);
         PostMessage(dialog,0x111,new IntPtr(1),IntPtr.Zero);
         for(int i=0;i<80&&IsWindowVisible(dialog);i++)Pump(30);
         if(IsWindowVisible(dialog))throw new Exception("Folder dialog did not close "+caption);
@@ -193,7 +196,11 @@ class NativeLaunchpadRegression {
             mouse_event(2,0,0,0,UIntPtr.Zero);mouse_event(4,0,0,0,UIntPtr.Zero);Pump(300);
             state=State();bool pinned=false;foreach(Dictionary<string,object> item in (ArrayList)state["dockItems"])if(((string)item["name"]).StartsWith("Launchpad Fixture"))pinned=true;
             Check(pinned,"application context menu pins its launch target in the safe instance");
-            double scale=GetDpiForWindow(panel)/96.0;Click((int)(90*scale),(int)(141*scale));Check((string)State()["appSection"]=="pinned"&&Num(State(),"appFiltered")==1,"pinned category lists the selected fixture");
+            double scale=GetDpiForWindow(panel)/96.0;
+            // Sidebar order: 全部应用(86) 常用应用(125) 已固定到 Dock(164) 最近打开(203).
+            Click((int)(90*scale),(int)(141*scale));state=State();
+            Check((string)state["appSection"]=="frequent"&&Num(state,"appFiltered")==0,"frequent category starts empty before any launch is recorded");
+            Click((int)(90*scale),(int)(180*scale));state=State();Check((string)state["appSection"]=="pinned"&&Num(state,"appFiltered")==1,"pinned category lists the selected fixture");
             Click((int)(90*scale),(int)(102*scale));Search("Launchpad Fixture 001");state=State();Check(Num(state,"appFiltered")==1,"search selects a single launch target");
             Click((int)Num(state,"appFirstX"),(int)Num(state,"appFirstY"));
             for(int i=0;i<160;i++){
@@ -203,7 +210,13 @@ class NativeLaunchpadRegression {
             Check(launched!=null,"single click shows the disposable application window");Check(!IsWindowVisible(panel),"launchpad closes after launching the application");
             Pump(800);launched.Refresh();Check(IsWindowVisible(launched.MainWindowHandle),"real application remains visible after animation handoff");launched.CloseMainWindow();launched.WaitForExit(3000);
             SendMessage(dock,0x8028,new IntPtr(25),IntPtr.Zero);state=State();Check((string)state["appSection"]=="all"&&Num(state,"appFiltered")==Num(state,"appCount"),"reopening clears the previous search");
-            Click((int)(90*scale),(int)(180*scale));Check(Num(State(),"appFiltered")>=1,"recent category includes an application launched from the grid");
+            Click((int)(90*scale),(int)(219*scale));Check(Num(State(),"appFiltered")>=1,"recent category includes an application launched from the grid");
+            // 常用应用: the launched app is ranked first and carries its launch count.
+            Click((int)(90*scale),(int)(141*scale));state=State();
+            var frequent=Results(state);Check((string)state["appSection"]=="frequent"&&frequent.Count>=1&&((string)((Dictionary<string,object>)frequent[0])["name"]).StartsWith("Launchpad Fixture 001"),"frequent category lists the launched application first");
+            Check(Num(state,"appFrequentMax")>=1,"frequent ranking records how often an app was launched");
+            Search("Launchpad Fixture 001");Check(Num(State(),"appFiltered")==1,"frequent category can be searched");
+            Click((int)(90*scale),(int)(102*scale));Search("");
             Rect r;GetWindowRect(panel,out r);Click((int)((r.R-r.L)-110*scale),(int)(31*scale));Check(!(bool)State()["launchpad"]&&Num(State(),"catalog")==desktop,"desktop warehouse is accessible after using launchpad");
             SendMessage(dock,0x8028,new IntPtr(25),IntPtr.Zero);Root();string f10=FixtureKey(10),f11=FixtureKey(11),f12=FixtureKey(12),f13=FixtureKey(13);long foldersBefore=Num(State(),"appFolders");
             Drag(f11,f10,false);state=State();Check(ResultIndex(state,f11)<ResultIndex(state,f10)&&Num(state,"appFolders")==foldersBefore,"quick drag reorders icons without accidentally creating a folder");

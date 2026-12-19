@@ -12,7 +12,15 @@
 
 struct Screenshot {
     HWND hwnd=nullptr;DWORD pid=0;RECT rect={};int w=0,h=0;uint64_t at=0;std::vector<uint8_t> pixels;
-    bool valid(HWND h)const{DWORD p=0;GetWindowThreadProcessId(h,&p);return hwnd==h&&p==pid&&IsWindow(h)&&now()-at<180000&&!pixels.empty();}
+    // A minimized window keeps showing its last composited frame until it is
+    // restored. Do not age that frame out on a timer: a long-minimized window
+    // is still restorable with the same animation as one minimized a moment
+    // ago. Handle/PID ownership and destruction invalidate the cache instead.
+    bool valid(HWND h)const{DWORD p=0;GetWindowThreadProcessId(h,&p);return hwnd==h&&p==pid&&IsWindow(h)&&!pixels.empty();}
+    // Warm frames describe a visible window whose content can change at any
+    // time. Only their age is bounded; minimized frames stay valid until their
+    // animation consumes them (see valid above).
+    bool fresh(HWND h)const{return valid(h)&&now()-at<30000;}
 };
 
 // Invoked only on the worker. WGC captures the compositor surface belonging to
@@ -75,6 +83,12 @@ public:
             DwmFlush();
         }
         auto shot=grab(host.hwnd);
+        if(shot.pixels.empty()){
+            // DWM may need one more composition pass before the retained frame of a
+            // freshly minimized (often maximized) window becomes available.
+            Sleep(45);DwmUpdateThumbnailProperties(host.thumbnail,&props);DwmFlush();
+            shot=grab(host.hwnd);
+        }
         DWORD currentPid=0;GetWindowThreadProcessId(hwnd,&currentPid);
         if(shot.pixels.empty()||pid!=currentPid||!IsIconic(hwnd)||(GetWindowDisplayAffinity(hwnd,&affinity)&&affinity!=WDA_NONE))return {};
         // A compositor with no retained frame displays the black host backing.

@@ -98,7 +98,7 @@
         return true;
     }
     void launchApplication(const std::wstring& path){
-        if(animation.active)finishAnimation();
+        if(animation.active&&animation.ownPanel)finishAnimation();
         if(motion()&&startMinimized(path))return;
         if(lower(path).rfind(L"shell:appsfolder\\",0)==0)launch(L"explorer.exe",path);
         else launch(path);
@@ -134,9 +134,12 @@
             }
             if(h){
                 bool presenting=(animation.active&&animation.target==h)||pendingRestore==h;
-                if(closing||!presenting){
+                // Keep launches queued through a short panel close or another restore.
+                // Bound the wait so a busy renderer cannot hold an app indefinitely.
+                bool defer=item.animate&&motion()&&(animation.active||pendingRestore)&&n-item.started<1200;
+                if(closing||(!presenting&&!defer)){
                     HWND foreground=GetForegroundWindow();
-                    if(closing||!item.animate||!motion()||animation.active||
+                    if(closing||!item.animate||!motion()||animation.active||pendingRestore||
                         (foreground&&foreground!=item.foreground&&foreground!=h&&!appWindow(foreground)))
                         ShowWindowAsync(h,SW_SHOWNOACTIVATE);
                     else restore(h);
@@ -156,9 +159,9 @@
         if(pendingRestore&&(closing||n-pendingRestoreAt>550)){
             HWND h=pendingRestore;pendingRestore=nullptr;DWORD pid=0;GetWindowThreadProcessId(h,&pid);
             if(pid==pendingRestorePid&&IsIconic(h)&&IsWindowVisible(h)){
-                HWND foreground=GetForegroundWindow();
-                if(closing||!motion()||(foreground&&foreground!=pendingRestoreForeground&&foreground!=h&&!appWindow(foreground)))
-                    ShowWindowAsync(h,SW_SHOWNOACTIVATE);
+                // pendingRestore is only armed by an explicit restore request, so a
+                // foreground change during the wait must not strand the window.
+                if(closing||!motion())ShowWindowAsync(h,SW_SHOWNOACTIVATE);
                 else focus(h);
             }
         }

@@ -6,6 +6,8 @@
 #include <winrt/Windows.Devices.Enumeration.h>
 #include <winrt/Windows.Devices.Bluetooth.h>
 #include <winrt/Windows.Media.Control.h>
+#include <winrt/Windows.Storage.Streams.h>
+#include "media_cover.h"
 
 // Only called by the lazily created MTA control worker. Async requests have a
 // deadline; no system permission request or device discovery/pairing is started.
@@ -37,8 +39,29 @@ inline bool bluetoothSet(bool on){using namespace winrt::Windows::Devices::Radio
 inline Json mediaState(){
     using namespace winrt::Windows::Media::Control;Json j=Json::Object{};j["available"]=false;
     try{auto manager=controlAwait(GlobalSystemMediaTransportControlsSessionManager::RequestAsync());auto session=manager.GetCurrentSession();if(!session)return j;auto info=session.GetPlaybackInfo();auto controls=info.Controls();auto properties=controlAwait(session.TryGetMediaPropertiesAsync());
-        j["available"]=true;j["app"]=utf8(std::wstring(session.SourceAppUserModelId()));j["title"]=utf8(std::wstring(properties.Title()));j["artist"]=utf8(std::wstring(properties.Artist()));j["playing"]=info.PlaybackStatus()==GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+        j["available"]=true;j["app"]=utf8(std::wstring(session.SourceAppUserModelId()));j["title"]=utf8(std::wstring(properties.Title()));j["artist"]=utf8(std::wstring(properties.Artist()));j["album"]=utf8(std::wstring(properties.AlbumTitle()));j["playing"]=info.PlaybackStatus()==GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
         j["play"]=controls.IsPlayPauseToggleEnabled();j["prev"]=controls.IsPreviousEnabled();j["next"]=controls.IsNextEnabled();
+        // Album artwork from the same SMTC media properties; re-encoded to a small PNG data URI for D2D.
+        try{
+            auto reference=properties.Thumbnail();
+            if(reference){
+                auto stream=controlAwait(reference.OpenReadAsync(),1200);
+                if(stream){
+                    uint64_t total=stream.Size();
+                    if(total>0&&total<=2u*1024*1024){
+                        using winrt::Windows::Storage::Streams::DataReader;
+                        DataReader reader(stream.GetInputStreamAt(0));
+                        uint32_t loaded=controlAwait(reader.LoadAsync((uint32_t)total),1200);
+                        if(loaded>0&&loaded<=2u*1024*1024){
+                            std::vector<BYTE> bytes(loaded);
+                            reader.ReadBytes(winrt::array_view<BYTE>(bytes));
+                            std::string cover=makeCoverDataUri(bytes,128,220000);
+                            if(!cover.empty())j["cover"]=std::move(cover);
+                        }
+                    }
+                }
+            }
+        }catch(...){}
     }catch(...){j["error"]="暂时无法读取播放信息";}return j;
 }
 inline bool mediaCommand(const std::string&command,const std::string&expected){

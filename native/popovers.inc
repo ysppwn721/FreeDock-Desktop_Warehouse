@@ -1,5 +1,5 @@
     uint64_t trayHideAt=0,trayClickCount=0;bool trayIgnoreRelease=false;std::string trayLastButton;
-    void closePopovers(HWND except=nullptr){trayContext=false;trayContextLowered=false;trayHideAt=0;for(Window*w:{&calendarWindow,&controlWindow,&trayWindow})if(w->h&&w->h!=except)ShowWindow(w->h,SW_HIDE);}
+    void closePopovers(HWND except=nullptr){trayContext=false;trayContextLowered=false;trayHideAt=0;for(Window*w:{&calendarWindow,&controlWindow,&trayWindow,&resourcesWindow,&clipboardWindow,&notificationCenterWindow})if(w->h&&w->h!=except)ShowWindow(w->h,SW_HIDE);}
     static constexpr int ControlWidth=404,ControlHeight=650;
     float controlScale(float dpiScale,const RECT& work)const{
         return std::min({dpiScale,(work.right-work.left-16.f)/ControlWidth,(work.bottom-work.top-16.f)/ControlHeight});
@@ -15,20 +15,40 @@
     void popButton(Surface&s,int kind,D2D1_RECT_F r,std::wstring label,std::function<void()>fn,bool selected=false){s.fill(r,selected?accent(.20f):color(1,1,1,.48f),9);s.stroke(r,color(1,1,1,.65f),9);s.text(label,r,11,selected?accent():color(.23f,.40f,.54f),selected,DWRITE_TEXT_ALIGNMENT_CENTER);panelHits[kind].emplace_back(r,std::move(fn));}
     void popHeader(Surface&s,int kind,std::wstring label,std::wstring subtitle){float w=s.width();s.glass(box(1,1,w-2,s.height()-2),20,.86f);s.text(label,box(23,13,w-72,34),19,color(.14f,.28f,.41f),true);s.text(subtitle,box(24,47,w-50,25),10,color(.39f,.54f,.65f));auto r=box(w-48,15,30,30);s.text(L"×",r,20,color(.35f,.51f,.63f),false,DWRITE_TEXT_ALIGNMENT_CENTER);panelHits[kind].emplace_back(r,[this,kind]{Window*w=kind==8?&calendarWindow:kind==9?&controlWindow:&trayWindow;ShowWindow(w->h,SW_HIDE);});}
 #include "control_center.inc"
-    void showCalendar(bool fromDock=false){if(calendarWindow.h&&IsWindowVisible(calendarWindow.h)&&displayForHwnd(calendarWindow.h)==&screen()){ShowWindow(calendarWindow.h,SW_HIDE);return;}SYSTEMTIME st;GetLocalTime(&st);calendarMonth=st.wMonth;calendarYear=st.wYear;calendarDay=st.wDay;togglePopover(calendarWindow,370,492,fromDock);}
+    void showCalendar(bool fromDock=false){if(calendarWindow.h&&IsWindowVisible(calendarWindow.h)&&displayForHwnd(calendarWindow.h)==&screen()){ShowWindow(calendarWindow.h,SW_HIDE);return;}SYSTEMTIME st;GetLocalTime(&st);calendarMonth=st.wMonth;calendarYear=st.wYear;calendarDay=st.wDay;togglePopover(calendarWindow,370,calendarWorldHeight(),fromDock);}
     void calendarStep(int delta){calendarMonth+=delta;if(calendarMonth<1){calendarMonth=12;--calendarYear;}if(calendarMonth>12){calendarMonth=1;++calendarYear;}calendarDay=0;paint(calendarWindow);}
     void drawCalendar(Surface&s){float w=s.width();panelHits[8].clear();s.glass(box(1,1,w-2,s.height()-2),20,.86f);SYSTEMTIME today;GetLocalTime(&today);wchar_t tm[20],date[80];swprintf_s(tm,L"%02d:%02d",today.wHour,today.wMinute);const wchar_t*week[]={L"星期日",L"星期一",L"星期二",L"星期三",L"星期四",L"星期五",L"星期六"};swprintf_s(date,L"%d年%d月%d日  %s",today.wYear,today.wMonth,today.wDay,week[today.wDayOfWeek]);s.text(tm,box(24,12,w-80,62),39,color(.17f,.35f,.49f));s.text(date,box(26,73,w-52,28),11,color(.38f,.54f,.66f));auto close=box(w-46,18,28,30);s.text(L"×",close,20,color(.35f,.5f,.63f),false,DWRITE_TEXT_ALIGNMENT_CENTER);panelHits[8].emplace_back(close,[this]{ShowWindow(calendarWindow.h,SW_HIDE);});s.line(22,112,w-22,112,color(.64f,.78f,.88f,.4f));
         s.text(std::to_wstring(calendarYear)+L"年 "+std::to_wstring(calendarMonth)+L"月",box(26,124,176,31),18,color(.16f,.32f,.46f),true);popButton(s,8,box(w-108,124,34,30),L"‹",[this]{calendarStep(-1);});popButton(s,8,box(w-64,124,34,30),L"›",[this]{calendarStep(1);});const wchar_t*days[]={L"一",L"二",L"三",L"四",L"五",L"六",L"日"};float cell=(w-40)/7;for(int i=0;i<7;++i)s.text(days[i],box(20+i*cell,165,cell,28),10,color(.40f,.56f,.68f),false,DWRITE_TEXT_ALIGNMENT_CENTER);
         SYSTEMTIME first={};first.wYear=(WORD)calendarYear;first.wMonth=(WORD)calendarMonth;first.wDay=1;FILETIME ft;SystemTimeToFileTime(&first,&ft);FileTimeToSystemTime(&ft,&first);int offset=(first.wDayOfWeek+6)%7;int count=calendarMonth==2?28+(calendarYear%4==0&&(calendarYear%100!=0||calendarYear%400==0)):calendarMonth==4||calendarMonth==6||calendarMonth==9||calendarMonth==11?30:31;
         for(int day=1;day<=count;++day){int pos=offset+day-1;auto r=box(20+(pos%7)*cell,197+(pos/7)*36.f,cell,34);bool current=calendarYear==today.wYear&&calendarMonth==today.wMonth&&day==today.wDay;bool selected=day==calendarDay;auto circle=box(r.left+(cell-30)/2,r.top+2,30,30);if(current)s.fill(circle,accent(),15);else if(selected)s.fill(circle,accent(.17f),15);s.text(std::to_wstring(day),r,12,current?color(1,1,1):color(.21f,.36f,.49f),current||selected,DWRITE_TEXT_ALIGNMENT_CENTER);panelHits[8].emplace_back(r,[this,day]{calendarDay=day;paint(calendarWindow);});}
-        if(calendarDay)s.text(std::to_wstring(calendarMonth)+L"月"+std::to_wstring(calendarDay)+L"日",box(26,416,130,24),11,color(.37f,.54f,.66f));popButton(s,8,box(w-101,415,74,28),L"回到今天",[this]{SYSTEMTIME n;GetLocalTime(&n);calendarYear=n.wYear;calendarMonth=n.wMonth;calendarDay=n.wDay;paint(calendarWindow);});popButton(s,8,box(22,455,(w-54)/2,27),L"日期与时间设置",[]{launch(L"ms-settings:dateandtime");});popButton(s,8,box((w+10)/2,455,(w-54)/2,27),L"Windows 通知中心",[]{chord('N',false,true);});
+        if(calendarDay)s.text(std::to_wstring(calendarMonth)+L"月"+std::to_wstring(calendarDay)+L"日",box(26,416,130,24),11,color(.37f,.54f,.66f));popButton(s,8,box(w-101,415,74,28),L"回到今天",[this]{SYSTEMTIME n;GetLocalTime(&n);calendarYear=n.wYear;calendarMonth=n.wMonth;calendarDay=n.wDay;paint(calendarWindow);});popButton(s,8,box(22,455,(w-54)/2,27),L"日期与时间设置",[]{launch(L"ms-settings:dateandtime");});popButton(s,8,box((w+10)/2,455,(w-54)/2,27),L"Windows 通知中心",[]{chord('N',false,true);});drawWorldClockSection(s);
     }
     void trayPageStep(int delta){int pages=std::max(1,((int)trayItems["items"].items().size()+14)/15);trayPage=std::clamp(trayPage+delta,0,pages-1);paint(trayWindow);}
+    bool useTrayHost()const{return settings["trayPanel"].str("host")=="host";}
     void trayMenu(bool fromDock=true){
-        if(!safe&&(settings["trayPanel"].str("host")=="native"||!flag("dockReplaceTaskbar"))){openNativeTray();return;}
-        trayIgnoreRelease=false;trayHideAt=0;if(togglePopover(trayWindow,390,369,fromDock)){trayPage=0;refreshTray();}}
+        if(!safe&&settings["trayPanel"].str("host")=="native"){openNativeTray();return;}
+        trayIgnoreRelease=false;trayHideAt=0;
+        if(useTrayHost()!=(trayItems["src"].str()=="host")){
+            trayItems=Json::Object{};trayBitmaps.clear();trayHits.clear();trayDirectIcons=0;
+        }
+        if(togglePopover(trayWindow,390,369,fromDock)){trayPage=0;refreshTray();}
+    }
     bool trayFixture=false;
-    void refreshTray(){if(safe&&trayFixture){acceptTray(parseOr(readFile(data/L"tmp"/L"native-tray-fixture.json")));return;}if(trayBusy||trayContext||trayHideAt)return;trayBusy=true;lastTray=now();std::wstring cmd=settings["trayPanel"].str("host")=="host"?L"tray-host list --native":L"tray-list";helper(cmd,[this](std::string raw){trayBusy=false;if(safe&&trayFixture||trayContext||trayHideAt)return;auto value=parseOr(raw);if(value["ok"].boolean())acceptTray(std::move(value));});}
+    void refreshTray(){
+        if(safe&&trayFixture){acceptTray(parseOr(readFile(data/L"tmp"/L"native-tray-fixture.json")));return;}
+        if(trayBusy||trayContext||trayHideAt)return;
+        trayBusy=true;lastTray=now();
+        // tray-list opens Explorer's overflow window. Only compatibility mode needs it.
+        bool host=useTrayHost();
+        helper(host?L"tray-host list --native":L"tray-list",[this,host](std::string raw){
+            trayBusy=false;
+            if((safe&&trayFixture)||trayContext||trayHideAt||!IsWindowVisible(trayWindow.h))return;
+            if(host!=useTrayHost()){refreshTray();return;}
+            auto value=parseOr(raw);
+            if(value["ok"].boolean())acceptTray(std::move(value));
+            else{log("tray list unavailable: "+value["error"].str("no reply"));paint(trayWindow);}
+        });
+    }
     void acceptTray(Json value){trayItems=std::move(value);trayBitmaps.clear();trayDirectIcons=0;for(auto&entry:trayItems["items"].items()){
             ComPtr<ID2D1Bitmap> bitmap;HICON source=(HICON)(intptr_t)entry["hicon"].num();HICON own=source?CopyIcon(source):nullptr;
             if(own){bitmap=screen().dock.surface->icon(own);DestroyIcon(own);if(bitmap)++trayDirectIcons;}

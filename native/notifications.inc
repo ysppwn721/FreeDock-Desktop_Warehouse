@@ -22,7 +22,7 @@
     }
     static uint64_t notificationTime(const Json&raw){auto at=(uint64_t)raw.num();return at>60000000000000ULL?at-62135596800000ULL:at;}
     Notice readNotice(const Json&raw){
-        Notice n;n.badgeSeen=raw["badgeSeen"].boolean();n.unreadCount=(int)raw["unreadCount"].num(-1);if(n.unreadCount<0||n.unreadCount>1000000)n.unreadCount=-1;n.seq=(uint64_t)raw["seq"].num();n.at=notificationTime(raw["at"]);n.app=wide(raw["app"].str("应用"));n.title=wide(raw["title"].str());n.body=wide(raw["body"].str());n.exe=wide(raw["exe"].str());n.key=wide(raw["key"].str());n.source=wide(raw["source"].str());n.owner=(HWND)(intptr_t)raw["hwnd"].num();n.pid=(DWORD)raw["pid"].num();return n;
+        Notice n;n.badgeSeen=raw["badgeSeen"].boolean();n.unreadCount=(int)raw["unreadCount"].num(-1);if(n.unreadCount<0||n.unreadCount>1000000)n.unreadCount=-1;n.seq=(uint64_t)raw["seq"].num();n.at=notificationTime(raw["at"]);n.app=wide(raw["app"].str("应用"));n.title=wide(raw["title"].str());n.body=wide(raw["body"].str());n.exe=wide(raw["exe"].str());n.key=wide(raw["key"].str());n.source=wide(raw["source"].str());n.owner=(HWND)(intptr_t)raw["hwnd"].num();n.pid=(DWORD)raw["pid"].num();n.fromToast=raw["toast"].boolean();n.toastId=(uint32_t)raw["toastId"].num();n.appId=wide(raw["appId"].str());return n;
     }
     bool unconfirmedLegacyNotice(const Notice& n) {
         return n.unreadCount<=0 && (n.source==L"shell-attention" || n.source==L"popup-attention" || n.source==L"tray-attention");
@@ -43,7 +43,7 @@
         }catch(...){}
     }
     void saveNotifications(){
-        if(safe)return;Json saved=Json::Array{};for(auto&n:notices){Json x=Json::Object{};x["badgeSeen"]=n.badgeSeen;x["unreadCount"]=n.unreadCount;x["seq"]=(long long)n.seq;x["at"]=(long long)n.at;x["app"]=utf8(n.app);x["title"]=utf8(n.title);x["body"]=utf8(n.body);x["exe"]=utf8(n.exe);x["key"]=utf8(n.key);x["source"]=utf8(n.source);x["hwnd"]=(long long)(intptr_t)n.owner;x["pid"]=(long long)n.pid;saved.items().push_back(x);}try{atomicWrite(data/L"notifications.json",saved.dump()+"\n");}catch(...){}
+        if(safe)return;Json saved=Json::Array{};for(auto&n:notices){Json x=Json::Object{};x["badgeSeen"]=n.badgeSeen;x["unreadCount"]=n.unreadCount;x["seq"]=(long long)n.seq;x["at"]=(long long)n.at;x["app"]=utf8(n.app);x["title"]=utf8(n.title);x["body"]=utf8(n.body);x["exe"]=utf8(n.exe);x["key"]=utf8(n.key);x["source"]=utf8(n.source);x["hwnd"]=(long long)(intptr_t)n.owner;x["pid"]=(long long)n.pid;if(n.fromToast){x["toast"]=true;x["toastId"]=(long long)n.toastId;x["appId"]=utf8(n.appId);}saved.items().push_back(x);}try{atomicWrite(data/L"notifications.json",saved.dump()+"\n");}catch(...){}
     }
     void acceptNotifications(const Json&batch,uint64_t latest){
         bool changed=false;auto before=notificationCursor;HWND foreground=GetForegroundWindow();
@@ -59,7 +59,14 @@
                 if(handled||inFront)continue;
                 n.title=n.app+L"有新消息";n.body=L"点击查看未读消息。";n.source=L"tray-attention";
             }
-            if(n.title.empty()&&n.body.empty())continue;++notificationReceived;n.badgeSeen=n.badgeSeen||inFront;
+            if(n.title.empty()&&n.body.empty())continue;
+            if(attentionNotice(n)&&n.source!=L"badge-state"){
+                bool covered=false;
+                for(auto&old:notices)if(old.fromToast&&old.app==n.app&&old.at+15000>=n.at&&n.at+15000>=old.at){covered=true;break;}
+                if(covered)continue;
+            }
+            ++notificationReceived;n.badgeSeen=n.badgeSeen||inFront;
+            if(n.source!=L"system-toast"){bool duplicate=false;for(auto&old:notices)if(old.fromToast&&old.app==n.app&&old.title==n.title&&old.body==n.body&&old.at+12000>=n.at&&n.at+12000>=old.at){duplicate=true;break;}if(duplicate)continue;}
             bool merged=false;for(auto it=notices.rbegin();it!=notices.rend();++it){
                 if(it->pid!=n.pid||it->exe!=n.exe||n.at<it->at||n.at-it->at>10000)continue;
                 if(attentionNotice(n)||it->title==n.title&&it->body==n.body){if(n.unreadCount>=0){it->unreadCount=n.unreadCount;it->badgeSeen=n.badgeSeen;changed=true;}merged=true;break;}
@@ -73,7 +80,11 @@
         placeNotifications(changed);
     }
     void openNotification(Notice n){
-        activateApplication(n.exe,n.exe,n.pid,n.key);
+        if(n.fromToast&&n.toastId){uint32_t id=n.toastId;if(toastWorker)toastWorker->add([id]{removeSystemToast(id);});}
+        DWORD pid=n.pid;std::wstring exe=n.exe;
+        if(exe.empty()&&!n.app.empty())exe=runningExeForApp(n.app,pid);
+        if(!exe.empty()){activateApplication(exe,exe,pid,n.key);return;}
+        if(!n.appId.empty()){try{launch(L"explorer.exe",L"shell:AppsFolder\\"+n.appId);}catch(...){}}else message(L"请在托盘中打开 "+n.app+L" 后重试。");
     }
     void dismissNotification(int index){
         if(index<0||index>=(int)notices.size())return;
@@ -94,6 +105,7 @@
         bool visible=IsWindowVisible(notifications.h)!=FALSE;if(changed||!visible)SetWindowPos(notifications.h,HWND_TOPMOST,x,y,width,height,SWP_NOACTIVATE|SWP_SHOWWINDOW);
         if(std::abs(notifications.scale-scale)>.01f){notifications.scale=scale;notifications.surface->scale=scale;notifications.surface->pw=notifications.surface->ph=0;redraw=true;}
         if(redraw||changed||!visible)paint(notifications);
+        if(notificationCenterWindow.h&&IsWindowVisible(notificationCenterWindow.h))paint(notificationCenterWindow);
     }
     void drawNotifications(Surface&s){
         float w=s.width(),h=s.height();s.glass(box(1,1,w-2,h-2),16,.32f);notificationHits.clear();

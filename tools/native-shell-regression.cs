@@ -48,8 +48,34 @@ class NativeShellRegression : Form {
     static bool AnyBar(){foreach(var h in Bars())if(Onscreen(h))return true;return false;}
     void Check(bool ok,string label){File.AppendAllText(Path.Combine(output,"checks.txt"),(ok?"PASS ":"FAIL ")+label+Environment.NewLine);if(!ok)throw new Exception(label);passed++;}
     void Inspect(int op){SendMessage(dock,0x8028,new IntPtr(op),IntPtr.Zero);}
+    void Inspect(int op,int arg){SendMessage(dock,0x8028,new IntPtr(op),new IntPtr(arg));}
     void Read(){Inspect(0);state=json.Deserialize<Dictionary<string,object>>(File.ReadAllText(Path.Combine(root,"data","tmp","native-state.json")));}
     string Phase(){Read();return (string)state["nativeTrayPhase"];}
+    void VerifyHostTray(){
+        Read();
+        if((string)state["trayMode"]!="host")return;
+        var top=new IntPtr(Convert.ToInt64(state["topbar"]));
+        var point=new IntPtr(Convert.ToInt32(state["topTrayHitX"])|((int)(15*Convert.ToDouble(state["topScale"]))<<16));
+        SendMessage(top,0x202,IntPtr.Zero,point);
+        try{
+            var timer=Stopwatch.StartNew();
+            int samples=0;
+            do{
+                Read();
+                if((string)state["nativeTrayPhase"]!="idle"||Flyout()!=IntPtr.Zero)
+                    throw new Exception("Host tray summoned Explorer in coexistence mode");
+                ++samples;
+                Pump(15);
+            }while(timer.ElapsedMilliseconds<1200);
+            var panel=new IntPtr(Convert.ToInt64(state["trayPanel"]));
+            Check(samples>1&&IsWindowVisible(panel)&&!(bool)state["replaceTaskbar"]&&
+                (string)state["traySource"]=="host"&&Convert.ToInt32(state["trayIcons"])>0,
+                "coexistence uses live host icons without opening Explorer overflow");
+        }finally{
+            var panel=new IntPtr(Convert.ToInt64(state["trayPanel"]));
+            if(IsWindowVisible(panel))SendMessage(panel,0x10,IntPtr.Zero,IntPtr.Zero);
+        }
+    }
     void Sample(){if(!observe)return;samples++;if(AnyBar()&&IsWindowVisible(dock))overlaps++;if(Screen.FromHandle(Handle).WorkingArea!=baselineWork){workChanges++;if(workChanges<=4)File.AppendAllText(Path.Combine(output,"transitions.txt"),"work="+Screen.FromHandle(Handle).WorkingArea+" baseline="+baselineWork+Environment.NewLine);}Rect r;GetWindowRect(Handle,out r);if(r.L!=baselineFrame.L||r.T!=baselineFrame.T||r.R!=baselineFrame.R||r.B!=baselineFrame.B) {frameChanges++;if(frameChanges<=4)File.AppendAllText(Path.Combine(output,"transitions.txt"),"frame="+r.L+","+r.T+","+r.R+","+r.B+" baseline="+baselineFrame.L+","+baselineFrame.T+","+baselineFrame.R+","+baselineFrame.B+Environment.NewLine);}}
     void Pump(int ms){var sw=Stopwatch.StartNew();while(sw.ElapsedMilliseconds<ms){Application.DoEvents();Sample();Thread.Sleep(15);}}
     bool Wait(Func<bool> condition,int ms){var sw=Stopwatch.StartNew();while(sw.ElapsedMilliseconds<ms){if(condition())return true;Pump(60);}return false;}
@@ -58,6 +84,9 @@ class NativeShellRegression : Form {
     void Run(){
         try{
             var start=new ProcessStartInfo(exe){UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=root};
+            // ProcessStartInfo.GetEnvironmentVariables() throws when the parent environment has case variants such as NO_PROXY and no_proxy. Copy only the variables the fixture needs.
+            start.EnvironmentVariables.Clear();
+            foreach(System.Collections.DictionaryEntry item in Environment.GetEnvironmentVariables()){var key=Convert.ToString(item.Key);if(key.StartsWith("DESKTOP_VAULT_")||key=="SystemRoot"||key=="WINDIR"||key=="TEMP"||key=="TMP"||key=="USERPROFILE"||key=="APPDATA"||key=="LOCALAPPDATA"||key=="ProgramData"||key=="ProgramFiles"||key=="PATH"||key=="PATHEXT"||key=="COMSPEC"||key=="OS"||key=="NUMBER_OF_PROCESSORS"||key=="PROCESSOR_ARCHITECTURE"||key=="USERNAME"||key=="USERDOMAIN"||key=="HOMEDRIVE"||key=="HOMEPATH"||key=="SESSIONNAME"||key=="PUBLIC")start.EnvironmentVariables[key]=Convert.ToString(item.Value);}
             start.EnvironmentVariables["DESKTOP_VAULT_SHELL_FIXTURES"]="1";app=Process.Start(start);
             Check(Wait(()=>{try{state=json.Deserialize<Dictionary<string,object>>(File.ReadAllText(Path.Combine(root,"data","tmp","native-state.json")));if(Convert.ToInt32(state["pid"])!=app.Id||!(bool)state["initialized"])return false;dock=new IntPtr(Convert.ToInt64(state["dock"]));return true;}catch{return false;}},20000),"normal native instance initializes");
             Check(Wait(()=>!AnyBar(),10000),"replacement mode starts with taskbars hidden");Pump(1800);
@@ -86,11 +115,19 @@ class NativeShellRegression : Form {
             // Change only this test instance's in-memory setting, never settings.json.
             Inspect(23);Check(Wait(()=>AnyBar(),8000),"optional coexistence mode restores system taskbar");Pump(500);
             System.Drawing.Rectangle coexistWork=Screen.FromHandle(Handle).WorkingArea;Rect coexistFrame;GetWindowRect(Handle,out coexistFrame);
+            VerifyHostTray();
             Open();Check(Screen.FromHandle(Handle).WorkingArea==coexistWork,"opening the tray in coexistence mode preserves the Windows work area");
             Inspect(22);Check(Wait(()=>Phase()=="idle",8000),"coexistence tray closes normally");Pump(800);Check(AnyBar(),"closing tray preserves taskbar when replacement is disabled");
             Rect afterCoexistFrame;GetWindowRect(Handle,out afterCoexistFrame);
             Check(Screen.FromHandle(Handle).WorkingArea==coexistWork&&afterCoexistFrame.L==coexistFrame.L&&afterCoexistFrame.T==coexistFrame.T&&afterCoexistFrame.R==coexistFrame.R&&afterCoexistFrame.B==coexistFrame.B,"coexistence tray leaves the maximized window in place");
             Inspect(24);Check(Wait(()=>!AnyBar(),8000),"returning to replacement mode hides taskbar");
+            // Remote-compatibility sessions keep the Dock resident, but the real taskbar always wins.
+            Inspect(25,1);Check(Wait(()=>{Read();return (bool)state["remoteCompatibility"]&&IsWindowVisible(dock);},5000),"remote compatibility shows the resident Dock while Explorer taskbar is hidden");
+            Pump(500);var remoteBars=Bars();if(remoteBars.Count>0)ShowWindowAsync(remoteBars[0],8);
+            Check(Wait(()=>{Read();return !IsWindowVisible(dock)&&!AnyBar();},5000),"remote mode yields to a resurfaced Explorer taskbar");
+            Check(Wait(()=>!AnyBar(),4000),"remote mode suppresses the resurfaced Explorer taskbar");
+            Check(Wait(()=>IsWindowVisible(dock),4000),"resident remote Dock returns once the taskbar is gone");
+            Inspect(25,0);Pump(300);Read();Check(!(bool)state["remoteCompatibility"],"remote fixture disables cleanly");
             Open();PostMessage(dock,0x10,IntPtr.Zero,IntPtr.Zero);Check(Wait(()=>app.HasExited,12000),"shutdown completes while native tray is open");Check(Flyout()==IntPtr.Zero&&!File.Exists(Path.Combine(root,"data","tmp","native-tray-state.txt")),"shutdown removes Shell session and flyout");
             File.WriteAllText(Path.Combine(output,"results.json"),json.Serialize(new{passed=passed,failed=0,samples=samples,overlaps=overlaps,workChanges=workChanges,frameChanges=frameChanges}));
         }catch(Exception error){Environment.ExitCode=1;File.WriteAllText(Path.Combine(output,"error.txt"),error.ToString());}

@@ -17,7 +17,7 @@
     }
     void suspendDisplay(){clearTaskProgress();
         if(quitting||systemSuspended)return;
-        systemSuspended=true;recoveryPending=false;recoveryInProgress=false;
+        systemSuspended=true;recoveryPending=false;recoveryInProgress=false;recoveryWaitingSince=0;
         ++wakeGeneration;++recoverySerial;prepareDisplayRecovery();
         for(auto*d:shellDisplays()){ShowWindow(d->dock.h,SW_HIDE);ShowWindow(d->top.h,SW_HIDE);}
         log("display suspended");dump();
@@ -28,7 +28,7 @@
         if(wake&&!systemSuspended&&!recoveryPending)++wakeGeneration;
         systemSuspended=false;uint64_t n=now();bool first=!recoveryPending;
         if(!recoveryPending){
-            recoveryStarted=n;recoveryAt=0;recoveryInProgress=true;recoveryPending=true;
+            recoveryStarted=n;recoveryAt=0;recoveryInProgress=true;recoveryPending=true;recoveryWaitingSince=0;
             ++recoverySerial;prepareDisplayRecovery();
         }
         recoveryAt=std::min(std::max(recoveryAt,n+(wake?650:300)),recoveryStarted+2500);
@@ -60,7 +60,7 @@
         int x=std::clamp((int)r.left,(int)work.left,(int)work.right-width),y=std::clamp((int)r.top,(int)work.top,(int)work.bottom-height);
         if(x!=r.left||y!=r.top||width!=r.right-r.left||height!=r.bottom-r.top)
             SetWindowPos(w.h,nullptr,x,y,width,height,SWP_NOACTIVATE|SWP_NOZORDER);
-        if(&w==&panel&&search){RECT client={};GetClientRect(w.h,&client);MoveWindow(search,(int)(302*w.scale),(int)(23*w.scale),std::max(1,(int)(client.right-550*w.scale)),(int)(24*w.scale),TRUE);}
+        if(&w==&panel&&search){MoveWindow(search,(int)(310*w.scale),(int)(27*w.scale),1,1,TRUE);}
         paint(w);
     }
     bool displayDeviceLost(){
@@ -91,16 +91,26 @@
         try{resetDisplayGraphics();}catch(const std::exception&e){log(std::string("display graphics recovery: ")+e.what());}
         reconcileDisplays();merge();for(auto*d:shellDisplays()){DisplayScope scope(*this,d);chooseMonitor(true);placeTop();}
         for(Window*w:{&panel,&stack,&options,&notifications})clampPanel(*w);
-        shellTaskbars=explorerTaskbars();lastTaskbar=lastTaskbarRepair=taskbarRepairAt=0;taskbarRepairPending=false;taskbarRepairDegraded=false;taskbarRepairFailures=0;
-        if(safe){completeDisplayRecovery(serial);return;}
-        syncSystem();
-        // Restore input now; Explorer synchronization continues off the UI thread.
-        completeDisplayRecovery(serial);
+        shellTaskbars=explorerTaskbars();lastTaskbar=lastTaskbarRepair=taskbarRepairAt=taskbarRepairAfter=dockYieldUntil=0;taskbarRepairPending=false;taskbarRepairDegraded=false;taskbarRepairFailures=0;
+        if(safe||!initialized){completeDisplayRecovery(serial);return;}
+        // Keep recoveryInProgress while the helper re-registers top-bar AppBars and
+        // applies the work area; the syncSystem callback calls completeDisplayRecovery(serial).
+        recoveryWaitingSince=now();
+        syncSystem(true);
     }
     void completeDisplayRecovery(uint64_t serial){
-        if(serial!=recoverySerial||systemSuspended||quitting||recoveryPending)return;
-        recoveryInProgress=false;shellDockSuppressed=false;
-        for(auto*d:shellDisplays()){DisplayScope scope(*this,d);d->reveal=d->revealTarget=0;chooseMonitor(true);placeTop();ShowWindow(d->dock.h,SW_SHOWNOACTIVATE);d->topShown=flag("topbarEnabled");ShowWindow(d->top.h,d->topShown?SW_SHOWNOACTIVATE:SW_HIDE);}
+        if(serial!=recoverySerial||systemSuspended||quitting||recoveryPending||!recoveryInProgress)return;
+        recoveryInProgress=false;recoveryWaitingSince=0;
+        // Do not blindly show the Dock here: after a DPI change, wake or
+        // Explorer restart the real taskbar is often visible again. Decide from
+        // live Shell state exactly like shellSessionTick does, then show only
+        // when the Dock actually owns the screen edge.
+        uint64_t nowMs=now();
+        shellTaskbars=explorerTaskbars();lastTaskbar=nowMs;
+        bool replace=!safe&&!quitting&&flag("dockReplaceTaskbar");
+        bool taskbarVisible=refreshTaskbarPresence(nowMs,true);
+        shellDockSuppressed=dockMustYieldToTaskbar(nativeTraySession(),replace,taskbarVisible)||(replace&&nowMs<dockYieldUntil);
+        for(auto*d:shellDisplays()){DisplayScope scope(*this,d);d->reveal=d->revealTarget=0;chooseMonitor(true);placeTop();ShowWindow(d->dock.h,shellDockSuppressed?SW_HIDE:SW_SHOWNOACTIVATE);d->topShown=flag("topbarEnabled");ShowWindow(d->top.h,d->topShown?SW_SHOWNOACTIVATE:SW_HIDE);}
         placeNotifications();refreshTasks();pacing(false);
         log("display recovery complete count="+std::to_string(recoveryCount));dump();
     }

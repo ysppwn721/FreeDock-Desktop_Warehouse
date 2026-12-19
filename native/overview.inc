@@ -44,7 +44,7 @@
         if(overview.h){hideOverview();return;}Task origin;
         if(requested)origin=*requested;else for(auto&t:tasks)if(t.h==active){origin=t;break;}
         overviewExe=origin.exe;overviewAppId=origin.appId;overviewScoped=current;
-        hidePreview();if(panel.h)ShowWindow(panel.h,SW_HIDE);if(stack.h)ShowWindow(stack.h,SW_HIDE);
+        hidePreview();if(animation.active&&animation.ownPanel)finishAnimation();if(panel.h)ShowWindow(panel.h,SW_HIDE);if(stack.h)ShowWindow(stack.h,SW_HIDE);
         for(Window*w:{&calendarWindow,&controlWindow,&trayWindow})if(w->h)ShowWindow(w->h,SW_HIDE);
         overviewPage=0;overviewSelected=-1;
         create(overview,1180,730,WS_EX_TOOLWINDOW|WS_EX_TOPMOST);center(overview,1180,730);
