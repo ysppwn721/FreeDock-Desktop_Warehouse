@@ -14,6 +14,9 @@
 #include <mmsystem.h>
 #include <winhttp.h>
 #include <wtsapi32.h>
+#include <commdlg.h>
+#include <sstream>
+#pragma comment(lib,"comdlg32.lib")
 #pragma comment(lib,"wtsapi32.lib")
 #include <set>
 #include <cassert>
@@ -38,6 +41,7 @@
 #include "launcher_modules.h"
 #include "jump_list.h"
 #include "world_clock.h"
+#include "local_extensions.h"
 #include <powrprof.h>
 #pragma comment(lib,"powrprof.lib")
 #include "launchpad_layout.h"
@@ -68,7 +72,7 @@ struct ShellDisplay {
     explicit ShellDisplay(App*a):dock{a,0},top{a,1}{dock.display=top.display=this;}
 };
 struct OverviewTile {int index=0;HTHUMBNAIL thumbnail=nullptr;D2D1_RECT_F card={},image={};};
-struct Notice {bool badgeSeen=false;int unreadCount=-1;uint64_t seq=0,at=0;std::wstring app,title,body,exe,key,source;HWND owner=nullptr;DWORD pid=0;D2D1_RECT_F row={},dismiss={};bool fromToast=false;uint32_t toastId=0;std::wstring appId;};
+struct Notice {bool badgeSeen=false;int unreadCount=-1,pendingCount=1;uint64_t seq=0,at=0;std::wstring app,title,body,exe,key,source;HWND owner=nullptr;DWORD pid=0;D2D1_RECT_F row={},dismiss={};bool fromToast=false;uint32_t toastId=0;std::wstring appId;bool cardDismissed=false;};
 struct Animation {bool active=false,restore=false,waiting=false,ownPanel=false,closing=false,transitionChanged=false;HWND target=nullptr,foreground=nullptr;GenieDirection direction=GenieDirection::Down;DWORD targetPid=0;RECT source={},destination={},bounds={};uint64_t started=0,readyAt=0;BOOL oldTransition=FALSE;int frames=0;int handoffAttempts=0;bool handoffTried=false;};
 struct GridHit {int index;D2D1_RECT_F rect;};
 static App*instance=nullptr;
@@ -79,27 +83,79 @@ static bool contains(D2D1_RECT_F r,float x,float y){return x>=r.left&&x<r.right&
 static void launch(const std::wstring&p,const std::wstring&args=L""){auto result=(INT_PTR)ShellExecuteW(nullptr,L"open",p.c_str(),args.empty()?nullptr:args.c_str(),nullptr,SW_SHOWNORMAL);if(result<=32)throw std::runtime_error("Cannot open "+utf8(p));}
 static void chord(WORD key,bool ctrl=false,bool win=false,bool shift=false){std::vector<INPUT> q;auto add=[&](WORD k,bool up=false){INPUT i={};i.type=INPUT_KEYBOARD;i.ki.wVk=k;i.ki.dwFlags=up?KEYEVENTF_KEYUP:0;q.push_back(i);};if(ctrl)add(VK_CONTROL);if(win)add(VK_LWIN);if(shift)add(VK_SHIFT);add(key);add(key,true);if(shift)add(VK_SHIFT,true);if(win)add(VK_LWIN,true);if(ctrl)add(VK_CONTROL,true);SendInput((UINT)q.size(),q.data(),sizeof(INPUT));}
 static bool appWindow(HWND h){wchar_t c[100]={};GetClassNameW(h,c,100);return std::wstring(c)==L"DesktopVault.Native";}
-static std::vector<Task> listTasks(bool currentDesktopOnly=true){std::vector<Task> out;ComPtr<IVirtualDesktopManager> desktops;if(currentDesktopOnly)CoCreateInstance(CLSID_VirtualDesktopManager,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&desktops));struct EnumCtx{std::vector<Task>*out;IVirtualDesktopManager*dm;};EnumCtx ctx{&out,desktops.Get()};
-    EnumWindows([](HWND h,LPARAM lp)->BOOL{auto&ctx=*(EnumCtx*)lp;auto&out=*ctx.out;IVirtualDesktopManager*dm=ctx.dm;LONG ex=GetWindowLongW(h,GWL_EXSTYLE);if(!IsWindowVisible(h)&&!IsIconic(h)||ex&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE)||appWindow(h))return TRUE;if(GetWindow(h,GW_OWNER)&&!(ex&WS_EX_APPWINDOW))return TRUE;BOOL cloaked=FALSE;DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloaked,sizeof(cloaked));if(cloaked)return TRUE;if(dm){BOOL on=FALSE;if(SUCCEEDED(dm->IsWindowOnCurrentVirtualDesktop(h,&on))&&!on)return TRUE;}Task t;t.h=h;t.title=titleOf(h);if(t.title.empty()||t.title==L"Program Manager")return TRUE;t.exe=exeOf(h);if(t.exe.empty()||lower(fs::path(t.exe).filename().wstring())==L"dwm.exe")return TRUE;t.active=GetForegroundWindow()==h;t.minimized=IsIconic(h)!=FALSE;t.zoomed=IsZoomed(h)!=FALSE;GetWindowRect(h,&t.rect);if(!GetWindowThreadProcessId(h,&t.pid))return TRUE;HANDLE p=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,t.pid);if(p){UINT32 n=0;GetApplicationUserModelId(p,&n,nullptr);if(n>0&&n<32768){std::wstring id(n,0);if(GetApplicationUserModelId(p,&n,&id[0])==ERROR_SUCCESS){id.resize(n?n-1:0);t.appId=id;}}CloseHandle(p);}out.push_back(std::move(t));return TRUE;},(LPARAM)&ctx);return out;}
+static std::atomic<uint64_t> g_taskEnumCalls{0},g_taskEnumPidChecks{0},g_taskEnumPidCacheHits{0};
+struct TaskPidCacheEntry {FILETIME created={};std::wstring exe,appId;uint64_t lastUsed=0;};
+static std::map<DWORD,TaskPidCacheEntry> g_taskPidCache; // worker-thread owned
+static std::vector<Task> listTasks(bool currentDesktopOnly=true){
+    ++g_taskEnumCalls;
+    std::vector<Task> out;ComPtr<IVirtualDesktopManager> desktops;if(currentDesktopOnly)CoCreateInstance(CLSID_VirtualDesktopManager,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&desktops));
+    struct EnumCtx{std::vector<Task>*out;IVirtualDesktopManager*dm;std::map<DWORD,TaskPidCacheEntry*> seen;};EnumCtx ctx{&out,desktops.Get()};
+    EnumWindows([](HWND h,LPARAM lp)->BOOL{
+        auto&ctx=*(EnumCtx*)lp;auto&out=*ctx.out;IVirtualDesktopManager*dm=ctx.dm;
+        LONG ex=GetWindowLongW(h,GWL_EXSTYLE);if(!IsWindowVisible(h)&&!IsIconic(h)||ex&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE)||appWindow(h))return TRUE;
+        if(GetWindow(h,GW_OWNER)&&!(ex&WS_EX_APPWINDOW))return TRUE;
+        BOOL cloaked=FALSE;DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloaked,sizeof(cloaked));if(cloaked)return TRUE;
+        if(dm){BOOL on=FALSE;if(SUCCEEDED(dm->IsWindowOnCurrentVirtualDesktop(h,&on))&&!on)return TRUE;}
+        Task t;t.h=h;t.title=titleOf(h);if(t.title.empty()||t.title==L"Program Manager")return TRUE;
+        DWORD pid=0;if(!GetWindowThreadProcessId(h,&pid))return TRUE;
+        // Resolve executable and AUMID at most once per PID per enumeration. A
+        // cached entry is reused only after its process creation FILETIME matches,
+        // so PID reuse cannot attach the wrong icon/identity to a new process.
+        TaskPidCacheEntry*info=nullptr;auto seen=ctx.seen.find(pid);
+        if(seen!=ctx.seen.end())info=seen->second;
+        else{
+            ++g_taskEnumPidChecks;
+            HANDLE p=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+            if(!p)return TRUE;
+            FILETIME created={},exitTime={},kernel={},user={};
+            if(!GetProcessTimes(p,&created,&exitTime,&kernel,&user)){CloseHandle(p);return TRUE;}
+            auto cached=g_taskPidCache.find(pid);
+            bool sameCreation=cached!=g_taskPidCache.end()&&cached->second.created.dwLowDateTime==created.dwLowDateTime&&cached->second.created.dwHighDateTime==created.dwHighDateTime;
+            if(sameCreation){cached->second.lastUsed=GetTickCount64();info=&cached->second;++g_taskEnumPidCacheHits;}
+            else{
+                TaskPidCacheEntry entry;entry.created=created;entry.lastUsed=GetTickCount64();
+                wchar_t image[32768]={};DWORD imageLen=32768;
+                if(QueryFullProcessImageNameW(p,0,image,&imageLen)&&imageLen)entry.exe.assign(image);
+                UINT32 idLen=0;GetApplicationUserModelId(p,&idLen,nullptr);
+                if(idLen>0&&idLen<32768){std::wstring id(idLen,0);if(GetApplicationUserModelId(p,&idLen,&id[0])==ERROR_SUCCESS){id.resize(idLen?idLen-1:0);entry.appId=id;}}
+                CloseHandle(p);
+                auto inserted=g_taskPidCache.insert_or_assign(pid,std::move(entry));info=&inserted.first->second;
+            }
+            if(sameCreation)CloseHandle(p);
+            ctx.seen[pid]=info;
+        }
+        if(!info)return TRUE;
+        t.exe=info->exe;t.appId=info->appId;t.pid=pid;
+        if(t.exe.empty()||lower(fs::path(t.exe).filename().wstring())==L"dwm.exe")return TRUE;
+        t.active=GetForegroundWindow()==h;t.minimized=IsIconic(h)!=FALSE;t.zoomed=IsZoomed(h)!=FALSE;GetWindowRect(h,&t.rect);
+        out.push_back(std::move(t));return TRUE;
+    },(LPARAM)&ctx);
+    if(g_taskPidCache.size()>96){
+        uint64_t tick=GetTickCount64(),cutoff=tick>30000?tick-30000:0;
+        for(auto it=g_taskPidCache.begin();it!=g_taskPidCache.end();)if(it->second.lastUsed<cutoff)it=g_taskPidCache.erase(it);else ++it;
+        while(g_taskPidCache.size()>256){auto oldest=g_taskPidCache.begin();for(auto it=g_taskPidCache.begin();it!=g_taskPidCache.end();++it)if(it->second.lastUsed<oldest->second.lastUsed)oldest=it;g_taskPidCache.erase(oldest);}
+    }
+    return out;
+}
 
 struct App {
     fs::path root,data;Json settings;Graphics graphics;
     ShellDisplay primary{this};std::vector<std::unique_ptr<ShellDisplay>> displays;ShellDisplay* currentDisplay=&primary;
     ShellDisplay& screen(){return *currentDisplay;}const ShellDisplay& screen()const{return *currentDisplay;}
     struct DisplayScope {App&a;ShellDisplay* previous;DisplayScope(App&a,ShellDisplay*d):a(a),previous(a.currentDisplay){if(d)a.currentDisplay=d;}~DisplayScope(){a.currentDisplay=&a.primary;if(previous==&a.primary)return;for(auto&d:a.displays)if(d.get()==previous){a.currentDisplay=previous;break;}}};
-    Window panel{this,2},flight{this,3},stack{this,4},options{this,5},preview{this,6},notifications{this,7},calendarWindow{this,8},controlWindow{this,9},trayWindow{this,10},overview{this,11},resourcesWindow{this,12},clipboardWindow{this,13},notificationCenterWindow{this,14};
-    Child bridge;WindowCapture windowCapture;Worker worker,captureWorker{COINIT_MULTITHREADED};std::unique_ptr<Worker> controlWorker, controlWriteWorker, weatherWorker;std::unique_ptr<GenieRenderer> genie;bool captureBusy=false,captureDeviceHeld=false,captureTrimPending=false;int capturesQueued=0;HWND pendingMinimize=nullptr;DWORD pendingMinimizePid=0;uint64_t minimizeRequest=0;uint64_t windowCaptures=0;HANDLE animationTimer=nullptr,stopFrames=nullptr;std::thread frameThread;std::atomic<bool> framePosted{false};std::atomic<bool> quitting{false};bool safe=false,polling=false,menu=false,initialized=false;
+    Window panel{this,2},flight{this,3},stack{this,4},options{this,5},preview{this,6},notifications{this,7},calendarWindow{this,8},controlWindow{this,9},trayWindow{this,10},overview{this,11},resourcesWindow{this,12},clipboardWindow{this,13},notificationCenterWindow{this,14},shelfWindow{this,15};std::vector<std::wstring> shelfItems;int shelfPage=0;
+    Child bridge;WindowCapture windowCapture;Worker worker,captureWorker{COINIT_MULTITHREADED};std::unique_ptr<Worker> controlWorker, controlWriteWorker, weatherWorker;std::unique_ptr<GenieRenderer> genie;bool captureBusy=false,captureDeviceHeld=false,captureTrimPending=false;int capturesQueued=0;HWND pendingMinimize=nullptr;DWORD pendingMinimizePid=0;uint64_t minimizeRequest=0;uint64_t windowCaptures=0;HANDLE animationTimer=nullptr,stopFrames=nullptr;std::thread frameThread;std::atomic<bool> framePosted{false};std::atomic<bool> quitting{false};bool safe=false,polling=false,menu=false,initialized=false;bool taskRefreshScheduled=false,tasksDirty=false;uint64_t taskRefreshAt=0,lastTaskRefresh=0,lastAnimationClockAt=0;bool ignoreDoubleRelease=false;HWND focusFallbackHwnd=nullptr;uint64_t focusFallbackAt=0;
     bool remoteMode=false,sessionRegistered=false;int remoteFixture=-1;uint64_t injectedInputUntil=0,lastRemoteCheck=0,desktopRequests=0;std::string desktopMethod;
     std::vector<Task> tasks;std::map<std::wstring,Target> targets;std::map<std::wstring,std::wstring> targetNames;
     std::set<std::wstring> activatingApps;
     std::vector<Notice> notices;std::vector<std::pair<D2D1_RECT_F,std::function<void()>>> notificationHits;std::wstring monthLabel;int calendarMonth=0,calendarYear=0;int notificationScroll=0;int notificationCenterScroll=0;bool noticeBusy=false;Json notificationMonitor=Json::Object{};uint64_t notificationReceived=0,notificationErrors=0;
     bool toastPollBusy=false,toastSeeded=false,toastEnabled=false,toastWatcherActive=false,toastPollNow=false,toastDisplayDirty=false;int toastAccess=-1;std::string toastError;uint64_t toastNewest=0,lastToastPollAt=0,toastReadErrors=0;std::map<uint32_t,std::pair<uint64_t,uint64_t>> toastSeen;std::unique_ptr<Worker> toastWorker;
     std::vector<Entry> catalog,visible,folderEntries;std::wstring section=L"全部",query,stackRoot,stackPath;
-    std::vector<InstalledApp> applications;std::vector<int> appVisible;bool launchpad=false,appsBusy=false,appsLoaded=false;uint64_t appsScannedAt=0;std::wstring appSection=L"all";int appPage=0,appPageSize=40,appCols=8,appSelected=-1,appScanMs=0;D2D1_RECT_F appFirstHit={};
+    std::vector<InstalledApp> applications;std::vector<int> appVisible;bool launchpad=false,appsBusy=false,appsLoaded=false;uint64_t appsScannedAt=0;std::wstring appSection=L"all";uint64_t appScanStamp=0;int appPage=0,appPageSize=40,appCols=8,appSelected=-1,appScanMs=0;D2D1_RECT_F appFirstHit={};
     LaunchpadLayout appLayout;std::map<std::wstring,int> appIndices;std::wstring appFolder;
     std::wstring appDragKey,appDragFolder,appDropKey;bool appDragging=false,appDropMerge=false,appIgnoreRelease=false,appDragDirty=false;float appDragX=0,appDragY=0,appPointerX=0,appPointerY=0;uint64_t appDropAt=0,appEdgeAt=0;int appEdge=0;
     int panelScroll=0,stackPage=0,stackPageSize=48,selected=-1,stackSelected=-1;
-    DockArtwork dockArtwork;ComPtr<ID2D1Bitmap> recycleEmptyIcon,recycleFullIcon;ComPtr<ID2D1Bitmap> wallpaper;std::map<std::wstring,ComPtr<ID2D1Bitmap>> icons;std::set<std::wstring> iconPending;uint64_t iconRequests=0,iconEvictions=0;std::map<std::wstring,uint64_t> iconRetryAt;
+    DockArtwork dockArtwork;ComPtr<ID2D1Bitmap> recycleEmptyIcon,recycleFullIcon;ComPtr<ID2D1Bitmap> wallpaper;std::map<std::wstring,ComPtr<ID2D1Bitmap>> icons;std::set<std::wstring> iconPending;uint64_t iconRequests=0,iconEvictions=0,iconUseClock=0;std::map<std::wstring,uint64_t> iconRetryAt,iconLastUsed;
         std::deque<Screenshot> snapshots;Screenshot warmShot;Animation animation;uint64_t lastCaptureAttempt=0;uint64_t lastWarmAttempt=0;uint64_t warmCaptures=0,warmCaptureFailures=0;uint64_t lastSnapshotRecapture=0;uint64_t lastSnapshotEvictLog=0;uint64_t snapshotRecaptures=0;uint64_t snapshotEvictions=0;std::map<HWND,uint64_t> snapshotRetryAt;std::map<HWND,int> snapshotRetryCount;
     HWND pendingRestore=nullptr,pendingRestoreForeground=nullptr;DWORD pendingRestorePid=0;uint64_t pendingRestoreAt=0,restoreRequest=0;
     struct LaunchProcess {HANDLE process;DWORD pid;uint64_t started,nextCheck;HWND foreground;bool animate;};
@@ -119,26 +175,35 @@ struct App {
     std::vector<cliphist::Entry> clipItems;std::vector<int> clipVisible;std::wstring clipQuery;int clipPage=0,clipNextId=1;bool clipboardListener=false,clipboardBusy=false;UINT clipSuppressSeq=0,clipLastSeq=0;uint64_t clipboardReceived=0,clipboardEvicted=0;std::wstring clipError;std::string clipCaptureRaw;HWND clipEdit=nullptr,clipPrevForeground=nullptr;std::map<int,std::string> clipThumbs;
     static constexpr int ClipboardPanelWidth=404;static constexpr float ClipboardPanelHeight=528;
     // Smart launcher (Flow-style search) state. Heavy caches are loaded lazily on the worker.
-    std::vector<SmartBookmark> bookmarks;uint64_t bookmarksLoadedAt=0;bool bookmarksBusy=false;std::wstring bookmarkError;
-    std::vector<Entry> indexFiles;bool indexBusy=false;uint64_t indexLoadedAt=0;
+    // Immutable snapshots are shared with the worker only by cheap shared_ptr copy;
+    // the UI thread replaces the pointer when a reload completes, so matching never
+    // races with bookmark/index updates. Lowercase/pinyin keys are precomputed once.
+    std::shared_ptr<const std::vector<SmartBookmark>> bookmarks=std::make_shared<std::vector<SmartBookmark>>();
+    uint64_t bookmarksLoadedAt=0,bookmarkVersion=0;bool bookmarksBusy=false;std::wstring bookmarkError;
+    std::shared_ptr<const std::vector<SmartIndexEntry>> indexFiles=std::make_shared<std::vector<SmartIndexEntry>>();
+    bool indexBusy=false;uint64_t indexLoadedAt=0,indexVersion=0;
+    // Async bookmark/built-in file-index matching (debounced on the existing worker).
+    bool smartLocalBusy=false;uint64_t smartLocalDue=0,smartLocalLastMs=0;
+    std::wstring smartLocalPendingKey,smartLocalPendingQuery,smartLocalRunningKey,smartLocalAppliedKey,smartLocalAppliedQuery;
+    std::vector<Entry> smartLocalResults;
     bool esChecked=false;std::wstring esCli;bool indexQueryBusy=false;std::wstring indexQuery,indexCompletedQuery,indexSource,indexError;uint64_t indexQueryAt=0,indexResultAt=0;std::vector<Entry> indexResults;
     bool smartPreviewOpen=false;HWND dialogTarget=nullptr;
-    std::map<std::wstring,RecentCacheEntry> recentFileCache;
+    std::map<std::wstring,RecentCacheEntry> recentFileCache;std::vector<LocalScriptInfo> localScripts;std::vector<std::pair<std::wstring,std::wstring>> textSnippets;uint64_t localExtensionsAt=0;
     std::vector<std::wstring> worldClocks;
     static constexpr int ResourcePanelWidth=404;static constexpr float ResourcePanelHeight=404;
     InputStatus inputStatus;bool inputBusy=false;uint64_t lastInputPoll=0;
     enum class NativeTrayPhase{Idle,Opening,Open,Closing};NativeTrayPhase nativeTrayPhase=NativeTrayPhase::Idle;
-    uint64_t nativeTrayAt=0,nativeTrayMissingAt=0,lastTaskbarRepair=0,taskbarRepairAt=0,taskbarRepairAfter=0,dockYieldUntil=0;bool shellDockSuppressed=false,taskbarRepairPending=false,taskbarRepairDegraded=false;int taskbarRepairFailures=0;
-    std::vector<HWND> shellTaskbars;
+    uint64_t nativeTrayAt=0,nativeTrayMissingAt=0,lastTaskbarRepair=0,taskbarRepairAt=0,taskbarRepairAfter=0,dockYieldUntil=0;bool shellDockSuppressed=false,taskbarRepairPending=false,taskbarRepairDegraded=false;int taskbarRepairFailures=0;bool taskbarPresenceKnown=false,taskbarPresenceVisible=false;uint64_t taskbarPresenceAt=0;HWND taskbarPresenceHwnd=nullptr;
+    std::vector<HWND> shellTaskbars;bool taskbarPresenceArmed=false;
     bool recycleFull=false,recycleQueryOk=false,recycleBusy=false;uint64_t recycleItems=0,lastRecyclePoll=0;
     HWND initialForeground=nullptr,active=nullptr,lastForeground=nullptr,search=nullptr;uint64_t foregroundAt=0,lastPoll=0,lastStatus=0,lastTaskbar=0,lastMove=0,lastIconClear=0,lastDump=0;
     POINT cursor={},oldCursor={};
-    HWINEVENTHOOK foregroundHook=nullptr,minimizeHook=nullptr,createHook=nullptr,taskbarShowHook=nullptr;HANDLE mutex=nullptr;
+    HWINEVENTHOOK foregroundHook=nullptr,minimizeHook=nullptr,createHook=nullptr,taskbarShowHook=nullptr,windowShowHook=nullptr;HANDLE mutex=nullptr;
     HBRUSH editBrush=nullptr;HFONT font=nullptr;NOTIFYICONDATAW tray={};std::string volume="";Json trayItems;bool trayBusy=false,fastPacing=false;uint64_t hiddenSince=0;HANDLE cleanEvent=nullptr;
     std::map<int,std::vector<std::pair<D2D1_RECT_F,std::function<void()>>>> panelHits;std::vector<std::pair<D2D1_RECT_F,std::function<void()>>> optionHits;int optionsScroll=0,optionsMaxScroll=0;
     bool overviewHotkeyRegistered=false,clipboardHotkeyRegistered=false;uint64_t overviewOpenedAt=0;std::vector<Task> overviewTasks;std::vector<OverviewTile> overviewTiles;std::wstring overviewExe,overviewAppId;bool overviewScoped=false;int overviewSelected=-1,overviewPage=0,overviewCapacity=12,overviewCols=4;
-    std::vector<HTHUMBNAIL> thumbnails;std::vector<Task> previewTasks;int previewIndex=-1;std::wstring previewDisplay,menuDisplay;uint64_t previewLeaveAt=0,notificationPollAt=0,notificationCursor=0;int animationFramesLast=0;uint64_t animationCount=0;std::wstring toast;uint64_t toastUntil=0;
-    App(fs::path r,bool s):root(std::move(r)),data(root/L"data"),safe(s){settings=Json::Object{};try{settings=Json::parse(readFile(data/L"settings.json"));if(!settings.object())throw std::runtime_error("Settings object required");}catch(...){if(fs::exists(data/L"settings.json"))throw;settings=Json::Object{};}setDefault("customAppIcons",Json::Object{});setDefault("multiDisplayShell",true);setDefault("dockLocalWindows",true);setDefault("dockAutoHide",true);setDefault("dockSmartHide",false);setDefault("dockReplaceTaskbar",true);setDefault("dockMagnify",true);setDefault("dockTaskProgress",true);setDefault("topbarEnabled",true);setDefault("dockGenie",true);setDefault("dockIconSize",48);setDefault("hideDesktopIcons",true);setDefault("restoreIconsOnQuit",true);setDefault("dockAccent","#4aa3ff");setDefault("dockTint",46);setDefault("notificationsEnabled",true);setDefault("showAllVirtualDesktops",false);setDefault("topbarResources",true);setDefault("clipboardHistoryEnabled",true);setDefault("clipboardHotkey","Control+Alt+V");setDefault("hotkey","Control+Alt+Space");setDefault("autoLaunch",false);setDefault("dockPins",Json::Array{});setDefault("favorites",Json::Array{});setDefault("hidden",Json::Array{});setDefault("groups",Json::Array{});setDefault("lastOpened",Json::Object{});setDefault("trayPanel","host");setDefault("weatherLocation","");setDefault("weatherCache",Json::Object{});weather=settings["weatherCache"].object()?settings["weatherCache"]:Json::Object{};appLayout.read(static_cast<const Json&>(settings)["launchpadLayout"]);loadNotifications();loadClipboardHistory();loadWorldClocks();editBrush=CreateSolidBrush(RGB(242,250,255));font=CreateFontW(-18,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,0,0,L"Microsoft YaHei UI");}
+    std::vector<HTHUMBNAIL> thumbnails;std::vector<Task> previewTasks;int previewIndex=-1,previewOffset=0;std::wstring previewDisplay,menuDisplay;uint64_t previewLeaveAt=0,notificationPollAt=0,notificationCursor=0;int animationFramesLast=0;uint64_t animationCount=0;std::wstring toast;uint64_t toastUntil=0;
+    App(fs::path r,bool s):root(std::move(r)),data(root/L"data"),safe(s){settings=Json::Object{};try{settings=Json::parse(readFile(data/L"settings.json"));if(!settings.object())throw std::runtime_error("Settings object required");}catch(...){if(fs::exists(data/L"settings.json"))throw;settings=Json::Object{};}setDefault("customAppIcons",Json::Object{});setDefault("multiDisplayShell",true);setDefault("dockLocalWindows",true);setDefault("dockAutoHide",true);setDefault("dockSmartHide",false);setDefault("dockReplaceTaskbar",true);setDefault("dockMagnify",true);setDefault("dockTaskProgress",true);setDefault("topbarEnabled",true);setDefault("dockGenie",true);setDefault("dockIconSize",48);setDefault("hideDesktopIcons",true);setDefault("restoreIconsOnQuit",true);setDefault("dockAccent","#4aa3ff");setDefault("dockTint",46);setDefault("notificationsEnabled",true);setDefault("showAllVirtualDesktops",false);setDefault("topbarResources",true);setDefault("topbarShowDesktop",true);setDefault("topbarShowNotices",true);setDefault("topbarShowConnectivity",true);setDefault("topbarShowShelf",true);setDefault("clipboardSkipPasswordManagers",true);setDefault("clipboardHistoryEnabled",true);setDefault("clipboardHotkey","Control+Alt+V");setDefault("hotkey","Control+Alt+Space");setDefault("autoLaunch",false);setDefault("dockPins",Json::Array{});setDefault("favorites",Json::Array{});setDefault("hidden",Json::Array{});setDefault("groups",Json::Array{});setDefault("lastOpened",Json::Object{});setDefault("trayPanel","host");setDefault("weatherLocation","");setDefault("weatherCache",Json::Object{});weather=settings["weatherCache"].object()?settings["weatherCache"]:Json::Object{};appLayout.read(static_cast<const Json&>(settings)["launchpadLayout"]);loadNotifications();loadClipboardHistory();loadWorldClocks();loadShelf();editBrush=CreateSolidBrush(RGB(242,250,255));font=CreateFontW(-18,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,0,0,L"Microsoft YaHei UI");}
     ~App(){controlWorker.reset();controlWriteWorker.reset();weatherWorker.reset();if(font)DeleteObject(font);if(editBrush)DeleteObject(editBrush);if(mutex)CloseHandle(mutex);if(cleanEvent)CloseHandle(cleanEvent);}
     void setDefault(std::string k,Json v){if(!settings.has(k))settings[k]=std::move(v);}
     bool flag(const std::string&k,bool d=false)const{if(remoteMode&&(k=="dockAutoHide"||k=="dockSmartHide"||k=="dockGenie"))return false;return settings[k].boolean(d);}
@@ -150,11 +215,11 @@ struct App {
     fs::path helperPath(){auto path=root/L"app"/L"bin"/L"DesktopIcons.exe";if(safe||GetEnvironmentVariableW(L"DESKTOP_VAULT_SHELL_FIXTURES",nullptr,0)){wchar_t fixture[32768]={};if(GetEnvironmentVariableW(L"DESKTOP_VAULT_TEST_HELPER",fixture,32768)&&within(root/L"app"/L"bin",fixture)&&fs::exists(fixture))path=fixture;}return path;}
     void save(){if(safe)return;settings["updatedAt"]=timestamp();try{atomicWrite(data/L"settings.json",settings.dump()+"\n");}catch(const std::exception&e){message(wide(e.what()));}}
     void message(std::wstring s){toast=std::move(s);toastUntil=now()+4000;paint(panel);paint(screen().dock);log(utf8(toast));}
-    HWND create(Window&w,int width,int height,DWORD ex=WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TOPMOST|WS_EX_NOREDIRECTIONBITMAP){if(w.kind==0||w.kind==4||w.kind==7)ex|=WS_EX_NOREDIRECTIONBITMAP;if(w.kind==2||w.kind==13)ex&=~WS_EX_NOREDIRECTIONBITMAP;if(w.kind==0)ex|=WS_EX_ACCEPTFILES;w.h=CreateWindowExW(ex,L"DesktopVault.Native",w.kind==0?L"桌面仓库 · Dock":w.kind==1?L"桌面仓库 · 顶部菜单栏":w.kind==3?L"桌面仓库 · 窗口动画":L"桌面仓库",WS_POPUP|((w.kind==2||w.kind==13)?WS_CLIPCHILDREN:0),0,0,width,height,nullptr,nullptr,GetModuleHandleW(nullptr),&w);if(!w.h)throw std::runtime_error("Cannot create native window");if(w.kind==0){auto target=new DockDropTarget(*this,w);HRESULT hr=RegisterDragDrop(w.h,target);target->Release();if(FAILED(hr))log("OLE drag target unavailable "+std::to_string(hr));}if(w.kind==2||w.kind==4||w.kind==5||w.kind==7||w.kind==8||w.kind==9||w.kind==10||w.kind==11||w.kind==12||w.kind==13||w.kind==14){int round=2;DwmSetWindowAttribute(w.h,33,&round,sizeof(round));}if(w.kind==7||w.kind==8||w.kind==9||w.kind==10||w.kind==12){int backdrop=3;DwmSetWindowAttribute(w.h,38,&backdrop,sizeof(backdrop));}if(w.kind==0||w.kind==2||w.kind==4||w.kind==7||w.kind==12||w.kind==13)w.glassBackend=enableGlassBackdrop(w.h);w.scale=GetDpiForWindow(w.h)/96.f;w.surface=std::make_unique<Surface>(graphics);w.surface->attach(w.h,w.scale);return w.h;}
+    HWND create(Window&w,int width,int height,DWORD ex=WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TOPMOST|WS_EX_NOREDIRECTIONBITMAP){if(w.kind==0||w.kind==4||w.kind==7)ex|=WS_EX_NOREDIRECTIONBITMAP;if(w.kind==2||w.kind==13)ex&=~WS_EX_NOREDIRECTIONBITMAP;if(w.kind==0)ex|=WS_EX_ACCEPTFILES;w.h=CreateWindowExW(ex,L"DesktopVault.Native",w.kind==0?L"桌面仓库 · Dock":w.kind==1?L"桌面仓库 · 顶部菜单栏":w.kind==3?L"桌面仓库 · 窗口动画":L"桌面仓库",WS_POPUP|((w.kind==2||w.kind==13)?WS_CLIPCHILDREN:0),0,0,width,height,nullptr,nullptr,GetModuleHandleW(nullptr),&w);if(!w.h)throw std::runtime_error("Cannot create native window");if(w.kind==0){auto target=new DockDropTarget(*this,w);HRESULT hr=RegisterDragDrop(w.h,target);target->Release();if(FAILED(hr))log("OLE drag target unavailable "+std::to_string(hr));}if(w.kind==2||w.kind==4||w.kind==5||w.kind==7||w.kind==8||w.kind==9||w.kind==10||w.kind==11||w.kind==12||w.kind==13||w.kind==14||w.kind==15){int round=2;DwmSetWindowAttribute(w.h,33,&round,sizeof(round));}if(w.kind==7||w.kind==8||w.kind==9||w.kind==10||w.kind==12){int backdrop=3;DwmSetWindowAttribute(w.h,38,&backdrop,sizeof(backdrop));}if(w.kind==0||w.kind==2||w.kind==4||w.kind==7||w.kind==12||w.kind==13)w.glassBackend=enableGlassBackdrop(w.h);w.scale=GetDpiForWindow(w.h)/96.f;w.surface=std::make_unique<Surface>(graphics);w.surface->attach(w.h,w.scale);return w.h;}
     void pacing(bool fast){if(fast==fastPacing)return;fastPacing=fast;if(fast)timeBeginPeriod(1);else timeEndPeriod(1);SetTimer(primary.dock.h,1,fast?16:80,nullptr);}
     void init(){if(!safe)cleanEvent=CreateEventW(nullptr,TRUE,FALSE,(L"Local\\DesktopVault.Native.Clean."+std::to_wstring(GetCurrentProcessId())).c_str());WNDCLASSEXW wc={sizeof(wc)};wc.style=CS_DBLCLKS;wc.lpfnWndProc=procedure;wc.hInstance=GetModuleHandleW(nullptr);wc.hCursor=LoadCursor(nullptr,IDC_ARROW);wc.lpszClassName=L"DesktopVault.Native";wc.hIcon=LoadIcon(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(1));RegisterClassExW(&wc);create(screen().dock,900,190);create(screen().top,1000,45);SetTimer(screen().dock.h,1,80,nullptr);SetTimer(screen().dock.h,2,1600,nullptr);reconcileDisplays();chooseMonitor(true);placeTop();if(flag("topbarEnabled"))ShowWindow(screen().top.h,SW_SHOWNOACTIVATE);paint(screen().dock);paint(screen().top);
         if(!safe){tray.cbSize=sizeof(tray);tray.hWnd=screen().dock.h;tray.uID=1;tray.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP;tray.uCallbackMessage=WM_TRAY;tray.hIcon=LoadIcon(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(1));wcscpy_s(tray.szTip,L"桌面仓库 · 原生版");Shell_NotifyIconW(NIM_ADD,&tray);registerHotkey();autoLaunch();}
-        sessionRegistered=WTSRegisterSessionNotification(primary.dock.h,NOTIFY_FOR_THIS_SESSION)!=FALSE;foregroundHook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,winEvent,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);minimizeHook=SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART,EVENT_SYSTEM_MINIMIZEEND,nullptr,winEvent,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);createHook=SetWinEventHook(EVENT_OBJECT_DESTROY,EVENT_OBJECT_HIDE,nullptr,winEvent,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);if(!safe)syncClipboardListener();taskbarShowHook=SetWinEventHook(EVENT_OBJECT_SHOW,EVENT_OBJECT_SHOW,nullptr,taskbarShowEvent,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
+        sessionRegistered=WTSRegisterSessionNotification(primary.dock.h,NOTIFY_FOR_THIS_SESSION)!=FALSE;foregroundHook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,winEvent,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);minimizeHook=SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART,EVENT_SYSTEM_MINIMIZEEND,nullptr,winEvent,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);createHook=SetWinEventHook(EVENT_OBJECT_DESTROY,EVENT_OBJECT_HIDE,nullptr,winEvent,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);if(!safe)syncClipboardListener();taskbarShowHook=SetWinEventHook(EVENT_OBJECT_SHOW,EVENT_OBJECT_LOCATIONCHANGE,nullptr,taskbarShowEvent,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);windowShowHook=SetWinEventHook(EVENT_OBJECT_SHOW,EVENT_OBJECT_SHOW,nullptr,winEvent,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
         worker.add([this]{bool ok=bridge.start(helperPath(),L"serve",true);post([this,ok]{if(!ok){message(L"系统助手启动失败，任务栏保持原样");return;}initialized=true;syncSystem();});});
         loadRecycleIcons();refreshRecycleState();scan();refreshTasks();initialForeground=active=GetForegroundWindow();ComPtr<IDXGIAdapter> gpu;graphics.dxgi->GetAdapter(&gpu);DXGI_ADAPTER_DESC gpuDesc={};gpu->GetDesc(&gpuDesc);log("graphics adapter: "+utf8(gpuDesc.Description));log("=== boot native C++/DirectComposition pid="+std::to_string(GetCurrentProcessId())+(safe?" safe":""));
     }
@@ -270,7 +335,26 @@ struct App {
 #include "display_recovery.inc"
     void scan(){auto hidden=settings["hidden"];bool show=flag("showHidden");worker.add([this,hidden,show]{std::vector<Entry> a=scanFolder(known(FOLDERID_Desktop),show,10000),b=scanFolder(known(FOLDERID_PublicDesktop),show,10000);a.insert(a.end(),b.begin(),b.end());std::set<std::wstring> skip;for(auto&x:hidden.items())skip.insert(pathKey(wide(x.str())));a.erase(std::remove_if(a.begin(),a.end(),[&](const Entry&e){return skip.count(pathKey(e.path));}),a.end());std::sort(a.begin(),a.end(),[](const Entry&a,const Entry&b){if(a.folder!=b.folder)return a.folder;return StrCmpLogicalW(a.name.c_str(),b.name.c_str())<0;});post([this,a=std::move(a)]()mutable{catalog=std::move(a);filter();loadPins();});});}
     void loadPins(){auto pins=settings["dockPins"];worker.add([this,pins]{std::map<std::wstring,Target> r;std::map<std::wstring,std::wstring> names;for(auto&p:pins.items()){auto s=wide(p.str());if(s.empty())continue;r[pathKey(s)]=resolve(s);if(lower(s).rfind(L"shell:",0)==0){ComPtr<IShellItem> item;PWSTR name=nullptr;if(SUCCEEDED(SHCreateItemFromParsingName(s.c_str(),nullptr,IID_PPV_ARGS(&item)))&&SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY,&name))){names[pathKey(s)]=name;CoTaskMemFree(name);}}}post([this,r=std::move(r),names=std::move(names)]()mutable{targets=std::move(r);targetNames=std::move(names);merge();});});}
-    void refreshTasks(){if(polling||quitting||systemSuspended||recoveryInProgress)return;polling=true;bool all=flag("showAllVirtualDesktops");worker.add([this,all]{auto t=listTasks(!all);post([this,t=std::move(t)]()mutable{tasks=std::move(t);polling=false;merge();});});}
+    static constexpr uint64_t TaskRefreshDebounceMs=100;
+    // Coalesce bursty WinEvents (minimize/restore/destroy chains) into one worker
+    // pass; if more events arrive while a pass runs, a trailing pass is scheduled.
+    void refreshTasks(){
+        if(quitting||systemSuspended||recoveryInProgress)return;
+        tasksDirty=true;
+        if(polling||taskRefreshScheduled)return;
+        taskRefreshScheduled=true;taskRefreshAt=lastTaskRefresh==0?now():now()+TaskRefreshDebounceMs;
+    }
+    void serviceTaskRefresh(uint64_t n){
+        if(quitting||systemSuspended||recoveryInProgress||polling||!tasksDirty||!taskRefreshScheduled||n<taskRefreshAt)return;
+        taskRefreshScheduled=false;taskRefreshAt=0;tasksDirty=false;polling=true;bool all=flag("showAllVirtualDesktops");
+        worker.add([this,all]{auto t=listTasks(!all);post([this,t=std::move(t),all]()mutable{
+            tasks=std::move(t);polling=false;lastTaskRefresh=now();
+            if(all!=flag("showAllVirtualDesktops"))tasksDirty=true;
+            merge();
+            if(tasksDirty&&!quitting&&!systemSuspended&&!recoveryInProgress&&!taskRefreshScheduled&&!polling){taskRefreshScheduled=true;taskRefreshAt=now()+60;}
+            dump();
+        });},true);
+    }
     void merge(){for(auto*d:shellDisplays()){DisplayScope scope(*this,d);mergeDisplay();}validatePreview();refreshOverview();}
     void mergeDisplay(){std::vector<Task> localTasks;for(auto&t:tasks)if(localTask(t))localTasks.push_back(t);std::vector<DockItem> out;std::set<std::wstring> claimed;for(auto&p:settings["dockPins"].items()){std::wstring path=wide(p.str());if(path.empty())continue;DockItem i;i.path=path;i.name=fs::path(path).stem().wstring();i.target=targets[pathKey(path)];if(targetNames.count(pathKey(path)))i.name=targetNames[pathKey(path)];if(auto app=installedApp(path))i.name=app->entry.name;i.pinned=true;for(auto&t:localTasks){if((!i.target.appId.empty()&&lower(t.appId)==lower(i.target.appId))||(!i.target.exe.empty()&&pathKey(t.exe)==pathKey(i.target.exe))){i.windows.push_back(t);claimed.insert(t.appId.empty()?pathKey(t.exe):lower(t.appId));}}out.push_back(std::move(i));}
         auto add=[&](const Task&t){std::wstring key=t.appId.empty()?pathKey(t.exe):lower(t.appId);if(claimed.count(key))return;claimed.insert(key);DockItem i;i.path=t.exe;i.name=fs::path(t.exe).stem().wstring();i.target.exe=t.exe;i.target.appId=t.appId;for(auto&w:localTasks)if(key==(w.appId.empty()?pathKey(w.exe):lower(w.appId)))i.windows.push_back(w);out.push_back(std::move(i));};
@@ -344,10 +428,10 @@ struct App {
                 if(!image&&source->appImage)image=surface.shellBitmap(source->appImage);
                 if(!image&&source->jumbo)image=surface.icon(source->jumbo);
                 if(!image&&source->large)image=surface.icon(source->large);
-                if(image){icons[k]=image;iconRetryAt.erase(k);}else iconRetryAt[k]=now()+5000;
+                if(image){icons[k]=image;iconLastUsed[k]=++iconUseClock;iconRetryAt.erase(k);}else iconRetryAt[k]=now()+5000;
                 paintShells();paint(panel);paint(stack);paint(overview);paint(notifications);
             });
-        });
+        },true);
     }
     void trimIcons(){
         // Keep every icon that is currently on screen: the Dock, the warehouse
@@ -367,10 +451,22 @@ struct App {
             int first=appPage*appPageSize,last=std::min((int)appVisible.size(),first+appPageSize);
             for(int i=first;i<last;++i){int tile=appVisible[i];if(auto f=appTileFolder(tile)){int n=0;for(auto&key:f->apps){auto it=appIndices.find(key);if(it==appIndices.end())continue;keep.insert(pathKey(applications[it->second].entry.path));if(++n==4)break;}}else if(tile>=0&&tile<(int)applications.size())keep.insert(pathKey(applications[tile].entry.path));}
         }
-        for(auto it=icons.begin();it!=icons.end()&&icons.size()>=iconCacheLimit;)if(!keep.count(it->first)){icons.erase(it++);++iconEvictions;}else ++it;
+        // LRU eviction: only the single least-recently-used non-visible entry is
+        // dropped per insertion instead of sweeping a batch when the cap is hit.
+        // Visible tiles are hard-protected; recently painted popovers/previews win ties.
+        while(icons.size()>=iconCacheLimit){
+            auto victim=icons.end();uint64_t oldest=UINT64_MAX;
+            for(auto it=icons.begin();it!=icons.end();++it){
+                if(keep.count(it->first))continue;
+                auto used=iconLastUsed.find(it->first);uint64_t stamp=used==iconLastUsed.end()?0:used->second;
+                if(victim==icons.end()||stamp<oldest){victim=it;oldest=stamp;}
+            }
+            if(victim==icons.end())break;
+            iconLastUsed.erase(victim->first);icons.erase(victim);++iconEvictions;
+        }
     }
-    ID2D1Bitmap* icon(const std::wstring&p){auto it=icons.find(pathKey(p));if(it==icons.end()){requestIcon(p);return nullptr;}return it->second.Get();}
-    void filter(){if(launchpad){filterApps();return;}gridZoom.clear();visible.clear();std::set<std::wstring> favorites;for(auto&x:settings["favorites"].items())favorites.insert(pathKey(wide(x.str())));std::set<std::wstring> group;for(auto&g:settings["groups"].items())if(wide(g["id"].str())==section)for(auto&p:g["paths"].items())group.insert(pathKey(wide(p.str())));for(auto&e:catalog){bool ok=section==L"全部"||section==e.category||section==L"收藏"&&favorites.count(pathKey(e.path))||section==L"最近"&&settings["lastOpened"].has(utf8(e.path))||group.count(pathKey(e.path));if(ok&&(query.empty()||vaultmeta::matchScore(e.name,query)>0))visible.push_back(e);}auto mode=settings["sortMode"].str("name");if(section==L"最近")std::sort(visible.begin(),visible.end(),[&](const Entry&a,const Entry&b){return settings["lastOpened"][utf8(a.path)].num()>settings["lastOpened"][utf8(b.path)].num();});else if(mode!="name")std::stable_sort(visible.begin(),visible.end(),[&](const Entry&a,const Entry&b){if(a.folder!=b.folder)return a.folder;if(mode=="size")return a.size>b.size;if(mode=="mtime")return a.modified>b.modified;return a.category<b.category;});if(section==L"最近"&&visible.size()>(size_t)settings["recentLimit"].num(12))visible.resize((size_t)settings["recentLimit"].num(12));if(!query.empty()&&(section==L"全部"||section==L"最近")){std::stable_sort(visible.begin(),visible.end(),[&](const Entry&a,const Entry&b){return vaultmeta::matchScore(a.name,query)>vaultmeta::matchScore(b.name,query);});}if(section==L"全部"&&!query.empty()){auto smart=collectSmartResults(query);for(auto&s:smart){bool dup=false;for(auto&v:visible)if(!v.path.empty()&&v.path==s.path){dup=true;break;}if(!dup)visible.push_back(std::move(s));}std::stable_sort(visible.begin(),visible.end(),[&](const Entry&a,const Entry&b){bool as=a.path.rfind(L"cmd:",0)==0||a.path.rfind(L"url:",0)==0||a.path.rfind(L"calc:",0)==0||a.path.rfind(L"plugin:",0)==0||a.path.rfind(L"info:",0)==0||a.category==L"文件索引";bool bs=b.path.rfind(L"cmd:",0)==0||b.path.rfind(L"url:",0)==0||b.path.rfind(L"calc:",0)==0||b.path.rfind(L"plugin:",0)==0||b.path.rfind(L"info:",0)==0||b.category==L"文件索引";return as&&!bs;});}
+    ID2D1Bitmap* icon(const std::wstring&p){auto key=pathKey(p);auto it=icons.find(key);if(it==icons.end()){requestIcon(p);return nullptr;}iconLastUsed[key]=++iconUseClock;return it->second.Get();}
+    void filter(){if(launchpad){filterApps();return;}gridZoom.clear();visible.clear();std::set<std::wstring> favorites;for(auto&x:settings["favorites"].items())favorites.insert(pathKey(wide(x.str())));std::set<std::wstring> group;for(auto&g:settings["groups"].items())if(wide(g["id"].str())==section)for(auto&p:g["paths"].items())group.insert(pathKey(wide(p.str())));for(auto&e:catalog){bool ok=section==L"全部"||section==e.category||section==L"收藏"&&favorites.count(pathKey(e.path))||section==L"最近"&&settings["lastOpened"].has(utf8(e.path))||group.count(pathKey(e.path));if(ok&&(query.empty()||vaultmeta::matchScore(e.name,query)>0))visible.push_back(e);}auto mode=settings["sortMode"].str("name");if(section==L"最近")std::sort(visible.begin(),visible.end(),[&](const Entry&a,const Entry&b){return settings["lastOpened"][utf8(a.path)].num()>settings["lastOpened"][utf8(b.path)].num();});else if(mode!="name")std::stable_sort(visible.begin(),visible.end(),[&](const Entry&a,const Entry&b){if(a.folder!=b.folder)return a.folder;if(mode=="size")return a.size>b.size;if(mode=="mtime")return a.modified>b.modified;return a.category<b.category;});if(section==L"最近"&&visible.size()>(size_t)settings["recentLimit"].num(12))visible.resize((size_t)settings["recentLimit"].num(12));if(!query.empty()&&(section==L"全部"||section==L"最近")){std::stable_sort(visible.begin(),visible.end(),[&](const Entry&a,const Entry&b){return vaultmeta::matchScore(a.name,query)>vaultmeta::matchScore(b.name,query);});}if(section==L"全部"&&!query.empty()){auto smart=collectSmartResults(query);if(smartLocalAppliedKey==smartLocalKey(query))for(auto&s:smartLocalResults)smart.push_back(s);std::set<std::wstring> smartPaths;for(auto&s:smart){bool dup=false;for(auto&v:visible)if(!v.path.empty()&&v.path==s.path){dup=true;break;}if(!dup&&smartPaths.insert(s.path).second)visible.push_back(std::move(s));}std::stable_sort(visible.begin(),visible.end(),[&](const Entry&a,const Entry&b){bool as=a.path.rfind(L"cmd:",0)==0||a.path.rfind(L"url:",0)==0||a.path.rfind(L"calc:",0)==0||a.path.rfind(L"plugin:",0)==0||a.path.rfind(L"info:",0)==0||a.category==L"文件索引";bool bs=b.path.rfind(L"cmd:",0)==0||b.path.rfind(L"url:",0)==0||b.path.rfind(L"calc:",0)==0||b.path.rfind(L"plugin:",0)==0||b.path.rfind(L"info:",0)==0||b.category==L"文件索引";return as&&!bs;});}
         panelScroll=0;selected=visible.empty()?-1:0;paint(panel);}
     void drawIcon(Surface&s,const std::wstring&p,D2D1_RECT_F r){auto b=icon(p);if(b)s.imageHighQuality(b,r);else{s.fill(r,color(.62f,.80f,.95f,.70f),10);s.text(fs::path(p).stem().wstring().substr(0,1),r,20,color(.21f,.40f,.60f),true,DWRITE_TEXT_ALIGNMENT_CENTER);}}
     void drawIconAlpha(Surface&s,const std::wstring&p,D2D1_RECT_F r,float alpha){auto b=icon(p);if(b)s.imageHighQuality(b,r,alpha);else{s.fill(r,color(.62f,.80f,.95f,.70f*alpha),10);s.text(fs::path(p).stem().wstring().substr(0,1),r,20,color(.21f,.40f,.60f,alpha),true,DWRITE_TEXT_ALIGNMENT_CENTER);}}
@@ -395,7 +491,7 @@ struct App {
         if(screen().dragPanelHovered){s.fill(screen().dockPanelHit,accent(.30f+.12f*screen().dragMix),10);s.stroke(screen().dockPanelHit,accent(.90f),10,1.5f);}
         if(screen().recycleHovered){s.fill(screen().dockRecycleHit,accent(.30f+.12f*screen().dragMix),11);s.stroke(screen().dockRecycleHit,accent(.90f),11,1.5f);}
     }
-    void paint(Window&w){DisplayScope displayScope(*this,displayFor(w));if(systemSuspended||!w.h||!w.surface||!IsWindowVisible(w.h))return;try{auto&s=*w.surface;if(w.kind==3){drawAnimation(s);return;}s.begin();if(w.kind==0){drawDock(s);drawDockDragOverlay(s);syncDockRegion();}else if(w.kind==1)drawTop(s);else if(w.kind==2||w.kind==4)drawPanel(s,w.kind==4);else if(w.kind==3)drawAnimation(s);else if(w.kind==5)drawOptions(s);else if(w.kind==6)drawPreview(s);else if(w.kind==7)drawNotifications(s);else if(w.kind==8)drawCalendar(s);else if(w.kind==9)drawControls(s);else if(w.kind==10)drawTray(s);else if(w.kind==11)drawOverview(s);else if(w.kind==12)drawResourcePanel(s);else if(w.kind==13)drawClipboardPanel(s);else if(w.kind==14)drawNotificationCenter(s);s.end();}catch(const std::exception&e){log(e.what());if(!quitting&&!systemSuspended&&!recoveryInProgress&&(displayDeviceLost()||w.surface&&w.surface->failed))scheduleDisplayRecovery(true);}}
+    void paint(Window&w){DisplayScope displayScope(*this,displayFor(w));if(systemSuspended||!w.h||!w.surface||!IsWindowVisible(w.h))return;try{auto&s=*w.surface;if(w.kind==3){drawAnimation(s);return;}s.begin();if(w.kind==0){drawDock(s);drawDockDragOverlay(s);syncDockRegion();}else if(w.kind==1)drawTop(s);else if(w.kind==2||w.kind==4)drawPanel(s,w.kind==4);else if(w.kind==3)drawAnimation(s);else if(w.kind==5)drawOptions(s);else if(w.kind==6)drawPreview(s);else if(w.kind==7)drawNotifications(s);else if(w.kind==8)drawCalendar(s);else if(w.kind==9)drawControls(s);else if(w.kind==10)drawTray(s);else if(w.kind==11)drawOverview(s);else if(w.kind==12)drawResourcePanel(s);else if(w.kind==13)drawClipboardPanel(s);else if(w.kind==14)drawNotificationCenter(s);else if(w.kind==15)drawShelf(s);s.end();}catch(const std::exception&e){log(e.what());if(!quitting&&!systemSuspended&&!recoveryInProgress&&(displayDeviceLost()||w.surface&&w.surface->failed))scheduleDisplayRecovery(true);}}
     void syncDockRegion(){
         RECT body={},label={};
         if(screen().reveal<=.12f&&!shellDockSuppressed){
@@ -434,7 +530,7 @@ struct App {
         s.line(x+4,r.top+13,x+4,r.bottom-13,color(.42f,.63f,.80f,.35f));x+=14*scale;screen().dockRecycleHit=box(x,y-18,step,base+35);float recycleCx=x+step/2,mouse=(cursor.x-windowX(screen().dock))/screen().dock.scale;float recycleInfluence=flag("dockMagnify")?std::max(0.f,1-std::abs(mouse-recycleCx)/(step*2.1f))*screen().hoverMix:0;auto recycleIcon=recycleFull?recycleFullIcon.Get():recycleEmptyIcon.Get();float recycleSize=base*(1+.28f*recycleInfluence);if(screen().recycleHovered)s.fill(box(recycleCx-base/2-3,y-2,base+6,base+7),color(.5f,.75f,.95f,.25f),10);if(recycleIcon)s.imageHighQuality(recycleIcon,box(recycleCx-recycleSize/2,y+base-recycleSize,recycleSize,recycleSize));else s.symbol(0xE74D,box(recycleCx-recycleSize/2,y+base-recycleSize,recycleSize,recycleSize),24,accent());if(screen().recycleHovered&&screen().hoverMix>.5f){std::wstring label=recycleQueryOk?L"回收站 · "+std::to_wstring(recycleItems)+L" 个项目":L"回收站";float tw=std::min(220.f,std::max(62.f,(float)label.size()*11+20));s.glass(box(recycleCx-tw/2,y-49,tw,26),7);s.text(label,box(recycleCx-tw/2+6,y-49,tw-12,26),11,color(.14f,.26f,.36f),false,DWRITE_TEXT_ALIGNMENT_CENTER);}x+=step;s.line(x+4,r.top+13,x+4,r.bottom-13,color(.42f,.63f,.80f,.35f));x+=14*scale;screen().dockDesktopHit=system(4,38*scale);s.line(x+4,r.top+13,x+4,r.bottom-13,color(.42f,.63f,.80f,.35f));x+=14*scale;screen().dockTrayHit=system(3,34*scale);
     }
     int windowX(Window&w){RECT r;GetWindowRect(w.h,&r);return r.left;}int windowY(Window&w){RECT r;GetWindowRect(w.h,&r);return r.top;}
-    struct TopbarAreas { D2D1_RECT_F weather,input,manager,tray,controls,clock,resources,clipboard,desktop,notices,wifi,bluetooth,cornerLeft,cornerRight; };
+    struct TopbarAreas { D2D1_RECT_F weather,input,manager,tray,controls,clock,resources,clipboard,desktop,notices,wifi,bluetooth,shelf,cornerLeft,cornerRight; };
     TopbarAreas topbarAreas(float width)const{
         const bool compact=width<680;
         const float gap=width<480?4.f:compact?8.f:14.f;
@@ -448,10 +544,11 @@ struct App {
         a.clock=take(compact?43.f:112.f);
         a.controls=take(compact?32.f:56.f);
         a.tray=take(compact?32.f:42.f);
-        a.desktop=width>=760.f?take(compact?32.f:68.f):D2D1::RectF(0,0,0,0);
-        a.notices=width>=1000.f?take(38.f):D2D1::RectF(0,0,0,0);
-        a.wifi=width>=1280.f?take(34.f):D2D1::RectF(0,0,0,0);
-        a.bluetooth=width>=1280.f?take(34.f):D2D1::RectF(0,0,0,0);
+        a.desktop=width>=760.f&&settings["topbarShowDesktop"].boolean(true)?take(compact?32.f:68.f):D2D1::RectF(0,0,0,0);
+        a.notices=width>=1000.f&&settings["topbarShowNotices"].boolean(true)?take(38.f):D2D1::RectF(0,0,0,0);
+        a.wifi=width>=1280.f&&settings["topbarShowConnectivity"].boolean(true)?take(34.f):D2D1::RectF(0,0,0,0);
+        a.bluetooth=width>=1280.f&&settings["topbarShowConnectivity"].boolean(true)?take(34.f):D2D1::RectF(0,0,0,0);
+        a.shelf=width>=1040.f&&settings["topbarShowShelf"].boolean(true)?take(42.f):D2D1::RectF(0,0,0,0);
         a.resources=flag("topbarResources")?take(compact?78.f:194.f):D2D1::RectF(0,0,0,0);
         a.clipboard=flag("clipboardHistoryEnabled")?take(compact?34.f:58.f):D2D1::RectF(0,0,0,0);
         a.manager=D2D1::RectF(0,0,0,0);
@@ -514,12 +611,22 @@ struct App {
         label(topWeatherText(),a.weather);drawInputIndicator(s);
         label(L"托盘",a.tray);
         if(a.desktop.right>a.desktop.left)label((a.desktop.right-a.desktop.left)<48.f?L"桌":L"显示桌面",a.desktop);
-        drawResourceCapsule(s,a.resources);drawClipboardButton(s,a.clipboard);
+        drawResourceCapsule(s,a.resources);drawClipboardButton(s,a.clipboard);drawShelfButton(s,a.shelf);
         if(a.wifi.right>a.wifi.left)s.symbol(0xE701,a.wifi,14,wifi["on"].boolean()?accent():color(.17f,.31f,.44f));
         if(a.bluetooth.right>a.bluetooth.left)s.symbol(0xE702,a.bluetooth,14,quick["bluetooth"]["on"].boolean()?accent():color(.17f,.31f,.44f));
         if(a.notices.right>a.notices.left){
             bool any=!notices.empty();
-            s.text(any?std::to_wstring(std::min<size_t>(notices.size(),99)):L"通知",a.notices,10,any?accent():color(.17f,.31f,.44f),any,DWRITE_TEXT_ALIGNMENT_CENTER);
+            bool unread=hasUnreadNotices();
+            auto noticeColor=unread?color(.88f,.27f,.30f):any?accent():color(.17f,.31f,.44f);
+            std::wstring noticeLabel=unread?std::to_wstring(std::min(pendingNoticeCount(),99)):any?std::to_wstring(std::min<size_t>(notices.size(),99)):L"通知";
+            s.text(noticeLabel,a.notices,10,noticeColor,unread||any,DWRITE_TEXT_ALIGNMENT_CENTER);
+            if(unread){
+                // Persistent unread dot: survives closing the toast card with X until
+                // the source app is opened/foregrounded, the notice is opened, or it is
+                // removed in the notification center.
+                auto dot=box(a.notices.right-11.f,2.5f,6.5f,6.5f);
+                s.fill(dot,color(.93f,.24f,.31f),3.25f);s.stroke(dot,color(1,1,1,.95f),3.25f,1.f);
+            }
         }
         s.line(4,11,9,15,color(.42f,.58f,.70f,.72f),1.4f);s.line(9,15,4,19,color(.42f,.58f,.70f,.72f),1.4f);
         s.line(width-4,11,width-9,15,color(.42f,.58f,.70f,.72f),1.4f);s.line(width-9,15,width-4,19,color(.42f,.58f,.70f,.72f),1.4f);
@@ -581,11 +688,14 @@ struct App {
 #include "clipboard_history.inc"
 #include "notice_center.inc"
 #include "corner_actions.inc"
+#include "extensions_ui.inc"
 #include "world_clock.inc"
 #include "launcher_modules.inc"
+#include "local_extensions.inc"
 #include "jump_list.inc"
 #include "task_progress.inc"
 #include "popovers.inc"
+#include "shelf.inc"
 #include "shell_session.inc"
 #include "launch_animation.inc"
 #include "launchpad.inc"
@@ -696,7 +806,7 @@ struct App {
     void showPanel(){togglePanel(false);}
     void openStack(std::wstring rootPath,std::wstring path=L""){hideOverview();if(path.empty())path=rootPath;if(!within(rootPath,path)){message(L"文件夹链接超出堆栈范围，请在资源管理器打开");return;}if(animation.active&&animation.ownPanel)finishAnimation();if(panel.h)ShowWindow(panel.h,SW_HIDE);if(!stack.h)create(stack,860,710,WS_EX_TOOLWINDOW|WS_EX_TOPMOST);stackRoot=rootPath;stackPath=path;stackPage=0;stackSelected=0;folderEntries.clear();center(stack,860,710);ShowWindow(stack.h,SW_SHOW);SetForegroundWindow(stack.h);paint(stack);bool show=flag("showHidden");worker.add([this,path,show]{auto e=scanFolder(path,show);post([this,path,e=std::move(e)]()mutable{if(pathKey(stackPath)!=pathKey(path))return;folderEntries=std::move(e);paint(stack);});});}
     void recordAppLaunch(const std::wstring&path){auto key=utf8(path);settings["lastOpened"][key]=timestamp();settings["appLaunchCounts"][key]=settings["appLaunchCounts"][key].num(0)+1;}
-    void openEntry(const Entry&e,bool folder=false){if(e.path.rfind(L"calc:",0)==0){auto text=e.path.substr(5);message(inlinecmd::copyText(text)?L"已复制："+text:L"剪贴板被占用，未能复制");paint(panel);return;}if(e.path.rfind(L"cmd:",0)==0){executeSystemCommand(e.path.substr(4));return;}if(e.path.rfind(L"url:",0)==0){try{launch(e.path.substr(4));hidePanel();}catch(const std::exception&x){message(wide(x.what()));}return;}if(e.path.rfind(L"plugin:",0)==0){togglePlugin(e.path.substr(7));filter();return;}if(e.path.rfind(L"info:",0)==0)return;if(folder&&e.folder){openStack(stackRoot,e.path);return;}if(folder&&!within(stackRoot,e.path)){message(L"该项目已移出堆栈，请刷新");return;}try{launchApplication(e.path);recordAppLaunch(e.path);save();if(flag("hideAfterLaunch",true)){hidePanel();ShowWindow(stack.h,SW_HIDE);}}catch(const std::exception&x){message(wide(x.what()));}}
+    void openEntry(const Entry&e,bool folder=false){if(e.path.rfind(L"calc:",0)==0){auto text=e.path.substr(5);message(inlinecmd::copyText(text)?L"已复制："+text:L"剪贴板被占用，未能复制");paint(panel);return;}if(e.path.rfind(L"cmd:",0)==0){executeSystemCommand(e.path.substr(4));return;}if(e.path.rfind(L"url:",0)==0){try{launch(e.path.substr(4));hidePanel();}catch(const std::exception&x){message(wide(x.what()));}return;}if(e.path.rfind(L"plugin:",0)==0){togglePlugin(e.path.substr(7));filter();return;}if(e.path.rfind(L"info:",0)==0)return;if(e.path.rfind(L"script:",0)==0){runLocalScript(e.path.substr(7));return;}if(e.path.rfind(L"snippet:",0)==0){runTextSnippet(e.path.substr(8));return;}if(folder&&e.folder){openStack(stackRoot,e.path);return;}if(folder&&!within(stackRoot,e.path)){message(L"该项目已移出堆栈，请刷新");return;}try{launchApplication(e.path);recordAppLaunch(e.path);save();if(flag("hideAfterLaunch",true)){hidePanel();ShowWindow(stack.h,SW_HIDE);}}catch(const std::exception&x){message(wide(x.what()));}}
     void toggleArray(const std::string&key,const std::wstring&p){auto&a=settings[key].items();auto it=std::find_if(a.begin(),a.end(),[&](const Json&x){return pathKey(wide(x.str()))==pathKey(p);});if(it==a.end())a.push_back(utf8(p));else a.erase(it);save();if(key=="dockPins")loadPins();else if(key=="hidden")scan();else filter();}
     bool inArray(const std::string&key,const std::wstring&p){for(auto&x:settings[key].items())if(pathKey(wide(x.str()))==pathKey(p))return true;return false;}
     int popup(Window&w,std::vector<std::pair<std::wstring,int>>rows,POINT p={LONG_MIN,LONG_MIN}){HMENU m=CreatePopupMenu();for(auto&r:rows){if(r.first.empty())AppendMenuW(m,MF_SEPARATOR,0,nullptr);else AppendMenuW(m,MF_STRING|(r.second?0:MF_GRAYED),r.second,r.first.c_str());}if(p.x==LONG_MIN)GetCursorPos(&p);menu=true;menuDisplay=screen().key;SetForegroundWindow(w.h);int id=TrackPopupMenuEx(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,w.h,nullptr);DestroyMenu(m);menu=false;menuDisplay.clear();return id;}
@@ -710,11 +820,51 @@ struct App {
         toggle(L"开机启动", "autoLaunch",[this]{autoLaunch();});toggle(L"隐藏 Windows 任务栏", "dockReplaceTaskbar",[this]{syncSystem();chooseMonitor(true);});toggle(L"Dock 自动隐藏", "dockAutoHide");toggle(L"远程兼容模式（常驻 Dock，暂停动画）", "remoteCompatibility",[this]{lastRemoteCheck=0;updateRemoteMode(now());});toggle(L"有窗口遮挡时智能隐藏", "dockSmartHide");toggle(L"图标悬停放大", "dockMagnify");toggle(L"Dock 显示任务进度", "dockTaskProgress",[this]{clearTaskProgress();paintShells();});toggle(L"显示其他虚拟桌面的窗口", "showAllVirtualDesktops",[this]{refreshTasks();});toggle(L"顶部栏显示资源占用（CPU / 内存）", "topbarResources",[this]{sampleResources(now(),true);paintShells();});toggle(L"记录剪贴板历史（顶部栏按钮 / Ctrl+Alt+V）", "clipboardHistoryEnabled",[this]{syncClipboardListener();paintShells();paint(panel);});toggle(L"窗口打开、收起与恢复的神奇效果", "dockGenie");toggle(L"显示顶部菜单栏", "topbarEnabled",[this]{for(auto*d:shellDisplays())ShowWindow(d->top.h,flag("topbarEnabled")?SW_SHOWNOACTIVATE:SW_HIDE);syncSystem();});toggle(L"多屏独立 Dock 与顶栏", "multiDisplayShell",[this]{reconcileDisplays();merge();syncSystem();});toggle(L"运行窗口只显示在所属屏幕", "dockLocalWindows",[this]{merge();});if(!flag("multiDisplayShell",true))toggle(L"Dock 跟随鼠标所在屏幕", "dockFollowCursor");toggle(L"隐藏系统桌面图标", "hideDesktopIcons",[this]{if(!safe)helper(flag("hideDesktopIcons")&&!remoteMode?L"hide":L"show");});toggle(L"退出时恢复桌面图标", "restoreIconsOnQuit");toggle(L"显示隐藏项目", "showHidden",[this]{scan();});
         y+=3;s.text(L"图标大小",box(28,y,100,30),12);for(int j=0;j<5;++j){int size=32+j*8;auto r=box(144+j*65.f,y,57,29);s.fill(r,iconSize()==size?accent(.20f):color(.8f,.9f,.98f,.5f),7);s.text(std::to_wstring(size),r,11,color(.2f,.37f,.52f),false,DWRITE_TEXT_ALIGNMENT_CENTER);optionHits.emplace_back(r,[this,size]{settings["dockIconSize"]=size;save();paintShells();paint(options);});}y+=39;s.text(L"浅水蓝主题",box(28,y,100,30),12);const char*colors[]={"#4aa3ff","#3e9eac","#6f99d2","#709cc6"};for(int i=0;i<4;++i){auto r=box(151+i*65.f,y+3,42,22);s.fill(r,color(.25f+i*.06f,.62f-i*.03f,.95f-i*.05f),8);auto c=std::string(colors[i]);optionHits.emplace_back(r,[this,c]{settings["dockAccent"]=c;save();paint(options);paint(screen().dock);paint(screen().top);});}y+=39;
         s.text(L"托盘方式",box(28,y,90,30),12);const char*modes[]={"host","native","custom"};const wchar_t*labels[]={L"独立宿主",L"系统托盘",L"兼容托盘"};for(int i=0;i<3;++i){auto r=box(144+i*125.f,y,115,29);s.fill(r,settings["trayPanel"].str()==modes[i]?accent(.20f):color(.8f,.9f,.98f,.5f),7);s.text(labels[i],r,11,color(.2f,.37f,.52f),false,DWRITE_TEXT_ALIGNMENT_CENTER);auto m=std::string(modes[i]);optionHits.emplace_back(r,[this,m]{settings["trayPanel"]=m;save();syncSystem();paint(options);});}
+        y+=39;s.text(L"快捷操作与配置",box(28,y,w-80,26),13,color(.17f,.32f,.45f),true);y+=32;
+        auto settingRow=[&](const std::wstring& title,const std::wstring& value,std::function<void()>fn){
+            auto r=box(22,y,w-44,32);s.fill(r,color(.8f,.9f,.98f,.32f),7);s.text(title,box(32,y,260,32),12,color(.2f,.37f,.52f));
+            s.text(value,box(w-330,y,294,32),11,accent(),true,DWRITE_TEXT_ALIGNMENT_TRAILING);
+            optionHits.emplace_back(r,std::move(fn));y+=37;
+        };
+        settingRow(L"主搜索热键（点击切换）",wide(settings["hotkey"].str("Control+Alt+Space")),[this]{cycleHotkeyPreset();});
+        settingRow(L"左上角动作（点击切换）",cornerActionLabel(settings["cornerLeftAction"].str("launcher")),[this]{cycleCornerAction(true);});
+        settingRow(L"右上角动作（点击切换）",cornerActionLabel(settings["cornerRightAction"].str("desktop")),[this]{cycleCornerAction(false);});
+        toggle(L"顶部栏显示「显示桌面」模块", "topbarShowDesktop",[this]{paintShells();});
+        toggle(L"顶部栏显示通知入口", "topbarShowNotices",[this]{paintShells();});
+        toggle(L"顶部栏显示 Wi-Fi / 蓝牙快捷图标", "topbarShowConnectivity",[this]{paintShells();});
+        toggle(L"不记录密码管理器复制的剪贴板（KeePass / 1Password / Bitwarden 等）", "clipboardSkipPasswordManagers",[this]{paint(options);});
+        y+=6;s.text(L"Profile / 诊断",box(28,y,w-80,24),12,color(.2f,.37f,.52f),true);y+=30;
+        {float bw=(w-44-16)/3;for(int i=0;i<3;++i){auto r=box(22+i*(bw+8),y,bw,31);s.fill(r,color(.8f,.9f,.98f,.55f),7);s.text(i==0?L"Profile / 主题包…":i==1?L"复制诊断信息":L"生成诊断报告",r,11,color(.2f,.37f,.52f),false,DWRITE_TEXT_ALIGNMENT_CENTER);auto fn=[this,i]{if(i==0)profilesMenu();else showDiagnostics();};optionHits.emplace_back(r,fn);}y+=39;}
         optionsMaxScroll=std::max(0,(int)(y+36-(h-71)));for(size_t i=1;i<optionHits.size();++i){optionHits[i].first.top-=optionsScroll;optionHits[i].first.bottom-=optionsScroll;if(optionHits[i].first.bottom<=68||optionHits[i].first.top>=h-71)optionHits[i].first={};}s.dc->SetTransform(D2D1::Matrix3x2F::Identity());s.dc->PopAxisAlignedClip();
         s.text(L"Ctrl + Alt + Space 呼出面板   ·   右键 Dock 可固定、排列和打开窗口",box(26,h-62,w-52,23),10,color(.42f,.56f,.66f));s.text(L"诊断日志",box(26,h-36,110,25),11,accent());optionHits.emplace_back(box(20,h-40,120,32),[this]{launch((root/L"logs"/L"native.log").wstring());});s.text(L"退出并恢复桌面",box(w-170,h-36,146,25),11,accent());optionHits.emplace_back(box(w-175,h-40,155,32),[this]{shutdown(true);});}
     fs::path backup(std::wstring label){auto id=std::to_wstring(timestamp())+L"-native";fs::path dir=root/L"backups"/id;fs::create_directories(dir);atomicWrite(dir/L"settings.json",settings.dump()+"\n");Json meta=Json::Object{};meta["id"]=utf8(id);meta["label"]=utf8(label);meta["kind"]="manual";meta["createdAt"]=timestamp();meta["native"]=true;meta["hasDesktopLayout"]=false;atomicWrite(dir/L"meta.json",meta.dump());Json manifest=Json::Array{};for(auto&e:catalog){Json x=Json::Object{};x["path"]=utf8(e.path);x["name"]=utf8(e.name);x["kind"]=e.folder?"folder":"file";manifest.items().push_back(x);}atomicWrite(dir/L"desktop-manifest.json",manifest.dump());return dir;}
     void backupsMenu(){std::vector<fs::path> dirs;std::error_code ec;for(auto&i:fs::directory_iterator(root/L"backups",ec))if(i.is_directory()&&fs::exists(i.path()/L"settings.json"))dirs.push_back(i.path());std::sort(dirs.rbegin(),dirs.rend());std::vector<std::pair<std::wstring,int>> rows={{L"立即创建设置快照",1},{L"打开备份目录",2},{L"",0}};for(int i=0;i<std::min(20,(int)dirs.size());++i)rows.emplace_back(L"恢复 · "+dirs[i].filename().wstring(),100+i);int id=popup(panel,rows);if(id==1){try{backup(L"原生版手动备份");message(L"设置快照已保存");}catch(const std::exception&e){message(wide(e.what()));}}if(id==2)launch((root/L"backups").wstring());if(id>=100&&id-100<(int)dirs.size()){if(MessageBoxW(panel.h,L"恢复此快照的设置、收藏、固定项和启动台布局？恢复前会自动备份当前设置。",L"恢复设置快照",MB_OKCANCEL|MB_ICONQUESTION)!=IDOK)return;try{auto next=Json::parse(readFile(dirs[id-100]/L"settings.json"));if(!next.object())throw std::runtime_error("Invalid snapshot");backup(L"回档前设置备份");cancelAppDrag(false);settings=std::move(next);refreshCustomIcons();reconcileDisplays();appLayout.read(static_cast<const Json&>(settings)["launchpadLayout"]);appFolder.clear();save();scan();autoLaunch();registerHotkey();syncSystem();ShowWindow(screen().top.h,flag("topbarEnabled")?SW_SHOWNOACTIVATE:SW_HIDE);paint(options);message(L"已恢复设置，桌面文件保持原位");}catch(const std::exception&e){message(wide(e.what()));}}}
-    void focus(HWND h){if(!IsWindow(h)||IsHungAppWindow(h)||!IsWindowVisible(h)&&!IsIconic(h))return;if(IsIconic(h))ShowWindowAsync(h,SW_RESTORE);SetWindowPos(h,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);SetForegroundWindow(h);}
+    void focus(HWND h){
+        if(!IsWindow(h)||IsHungAppWindow(h)||!IsWindowVisible(h)&&!IsIconic(h))return;
+        if(IsIconic(h))ShowWindowAsync(h,SW_RESTORE);
+        if(GetForegroundWindow()==h)return;
+        // WS_EX_NOACTIVATE Dock windows do not necessarily receive the Windows
+        // foreground lock on click. Attach to the current/target input threads for
+        // the SetForegroundWindow call, then detach immediately; this mirrors the
+        // proven C# helper FocusWindow fallback. Previously SetForegroundWindow could
+        // be ignored, leaving a restored page behind the current app until timeout.
+        HWND fg=GetForegroundWindow();DWORD fgThread=fg?GetWindowThreadProcessId(fg,nullptr):0,targetThread=GetWindowThreadProcessId(h,nullptr),cur=GetCurrentThreadId();
+        bool attachFg=fgThread&&fgThread!=cur&&AttachThreadInput(cur,fgThread,TRUE)!=FALSE;
+        bool attachTarget=targetThread&&targetThread!=cur&&targetThread!=fgThread&&AttachThreadInput(cur,targetThread,TRUE)!=FALSE;
+        SetWindowPos(h,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+        SetForegroundWindow(h);
+        if(attachTarget)AttachThreadInput(cur,targetThread,FALSE);
+        if(attachFg)AttachThreadInput(cur,fgThread,FALSE);
+        if(GetForegroundWindow()!=h){
+            // Still blocked (busy owner, UAC-adjacent app, ...): fall back to the
+            // C# helper's focus mode asynchronously on the existing worker.
+            uint64_t n=now();
+            if(focusFallbackHwnd!=h||n<focusFallbackAt||n-focusFallbackAt>400){
+                focusFallbackHwnd=h;focusFallbackAt=n;AllowSetForegroundWindow(bridge.pid);long long handle=(long long)(intptr_t)h;
+                worker.add([this,handle]{auto r=bridge.request(L"focus "+std::to_wstring(handle));if(r!="OK")log("focus fallback hwnd="+std::to_string(handle)+" result="+r);post([this]{refreshTasks();});},true);
+            }
+        }
+    }
     // Minimized-window frames are the source images for the restore genie. They
     // must not compete with the single foreground "warm" frame for space: a warm
     // frame is replaced on every foreground change, while minimized frames are
@@ -823,6 +973,8 @@ struct App {
         if(h)DestroyWindow(h);
     }
     static D2D1_RECT_F previewCloseButton(int index){return box((float)index*230+200,1,28,30);}
+    static D2D1_RECT_F previewMinButton(int index){return box((float)index*230+152,1,24,30);}
+    static D2D1_RECT_F previewMaxButton(int index){return box((float)index*230+176,1,24,30);}
     struct PreviewImage {
         ComPtr<ID2D1Bitmap1> bitmap;
         bool live=false,protectedContent=false;
@@ -854,18 +1006,20 @@ struct App {
         }
         DwmUnregisterThumbnail(thumb);return false;
     }
-    void showPreview(int index){
+    void showPreview(int index,int offset=0){
         if(index<0||index>=(int)screen().items.size())return;
         hidePreview();
         float scale=screen().dock.scale;
         size_t capacity=(size_t)std::clamp((int)((screen().monitor.rcMonitor.right-screen().monitor.rcMonitor.left-16)/(230*scale)),1,4);
         auto& item=screen().items[index];
-        for(auto& t:item.windows){
-            if(!previewTargetLive(t))continue;
-            ++previewTotal;
-            if(previewTasks.size()>=capacity)continue;
-            previewTasks.push_back(t);
-            previewTasks.back().minimized=IsIconic(t.h)!=FALSE;
+        std::vector<Task> live;for(auto&t:item.windows)if(previewTargetLive(t))live.push_back(t);
+        previewTotal=live.size();
+        if(previewTotal){
+            previewOffset=((offset%(int)previewTotal)+(int)previewTotal)%(int)previewTotal;
+            for(size_t k=0;k<live.size()&&previewTasks.size()<capacity;++k){
+                auto t=live[(k+(size_t)previewOffset)%live.size()];
+                previewTasks.push_back(t);previewTasks.back().minimized=IsIconic(t.h)!=FALSE;
+            }
         }
         if(previewTasks.empty())return;
         previewDisplay=screen().key;previewIndex=index;
@@ -902,7 +1056,9 @@ struct App {
         if(previewTotal>previewTasks.size())s.text(L"查看全部 "+std::to_wstring(previewTotal)+L" 个窗口  ›",box(12,190,s.width()-24,26),11,accent(),true,DWRITE_TEXT_ALIGNMENT_CENTER);
         for(size_t i=0;i<previewImages.size();++i){
             float x=(float)i*230;auto& t=previewTasks[i];auto& image=previewImages[i];
-            s.text(t.title,box(x+12,4,187,26),11,color(.19f,.35f,.48f));
+            s.text(t.title,box(x+12,4,137,26),11,color(.19f,.35f,.48f));
+            s.text(L"–",previewMinButton((int)i),15,color(.35f,.50f,.62f),false,DWRITE_TEXT_ALIGNMENT_CENTER);
+            s.text(IsZoomed(t.h)?L"▣":L"□",previewMaxButton((int)i),13,color(.35f,.50f,.62f),false,DWRITE_TEXT_ALIGNMENT_CENTER);
             s.text(L"×",previewCloseButton((int)i),17,color(.35f,.50f,.62f),false,DWRITE_TEXT_ALIGNMENT_CENTER);
             s.fill(box(x+10,35,210,132),color(.95f,.985f,1,.96f),8);
             if(image.bitmap){
@@ -922,6 +1078,7 @@ struct App {
     void click(Window&w,float x,float y,bool dbl=false){
         if(w.kind==7){notificationClick(x,y);return;}
         if(w.kind==14){notificationCenterClick(x,y);return;}
+        if(w.kind==15){shelfClick(x,y);return;}
         if(w.kind==10){trayClick(x,y,false,dbl);return;}if(w.kind==13){clipboardClick(x,y,dbl);return;}if(w.kind==8||w.kind==9||w.kind==11||w.kind==12){auto hits=panelHits[w.kind];for(auto&hit:hits)if(contains(hit.first,x,y)){hit.second();return;}return;}
         if(w.kind==0){auto r=dockRect();auto input=r;input.top-=35;if(!contains(input,x,y))return;if(contains(screen().dockStartHit,x,y)){if(!safe)helper(L"start-menu");return;}if(contains(screen().dockPanelHit,x,y)){showPanel();return;}if(contains(screen().dockLaunchpadHit,x,y)){showLaunchpad();return;}if(contains(screen().dockWeatherHit,x,y)){showWeather();return;}if(contains(screen().dockRecycleHit,x,y)){openRecycleBin();return;}if(contains(screen().dockDesktopHit,x,y)){showDesktop();return;}for(size_t i=0;i<screen().items.size();++i)if(contains(screen().items[i].hit,x,y)){openDock((int)i,(GetKeyState(VK_SHIFT)&0x8000)!=0);return;}if(contains(screen().dockTrayHit,x,y))trayMenu(true);return;}
         if(w.kind==6){
@@ -929,15 +1086,17 @@ struct App {
             int i=(int)(x/230);
             if(x<0||i>=(int)previewTasks.size())return;
             auto target=previewTasks[i];
-            bool closing=contains(previewCloseButton(i),x,y);
+            bool closing=contains(previewCloseButton(i),x,y),minimizing=contains(previewMinButton(i),x,y),maximizing=contains(previewMaxButton(i),x,y);
             hidePreview();
             if(!previewTargetLive(target)){refreshTasks();return;}
-            if(!closing){restore(target.h);return;}
+            if(!closing&&!minimizing&&!maximizing){restore(target.h);return;}
             if(!IsWindowEnabled(target.h)){
                 HWND popup=GetLastActivePopup(target.h);
                 if(popup!=target.h&&IsWindowVisible(popup))focus(popup);
                 return;
             }
+            if(minimizing){if(!IsIconic(target.h))ShowWindowAsync(target.h,SW_MINIMIZE);refreshTasks();return;}
+            if(maximizing){focus(target.h);ShowWindowAsync(target.h,IsZoomed(target.h)?SW_RESTORE:SW_MAXIMIZE);refreshTasks();return;}
             if(!PostMessageW(target.h,WM_SYSCOMMAND,SC_CLOSE,0))message(L"无法向此窗口发送关闭请求");
             return;
         }
@@ -947,6 +1106,7 @@ struct App {
             if(contains(ta.clipboard,x,y)){toggleClipboardPanel();return;}
             if(ta.desktop.right>ta.desktop.left&&contains(ta.desktop,x,y)){showDesktop();return;}
             if(ta.notices.right>ta.notices.left&&contains(ta.notices,x,y)){toggleNotificationCenter();return;}
+            if(ta.shelf.right>ta.shelf.left&&contains(ta.shelf,x,y)){toggleShelf();return;}
             if(ta.wifi.right>ta.wifi.left&&contains(ta.wifi,x,y)){controlPageFromBar("wifi");return;}
             if(ta.bluetooth.right>ta.bluetooth.left&&contains(ta.bluetooth,x,y)){controlPageFromBar("bluetooth");return;}
             if(x<ta.cornerLeft.right){runCornerAction(settings["cornerLeftAction"].str("launcher"));return;}
@@ -979,14 +1139,33 @@ struct App {
             int i=(int)(x/230);if(i<(int)previewTasks.size()){auto target=previewTasks[i];if(previewTargetLive(target))close(target.h);}
         }
     }
-    void context(Window&w,float x,float y){if(w.kind==13){clipboardContext(x,y);return;}if(w.kind==12){resourcePopover();return;}if(w.kind==9){wifiContext(x,y);return;}if(w.kind==10){trayClick(x,y,true);return;}if(w.kind==0){if(contains(screen().dockRecycleHit,x,y)){recycleMenu();return;}int idx=-1;for(size_t i=0;i<screen().items.size();++i)if(contains(screen().items[i].hit,x,y)){idx=(int)i;break;}dockMenu(idx);}else if(w.kind==2&&launchpad)applicationMenu(x,y);else if(w.kind==2||w.kind==4){click(w,x,y);entryMenu(w.kind==4);}else if(w.kind==1)topContext(x);}
-    void scroll(Window&w,int delta){if(w.kind==5){optionsScroll=std::clamp(optionsScroll+(delta<0?74:-74),0,optionsMaxScroll);paint(options);return;}if(w.kind==11){overviewPageStep(delta<0?1:-1);return;}
-        if(w.kind==14){notificationCenterScroll=std::clamp(notificationCenterScroll+(delta<0?1:-1),0,std::max(0,(int)notices.size()-NoticeCenterRows));paint(notificationCenterWindow);return;}if(w.kind==7){notificationScroll=std::clamp(notificationScroll+(delta<0?1:-1),0,std::max(0,(int)notices.size()-NoticePage));paint(notifications);}else if(w.kind==8){calendarStep(delta<0?1:-1);}else if(w.kind==9){controlScrollStep(delta<0?1:-1);}else if(w.kind==10){trayPageStep(delta<0?1:-1);}else if(w.kind==4){int pages=(int)((folderEntries.size()+stackPageSize-1)/stackPageSize);stackPage=std::clamp(stackPage+(delta<0?1:-1),0,std::max(0,pages-1));paint(stack);}else if(w.kind==2&&launchpad){appPageStep(delta<0?1:-1);}else if(w.kind==2){int cols=std::max(1,(int)((panel.surface->width()-228)/104));int rows=std::max(1,(int)((panel.surface->height()-134)/102));int maxRows=std::max(0,(int)((visible.size()+cols-1)/cols)-rows);panelScroll=std::clamp(panelScroll+(delta<0?2:-2),0,maxRows);paint(panel);}}
-    void key(Window&w,WPARAM k){if(w.kind==14){notificationCenterKey(k);return;}if(w.kind==13){clipboardKey(k);return;}if(w.kind==2&&!launchpad){if(k==VK_F1){smartPreviewOpen=!smartPreviewOpen;paint(panel);return;}if(k==VK_F12&&(GetKeyState(VK_CONTROL)&0x8000)){toggleGameMode();return;}if((k=='G'||k=='g')&&(GetKeyState(VK_MENU)&0x8000)){dialogJump();return;}}if(w.kind==11){overviewKey(k);return;}if(w.kind==9){controlKey(k);return;}if(w.kind==10&&(k==VK_PRIOR||k==VK_NEXT||k==VK_LEFT||k==VK_RIGHT)){trayPageStep(k==VK_PRIOR||k==VK_LEFT?-1:1);return;}if(w.kind==2&&launchpad){appKey(k);return;}if(k==VK_ESCAPE){if(w.kind==6){hidePreview();return;}if(w.kind==7)return;if(w.kind==2){hidePanel();return;}ShowWindow(w.h,SW_HIDE);return;}if(w.kind!=2&&w.kind!=4)return;if(w.kind==2&&launchpad){appKey(k);return;}bool folder=w.kind==4;auto&list=folder?folderEntries:visible;int&sel=folder?stackSelected:selected;if(k==VK_F5){if(folder)openStack(stackRoot,stackPath);else scan();return;}if(k==VK_RETURN&&sel>=0&&sel<(int)list.size()){openEntry(list[sel],folder);return;}if(k==VK_BACK&&folder&&pathKey(stackRoot)!=pathKey(stackPath)){openStack(stackRoot,fs::path(stackPath).parent_path().wstring());return;}if(k==VK_F2&&sel>=0&&sel<(int)list.size()){rename(list[sel]);return;}if(k==VK_LEFT||k==VK_RIGHT||k==VK_UP||k==VK_DOWN){int cols=std::max(1,(int)((w.surface->width()-(folder?40:228))/104));if(folder&&settings["stackView"].str()=="list")cols=1;int delta=k==VK_LEFT?-1:k==VK_RIGHT?1:k==VK_UP?-cols:cols;sel=std::clamp(sel+delta,0,std::max(0,(int)list.size()-1));if(folder)stackPage=sel/stackPageSize;else{int rows=std::max(1,(int)((w.surface->height()-134)/102));if(sel/cols<panelScroll)panelScroll=sel/cols;if(sel/cols>=panelScroll+rows)panelScroll=sel/cols-rows+1;}paint(w);}}
-    void tick(){if(quitting)return;uint64_t n=now();updateLaunching(n);if(recoveryPending&&n>=recoveryAt)finishDisplayRecovery();if(!systemSuspended&&recoveryInProgress&&!recoveryPending&&recoveryWaitingSince&&n-recoveryWaitingSince>6000){log("display recovery completion timed out; restoring windows");completeDisplayRecovery(recoverySerial);}if(systemSuspended||recoveryInProgress){if(!systemSuspended&&recoveryInProgress)shellSessionTick(n);pacing(false);return;}GetCursorPos(&cursor);chooseMonitor();trayContextTick();shellSessionTick(n);HWND foreground=GetForegroundWindow();if(foreground&&!appWindow(foreground)&&(safe||titleOf(foreground).rfind(L"Vault shell fixture",0)!=0)){if(foreground!=lastForeground){if(lastForeground)initialForeground=nullptr;lastForeground=foreground;foregroundAt=n;if(IsWindowVisible(foreground)&&!IsIconic(foreground))trackActive(foreground);acknowledgeBadge(exeOf(foreground));paint(screen().top);}}
+    void context(Window&w,float x,float y){if(w.kind==15){shelfContext(x,y);return;}if(w.kind==13){clipboardContext(x,y);return;}if(w.kind==12){resourcePopover();return;}if(w.kind==9){wifiContext(x,y);return;}if(w.kind==10){trayClick(x,y,true);return;}if(w.kind==0){if(contains(screen().dockRecycleHit,x,y)){recycleMenu();return;}int idx=-1;for(size_t i=0;i<screen().items.size();++i)if(contains(screen().items[i].hit,x,y)){idx=(int)i;break;}dockMenu(idx);}else if(w.kind==2&&launchpad)applicationMenu(x,y);else if(w.kind==2||w.kind==4){click(w,x,y);entryMenu(w.kind==4);}else if(w.kind==1)topContext(x);}
+    void scroll(Window&w,int delta){
+        if(w.kind==0||w.kind==6){
+            int idx=(preview.h&&IsWindowVisible(preview.h)&&previewDisplay==screen().key)?previewIndex:-1;
+            if(idx>=0&&idx<(int)screen().items.size()){
+                auto&item=screen().items[idx];int live=0;for(auto&t:item.windows)if(previewTargetLive(t))++live;
+                if(live>1){showPreview(idx,previewOffset+(delta<0?1:-1));return;}
+            }
+            if(w.kind==6)return;
+        }
+        if(w.kind==5){optionsScroll=std::clamp(optionsScroll+(delta<0?74:-74),0,optionsMaxScroll);paint(options);return;}if(w.kind==11){overviewPageStep(delta<0?1:-1);return;}
+        if(w.kind==14){notificationCenterScroll=std::clamp(notificationCenterScroll+(delta<0?1:-1),0,std::max(0,(int)notices.size()-NoticeCenterRows));paint(notificationCenterWindow);return;}if(w.kind==15){shelfWheel(delta);return;}if(w.kind==7){notificationScroll=std::clamp(notificationScroll+(delta<0?1:-1),0,std::max(0,liveNoticeCards()-NoticePage));paint(notifications);}else if(w.kind==8){calendarStep(delta<0?1:-1);}else if(w.kind==9){controlScrollStep(delta<0?1:-1);}else if(w.kind==10){trayPageStep(delta<0?1:-1);}else if(w.kind==4){int pages=(int)((folderEntries.size()+stackPageSize-1)/stackPageSize);stackPage=std::clamp(stackPage+(delta<0?1:-1),0,std::max(0,pages-1));paint(stack);}else if(w.kind==2&&launchpad){appPageStep(delta<0?1:-1);}else if(w.kind==2){int cols=std::max(1,(int)((panel.surface->width()-228)/104));int rows=std::max(1,(int)((panel.surface->height()-134)/102));int maxRows=std::max(0,(int)((visible.size()+cols-1)/cols)-rows);panelScroll=std::clamp(panelScroll+(delta<0?2:-2),0,maxRows);paint(panel);}}
+    void key(Window&w,WPARAM k){if(w.kind==15){shelfKey(k);return;}if(w.kind==14){notificationCenterKey(k);return;}if(w.kind==13){clipboardKey(k);return;}if(w.kind==2&&!launchpad){if(k==VK_F1){smartPreviewOpen=!smartPreviewOpen;paint(panel);return;}if(k==VK_F12&&(GetKeyState(VK_CONTROL)&0x8000)){toggleGameMode();return;}if((k=='G'||k=='g')&&(GetKeyState(VK_MENU)&0x8000)){dialogJump();return;}}if(w.kind==11){overviewKey(k);return;}if(w.kind==9){controlKey(k);return;}if(w.kind==10&&(k==VK_PRIOR||k==VK_NEXT||k==VK_LEFT||k==VK_RIGHT)){trayPageStep(k==VK_PRIOR||k==VK_LEFT?-1:1);return;}if(w.kind==2&&launchpad){appKey(k);return;}if(k==VK_ESCAPE){if(w.kind==6){hidePreview();return;}if(w.kind==7)return;if(w.kind==2){hidePanel();return;}ShowWindow(w.h,SW_HIDE);return;}if(w.kind!=2&&w.kind!=4)return;if(w.kind==2&&launchpad){appKey(k);return;}bool folder=w.kind==4;auto&list=folder?folderEntries:visible;int&sel=folder?stackSelected:selected;if(k==VK_F5){if(folder)openStack(stackRoot,stackPath);else scan();return;}if(k==VK_RETURN&&sel>=0&&sel<(int)list.size()){openEntry(list[sel],folder);return;}if(k==VK_BACK&&folder&&pathKey(stackRoot)!=pathKey(stackPath)){openStack(stackRoot,fs::path(stackPath).parent_path().wstring());return;}if(k==VK_F2&&sel>=0&&sel<(int)list.size()){rename(list[sel]);return;}if(k==VK_LEFT||k==VK_RIGHT||k==VK_UP||k==VK_DOWN){int cols=std::max(1,(int)((w.surface->width()-(folder?40:228))/104));if(folder&&settings["stackView"].str()=="list")cols=1;int delta=k==VK_LEFT?-1:k==VK_RIGHT?1:k==VK_UP?-cols:cols;sel=std::clamp(sel+delta,0,std::max(0,(int)list.size()-1));if(folder)stackPage=sel/stackPageSize;else{int rows=std::max(1,(int)((w.surface->height()-134)/102));if(sel/cols<panelScroll)panelScroll=sel/cols;if(sel/cols>=panelScroll+rows)panelScroll=sel/cols-rows+1;}paint(w);}}
+    void tick(){if(quitting)return;uint64_t n=now();float frameDtSeconds=std::clamp((float)(lastAnimationClockAt?std::min<uint64_t>(n>lastAnimationClockAt?n-lastAnimationClockAt:1,120):16),4.f,120.f)/1000.f;lastAnimationClockAt=n;updateLaunching(n);serviceTaskRefresh(n);serviceSmartLocalSearch(n);if(recoveryPending&&n>=recoveryAt)finishDisplayRecovery();if(!systemSuspended&&recoveryInProgress&&!recoveryPending&&recoveryWaitingSince&&n-recoveryWaitingSince>6000){log("display recovery completion timed out; restoring windows");completeDisplayRecovery(recoverySerial);}if(systemSuspended||recoveryInProgress){if(!systemSuspended&&recoveryInProgress)shellSessionTick(n);pacing(false);return;}GetCursorPos(&cursor);chooseMonitor();trayContextTick();shellSessionTick(n);HWND foreground=GetForegroundWindow();
+        // Only query GetWindowText when the foreground HWND actually changes. The
+        // previous ordering called titleOf() on every tick even for an unchanged app.
+        if(foreground&&!appWindow(foreground)&&foreground!=lastForeground){
+            if(safe||titleOf(foreground).rfind(L"Vault shell fixture",0)!=0){
+                if(lastForeground)initialForeground=nullptr;
+                lastForeground=foreground;foregroundAt=n;
+                if(IsWindowVisible(foreground)&&!IsIconic(foreground))trackActive(foreground);
+                acknowledgeBadge(exeOf(foreground));paint(screen().top);
+            }
+        }
         if(overview.h&&!menu&&n-overviewOpenedAt>250&&foreground&&!appWindow(foreground))hideOverview();
         refreshInputStatus(n,foreground);taskProgressTick(n);sampleCpu(n);sampleResources(n);
-        bool moved=cursor.x!=oldCursor.x||cursor.y!=oldCursor.y;oldCursor=cursor;updateGridHover();appDragTick(n);bool fast=appDragging||gridAnimating||animation.active;
+        bool moved=cursor.x!=oldCursor.x||cursor.y!=oldCursor.y;oldCursor=cursor;updateGridHover(frameDtSeconds);appDragTick(n);bool fast=appDragging||gridAnimating||animation.active||nativeTraySession()||taskProgressAnimating();
         for(auto*d:shellDisplays()){DisplayScope scope(*this,d);chooseMonitor();
         HWND localActive=screenActive();
         screen().fullscreen=isRealFullscreen(localActive,screen().monitor.rcMonitor);const bool appFullscreen=screen().fullscreen;if(remoteMode)screen().fullscreen=false;
@@ -999,9 +1178,17 @@ struct App {
         bool occluded=false;if(flag("dockSmartHide"))for(auto&t:tasks)if(!t.minimized&&t.rect.right>screen().monitor.rcMonitor.left&&t.rect.left<screen().monitor.rcMonitor.right&&t.rect.bottom>windowY(screen().dock)+(dr.top*screen().dock.scale)&&t.rect.top<screen().monitor.rcMonitor.bottom){occluded=true;break;}
         bool popoverOpen=popoverDock&&displayForHwnd(IsWindowVisible(controlWindow.h)?controlWindow.h:IsWindowVisible(trayWindow.h)?trayWindow.h:calendarWindow.h)==&screen()&&(IsWindowVisible(controlWindow.h)||IsWindowVisible(trayWindow.h)||IsWindowVisible(calendarWindow.h));auto rule=activeDockRule(localActive);bool hide=rule=="auto"||(rule!="show"&&(flag("dockAutoHide")||flag("dockSmartHide")&&occluded||screen().fullscreen));bool suppress=rule=="fullscreen"&&appFullscreen&&!screenMenu;if(suppress){if(previewDisplay==screen().key)hidePreview();ShowWindow(screen().dock.h,SW_HIDE);}
         screen().revealTarget=!suppress&&!shellDockSuppressed&&(n<screen().tapRevealUntil||shellFileOver&&pointerOnScreen||screenMenu||popoverOpen||over||previewOver||bottom&&n-screen().edgeAt>90||edgeRecent||n-screen().lastDockOver<500||!hide)?1.f:0.f;if(!suppress&&!shellDockSuppressed&&!IsWindowVisible(screen().dock.h))ShowWindow(screen().dock.h,SW_SHOWNOACTIVATE);if(!suppress&&!shellDockSuppressed&&screen().revealTarget>0&&!menu&&!popoverOpen&&!previewOver)repairDockOrder(screen(),n);
-        float previous=screen().reveal;screen().reveal+=(screen().revealTarget-screen().reveal)*.44f;if(std::abs(screen().reveal-screen().revealTarget)<.01f)screen().reveal=screen().revealTarget;float hm=screen().hoverMix;screen().hoverMix+=(over?1.f-screen().hoverMix:-screen().hoverMix)*.45f;if(std::abs(screen().hoverMix)<.01f)screen().hoverMix=0;int previousHover=screen().hover;bool previousRecycleHovered=screen().recycleHovered;screen().hover=-1;screen().recycleHovered=over&&contains(screen().dockRecycleHit,mx,my);if(over)for(size_t i=0;i<screen().items.size();++i)if(contains(screen().items[i].hit,mx,my)){screen().hover=(int)i;break;}if(screen().hover!=previousHover)screen().hoverAt=n;if(!shellFileOver&&!overview.h&&!menu&&!IsWindowVisible(controlWindow.h)&&!IsWindowVisible(trayWindow.h)&&!IsWindowVisible(calendarWindow.h)&&!animation.active&&screen().hover>=0&&n-screen().hoverAt>=(uint64_t)std::clamp((int)settings["previewDelayMs"].num(150),50,600)&&!screen().items[screen().hover].windows.empty()&&(previewIndex!=screen().hover||previewDisplay!=screen().key))showPreview(screen().hover);if(previewDisplay==screen().key){if(!over&&!previewOver){if(!previewLeaveAt)previewLeaveAt=n;if(n-previewLeaveAt>250)hidePreview();}else previewLeaveAt=0;}bool pressChanged=!screen().pressedPath.empty();
+        // Idle reveal/hover run on the 80 ms timer (0.44 / 0.45 per 80 ms tick in the original
+        // formulation), so their time constants are ~138 / 134 ms. Using dt keeps the
+        // same wall-clock pace regardless of 16/80 ms timer intervals or system load.
+        float revealBlend=1.f-std::exp(-frameDtSeconds/0.138f),hoverBlend=1.f-std::exp(-frameDtSeconds/0.134f);float previous=screen().reveal;screen().reveal+=(screen().revealTarget-screen().reveal)*revealBlend;if(std::abs(screen().reveal-screen().revealTarget)<.01f)screen().reveal=screen().revealTarget;float hm=screen().hoverMix;screen().hoverMix+=(over?1.f-screen().hoverMix:-screen().hoverMix)*hoverBlend;if(std::abs(screen().hoverMix)<.01f)screen().hoverMix=0;int previousHover=screen().hover;bool previousRecycleHovered=screen().recycleHovered;screen().hover=-1;screen().recycleHovered=over&&contains(screen().dockRecycleHit,mx,my);if(over)for(size_t i=0;i<screen().items.size();++i)if(contains(screen().items[i].hit,mx,my)){screen().hover=(int)i;break;}if(screen().hover!=previousHover)screen().hoverAt=n;if(!shellFileOver&&!overview.h&&!menu&&!IsWindowVisible(controlWindow.h)&&!IsWindowVisible(trayWindow.h)&&!IsWindowVisible(calendarWindow.h)&&!animation.active&&screen().hover>=0&&n-screen().hoverAt>=(uint64_t)std::clamp((int)settings["previewDelayMs"].num(150),50,600)&&!screen().items[screen().hover].windows.empty()&&(previewIndex!=screen().hover||previewDisplay!=screen().key))showPreview(screen().hover);if(previewDisplay==screen().key){if(!over&&!previewOver){if(!previewLeaveAt)previewLeaveAt=n;if(n-previewLeaveAt>250)hidePreview();}else previewLeaveAt=0;}bool pressChanged=!screen().pressedPath.empty();
         if(pressChanged&&(!motion()||n-screen().pressStarted>=dockPressDuration))screen().pressedPath.clear();
-        fast=fast||over||previous!=screen().reveal||screen().reveal>0.01f||screen().revealTarget>0.01f||!screen().pressedPath.empty();
+        // High-rate pacing is only needed while something is actually moving:
+        // hover reveal/hoverMix convergence, pointer over the Dock/preview, or a
+        // held icon. A settled, visible Dock now falls back to the 80 ms idle timer
+        // instead of requesting timeBeginPeriod(1) forever.
+        bool dockAnimating=std::abs(screen().reveal-screen().revealTarget)>.001f||std::abs(screen().hoverMix-(over?1.f:0.f))>.002f;
+        fast=fast||over||previewOver||dockAnimating||!screen().pressedPath.empty();
         if(pressChanged||previous!=screen().reveal||std::abs(hm-screen().hoverMix)>.005f||over&&moved||screen().hover!=previousHover||screen().recycleHovered!=previousRecycleHovered)paint(screen().dock);
         }pacing(fast);
         // Prewarm the foreground window's frame (the source image for minimize).
@@ -1063,15 +1250,16 @@ struct App {
             if(e==EVENT_OBJECT_DESTROY||e==EVENT_OBJECT_HIDE||e==EVENT_SYSTEM_MINIMIZESTART||e==EVENT_SYSTEM_MINIMIZEEND)
                 hidePreview();
         }
-        if(!IsWindow(h)||appWindow(h)||quitting||!safe&&titleOf(h).rfind(L"Vault shell fixture",0)==0)return;if(e==EVENT_SYSTEM_FOREGROUND){lastForeground=h;foregroundAt=now();trackActive(h);acknowledgeBadge(exeOf(h));paint(screen().top);refreshTasks();}if(e==EVENT_SYSTEM_MINIMIZESTART){if(!animation.active)minimize(h,true);refreshTasks();}if(e==EVENT_SYSTEM_MINIMIZEEND)refreshTasks();if(e==EVENT_OBJECT_DESTROY||e==EVENT_OBJECT_HIDE)refreshTasks();}
-    void dump(){DisplayScope dumpScope(*this,&primary);Json j=Json::Object{};j["version"]=DESKTOP_VAULT_VERSION;j["runtime"]="native-win32-directcomposition";j["pid"]=(int)GetCurrentProcessId();j["helperPid"]=(int)bridge.pid;j["safe"]=safe;j["initialized"]=initialized;j["pins"]=(int)settings["dockPins"].items().size();j["items"]=(int)screen().items.size();j["catalog"]=(int)catalog.size();j["filtered"]=(int)visible.size();j["query"]=utf8(query);j["search"]=(long long)(intptr_t)search;if(search){RECT er;GetWindowRect(search,&er);j["searchX"]=(int)er.left;j["searchY"]=(int)er.top;}j["dockVisible"]=IsWindowVisible(screen().dock.h)&&screen().reveal>.5;j["nativeTrayPhase"]=nativeTrayPhase==NativeTrayPhase::Opening?"opening":nativeTrayPhase==NativeTrayPhase::Open?"open":nativeTrayPhase==NativeTrayPhase::Closing?"closing":"idle";j["shellDockSuppressed"]=shellDockSuppressed;j["taskbarRepairPending"]=taskbarRepairPending;j["taskbarRepairDegraded"]=taskbarRepairDegraded;j["taskbarRepairFailures"]=taskbarRepairFailures;j["taskbarOnscreen"]=refreshTaskbarPresence(now(),true);j["taskbarRepairAfter"]=(long long)(taskbarRepairAfter>now()?taskbarRepairAfter-now():0);j["dockYieldMs"]=(long long)taskbarYieldRemaining(now());j["captureBackoff"]=(long long)(captureBackoffUntil>now()?captureBackoffUntil-now():0);j["captureBackoffFailures"]=captureBackoffFailures;j["fullscreen"]=screen().fullscreen;j["animations"]=(long long)animationCount;j["animationFramesLast"]=animationFramesLast;j["animationDurationMs"]=animation.restore?430:480;j["notificationCount"]=(int)notices.size();j["notificationsEnabled"]=flag("notificationsEnabled");j["notificationLatestSource"]=notices.empty()?"":utf8(notices.back().source);j["notificationMonitor"]=notificationMonitor;j["notificationReceived"]=(long long)notificationReceived;j["notificationErrors"]=(long long)notificationErrors;j["toastAccess"]=toastAccess;j["toastWatcher"]=toastWatcherActive;j["toastReadErrors"]=(long long)toastReadErrors;j["toastError"]=toastError;j["toastSeen"]=(long long)toastSeen.size();j["notificationWindow"]=(long long)(intptr_t)notifications.h;j["inputIndicator"]=utf8(inputStatus.label);j["inputModeKnown"]=inputStatus.modeKnown;j["inputLayout"]=(long long)(intptr_t)inputStatus.layout;j["inputOwner"]=(long long)(intptr_t)inputStatus.owner;j["dockGlass"]=screen().dock.glassBackend;j["panelGlass"]=panel.glassBackend;j["notificationGlass"]=notifications.glassBackend;j["animationTarget"]=(long long)(intptr_t)animation.target;j["animationDirection"]=animation.direction==GenieDirection::Left?"left":animation.direction==GenieDirection::Right?"right":"down";j["captureDeviceResident"]=captureDeviceHeld;j["snapshotBytes"]=(long long)snapshotBytes();j["snapshotBudget"]=(long long)snapshotBudget;j["snapshotRecaptures"]=(long long)snapshotRecaptures;j["warmCaptures"]=(long long)warmCaptures;j["warmCaptureFailures"]=(long long)warmCaptureFailures;j["snapshotEvictions"]=(long long)snapshotEvictions;Json snapshotList=Json::Array{};for(auto&s:snapshots){Json x=Json::Object{};x["hwnd"]=(long long)(intptr_t)s.hwnd;x["bytes"]=(long long)s.pixels.capacity();x["at"]=(long long)s.at;snapshotList.items().push_back(x);}j["snapshotList"]=snapshotList;j["warmSnapshotBytes"]=(long long)warmShot.pixels.size();j["iconCacheCount"]=(int)icons.size();j["iconRequests"]=(long long)iconRequests;j["iconEvictions"]=(long long)iconEvictions;j["iconPendingCount"]=(int)iconPending.size();j["animationActive"]=animation.active;j["captureBackend"]="windows-graphics-capture-hwnd";j["animationRenderer"]="continuous-gpu-coverage";j["windowCaptures"]=(long long)windowCaptures;j["snapshotCount"]=(int)snapshots.size();j["topbar"]=(long long)(intptr_t)screen().top.h;j["dock"]=(long long)(intptr_t)screen().dock.h;j["panel"]=(long long)(intptr_t)panel.h;j["options"]=(long long)(intptr_t)options.h;j["stack"]=(long long)(intptr_t)stack.h;j["preview"]=(long long)(intptr_t)preview.h;j["calendar"]=(long long)(intptr_t)calendarWindow.h;j["controls"]=(long long)(intptr_t)controlWindow.h;j["trayPanel"]=(long long)(intptr_t)trayWindow.h;j["trayIcons"]=(int)trayBitmaps.size();j["trayPage"]=trayPage;j["trayPages"]=std::max(1,((int)trayItems["items"].items().size()+14)/15);j["taskProgressWindows"]=(int)taskProgress.size();j["taskProgressVersion"]=taskProgressVersion;j["dockTaskProgress"]=flag("dockTaskProgress",true);j["trayDirectIcons"]=trayDirectIcons;j["topWeatherText"]=utf8(topWeatherText());j["cpuSamples"]=cpuCount;j["cpuPercent"]=cpuCount?cpuSamples[cpuCount-1]:-1;j["resourcesWindow"]=(long long)(intptr_t)resourcesWindow.h;j["resourceCpu"]=resourceState.cpuPercent;j["resourceMem"]=resourceState.memPercent;j["resourceDisk"]=resourceState.diskPercent;j["resourceRx"]=resourceState.rxPerSec;j["resourceTx"]=resourceState.txPerSec;j["resourceNetValid"]=resourceState.netValid;j["topbarResources"]=flag("topbarResources");dumpSmart(j);dumpWorldClocks(j);j["cornerLeftAction"]=settings["cornerLeftAction"].str("launcher");j["cornerRightAction"]=settings["cornerRightAction"].str("desktop");j["notificationCenterWindow"]=(long long)(intptr_t)notificationCenterWindow.h;j["notificationCenterOpen"]=notificationCenterWindow.h&&IsWindowVisible(notificationCenterWindow.h);j["notificationCenterCount"]=(int)notices.size();j["notificationCenterScroll"]=notificationCenterScroll;{auto ta=topbarAreas(screen().top.surface?screen().top.surface->width():1000.f);j["clipboardWindow"]=(long long)(intptr_t)clipboardWindow.h;j["clipboardOpen"]=clipboardWindow.h&&IsWindowVisible(clipboardWindow.h);j["clipboardCount"]=(int)clipItems.size();j["clipboardPinned"]=(int)std::count_if(clipItems.begin(),clipItems.end(),[](const cliphist::Entry&e){return e.pinned;});j["clipboardBytes"]=(long long)cliphist::totalBytes(clipItems);j["clipboardPage"]=clipPage;j["clipboardQuery"]=utf8(clipQuery);j["clipboardReceived"]=(long long)clipboardReceived;j["clipboardEvicted"]=(long long)clipboardEvicted;j["clipboardEnabled"]=flag("clipboardHistoryEnabled");j["clipboardHotkey"]=settings["clipboardHotkey"].str();j["clipboardListener"]=clipboardListener;j["clipboardHotkeyRegistered"]=clipboardHotkeyRegistered;j["clipboardEdit"]=(long long)(intptr_t)clipEdit;j["clipboardError"]=utf8(clipError);{auto ta=topbarAreas(screen().top.surface?screen().top.surface->width():1000.f);j["clipboardHitX"]=(int)((ta.clipboard.left+ta.clipboard.right)/2);j["clipboardHitY"]=15;}
+        if(!IsWindow(h)||appWindow(h)||quitting||!safe&&titleOf(h).rfind(L"Vault shell fixture",0)==0)return;if(e==EVENT_SYSTEM_FOREGROUND){lastForeground=h;foregroundAt=now();trackActive(h);acknowledgeBadge(exeOf(h));paint(screen().top);refreshTasks();}if(e==EVENT_SYSTEM_MINIMIZESTART){if(!animation.active)minimize(h,true);refreshTasks();}if(e==EVENT_SYSTEM_MINIMIZEEND)refreshTasks();if(e==EVENT_OBJECT_DESTROY||e==EVENT_OBJECT_HIDE||e==EVENT_OBJECT_SHOW)refreshTasks();}
+    void dump(){DisplayScope dumpScope(*this,&primary);Json j=Json::Object{};j["version"]=DESKTOP_VAULT_VERSION;j["runtime"]="native-win32-directcomposition";j["pid"]=(int)GetCurrentProcessId();j["helperPid"]=(int)bridge.pid;j["safe"]=safe;j["initialized"]=initialized;j["pins"]=(int)settings["dockPins"].items().size();j["items"]=(int)screen().items.size();j["catalog"]=(int)catalog.size();j["filtered"]=(int)visible.size();j["query"]=utf8(query);j["search"]=(long long)(intptr_t)search;if(search){RECT er;GetWindowRect(search,&er);j["searchX"]=(int)er.left;j["searchY"]=(int)er.top;}j["dockVisible"]=IsWindowVisible(screen().dock.h)&&screen().reveal>.5;j["nativeTrayPhase"]=nativeTrayPhase==NativeTrayPhase::Opening?"opening":nativeTrayPhase==NativeTrayPhase::Open?"open":nativeTrayPhase==NativeTrayPhase::Closing?"closing":"idle";j["shellDockSuppressed"]=shellDockSuppressed;j["taskbarRepairPending"]=taskbarRepairPending;j["taskbarRepairDegraded"]=taskbarRepairDegraded;j["taskbarRepairFailures"]=taskbarRepairFailures;j["taskbarOnscreen"]=refreshTaskbarPresence(now(),true);j["taskbarArmed"]=taskbarPresenceArmed;j["taskbarRepairAfter"]=(long long)(taskbarRepairAfter>now()?taskbarRepairAfter-now():0);j["dockYieldMs"]=(long long)taskbarYieldRemaining(now());j["captureBackoff"]=(long long)(captureBackoffUntil>now()?captureBackoffUntil-now():0);j["captureBackoffFailures"]=captureBackoffFailures;j["fullscreen"]=screen().fullscreen;j["animations"]=(long long)animationCount;j["animationFramesLast"]=animationFramesLast;j["animationDurationMs"]=animation.restore?430:480;j["notificationCount"]=(int)notices.size();j["notificationCards"]=liveNoticeCards();j["notificationDismissed"]=(int)notices.size()-liveNoticeCards();j["notificationUnread"]=hasUnreadNotices();j["notificationUnreadCount"]=pendingNoticeCount();j["notificationsEnabled"]=flag("notificationsEnabled");j["notificationLatestSource"]=notices.empty()?"":utf8(notices.back().source);j["notificationMonitor"]=notificationMonitor;j["notificationReceived"]=(long long)notificationReceived;j["notificationErrors"]=(long long)notificationErrors;j["toastAccess"]=toastAccess;j["toastWatcher"]=toastWatcherActive;j["toastReadErrors"]=(long long)toastReadErrors;j["toastError"]=toastError;j["toastSeen"]=(long long)toastSeen.size();j["notificationWindow"]=(long long)(intptr_t)notifications.h;j["inputIndicator"]=utf8(inputStatus.label);j["inputModeKnown"]=inputStatus.modeKnown;j["inputLayout"]=(long long)(intptr_t)inputStatus.layout;j["inputOwner"]=(long long)(intptr_t)inputStatus.owner;j["dockGlass"]=screen().dock.glassBackend;j["panelGlass"]=panel.glassBackend;j["notificationGlass"]=notifications.glassBackend;j["animationTarget"]=(long long)(intptr_t)animation.target;j["animationDirection"]=animation.direction==GenieDirection::Left?"left":animation.direction==GenieDirection::Right?"right":"down";j["captureDeviceResident"]=captureDeviceHeld;j["snapshotBytes"]=(long long)snapshotBytes();j["snapshotBudget"]=(long long)snapshotBudget;j["snapshotRecaptures"]=(long long)snapshotRecaptures;j["warmCaptures"]=(long long)warmCaptures;j["warmCaptureFailures"]=(long long)warmCaptureFailures;j["snapshotEvictions"]=(long long)snapshotEvictions;Json snapshotList=Json::Array{};for(auto&s:snapshots){Json x=Json::Object{};x["hwnd"]=(long long)(intptr_t)s.hwnd;x["bytes"]=(long long)s.pixels.capacity();x["at"]=(long long)s.at;snapshotList.items().push_back(x);}j["snapshotList"]=snapshotList;j["warmSnapshotBytes"]=(long long)warmShot.pixels.size();j["iconCacheCount"]=(int)icons.size();j["iconRequests"]=(long long)iconRequests;j["iconEvictions"]=(long long)iconEvictions;j["iconPendingCount"]=(int)iconPending.size();j["animationActive"]=animation.active;j["captureBackend"]="windows-graphics-capture-hwnd";j["animationRenderer"]="continuous-gpu-coverage";j["windowCaptures"]=(long long)windowCaptures;j["snapshotCount"]=(int)snapshots.size();j["topbar"]=(long long)(intptr_t)screen().top.h;j["dock"]=(long long)(intptr_t)screen().dock.h;j["panel"]=(long long)(intptr_t)panel.h;j["options"]=(long long)(intptr_t)options.h;j["stack"]=(long long)(intptr_t)stack.h;j["preview"]=(long long)(intptr_t)preview.h;j["calendar"]=(long long)(intptr_t)calendarWindow.h;j["controls"]=(long long)(intptr_t)controlWindow.h;j["trayPanel"]=(long long)(intptr_t)trayWindow.h;j["trayIcons"]=(int)trayBitmaps.size();j["trayPage"]=trayPage;j["trayPages"]=std::max(1,((int)trayItems["items"].items().size()+14)/15);j["taskProgressWindows"]=(int)taskProgress.size();j["taskProgressVersion"]=taskProgressVersion;j["dockTaskProgress"]=flag("dockTaskProgress",true);j["trayDirectIcons"]=trayDirectIcons;j["topWeatherText"]=utf8(topWeatherText());j["cpuSamples"]=cpuCount;j["cpuPercent"]=cpuCount?cpuSamples[cpuCount-1]:-1;j["resourcesWindow"]=(long long)(intptr_t)resourcesWindow.h;j["resourceCpu"]=resourceState.cpuPercent;j["resourceMem"]=resourceState.memPercent;j["resourceDisk"]=resourceState.diskPercent;j["resourceRx"]=resourceState.rxPerSec;j["resourceTx"]=resourceState.txPerSec;j["resourceNetValid"]=resourceState.netValid;j["topbarResources"]=flag("topbarResources");dumpSmart(j);dumpWorldClocks(j);dumpShelf(j);dumpLocalExtensions(j);j["cornerLeftAction"]=settings["cornerLeftAction"].str("launcher");j["cornerRightAction"]=settings["cornerRightAction"].str("desktop");j["notificationCenterWindow"]=(long long)(intptr_t)notificationCenterWindow.h;j["notificationCenterOpen"]=notificationCenterWindow.h&&IsWindowVisible(notificationCenterWindow.h);j["notificationCenterCount"]=(int)notices.size();j["fastPacing"]=fastPacing;j["taskProgressAnimating"]=taskProgressAnimating();j["taskEnumCalls"]=(long long)g_taskEnumCalls.load();j["taskEnumPidChecks"]=(long long)g_taskEnumPidChecks.load();j["taskEnumPidCacheHits"]=(long long)g_taskEnumPidCacheHits.load();j["taskCacheSize"]=(int)g_taskPidCache.size();j["notificationCenterScroll"]=notificationCenterScroll;{auto ta=topbarAreas(screen().top.surface?screen().top.surface->width():1000.f);j["clipboardWindow"]=(long long)(intptr_t)clipboardWindow.h;j["clipboardOpen"]=clipboardWindow.h&&IsWindowVisible(clipboardWindow.h);j["clipboardCount"]=(int)clipItems.size();j["clipboardPinned"]=(int)std::count_if(clipItems.begin(),clipItems.end(),[](const cliphist::Entry&e){return e.pinned;});j["clipboardBytes"]=(long long)cliphist::totalBytes(clipItems);j["clipboardPage"]=clipPage;j["clipboardQuery"]=utf8(clipQuery);j["clipboardReceived"]=(long long)clipboardReceived;j["clipboardEvicted"]=(long long)clipboardEvicted;j["clipboardEnabled"]=flag("clipboardHistoryEnabled");j["clipboardHotkey"]=settings["clipboardHotkey"].str();j["clipboardListener"]=clipboardListener;j["clipboardHotkeyRegistered"]=clipboardHotkeyRegistered;j["clipboardEdit"]=(long long)(intptr_t)clipEdit;j["clipboardError"]=utf8(clipError);{auto ta=topbarAreas(screen().top.surface?screen().top.surface->width():1000.f);j["clipboardHitX"]=(int)((ta.clipboard.left+ta.clipboard.right)/2);j["clipboardHitY"]=15;j["noticeHitX"]=(int)((ta.notices.left+ta.notices.right)/2);j["noticeHitY"]=15;}
         j["resourceHitX"]=(int)((ta.resources.left+ta.resources.right)/2);j["resourceHitY"]=15;j["resourceAreaLeft"]=(int)ta.resources.left;j["resourceAreaRight"]=(int)ta.resources.right;}j["trayContext"]=trayContext;j["trayClicks"]=(long long)trayClickCount;j["trayLastButton"]=trayLastButton;j["wifi"]=wifi;j["quick"]=quick;j["quickBusy"]=quickBusy;dumpControls(j);j["animationWindow"]=(long long)(intptr_t)flight.h;j["animationOutline"]=false;j["capturePending"]=captureBusy;j["calendarYear"]=calendarYear;j["calendarMonth"]=calendarMonth;j["gridZoomCount"]=(int)gridZoom.size();float maxZoom=0;for(auto&z:gridZoom)maxZoom=std::max(maxZoom,z.second);j["gridHoverMix"]=maxZoom;if(!gridHits[2].empty()){auto r=gridHits[2].front().rect;j["gridFirstX"]=(int)((r.left+r.right)/2*panel.scale);j["gridFirstY"]=(int)((r.top+r.bottom)/2*panel.scale);}j["thumbnails"]=(int)thumbnails.size();size_t bytes=0;for(auto&s:snapshots)bytes+=s.pixels.size();j["snapshotBytes"]=(long long)bytes;PROCESS_MEMORY_COUNTERS_EX pm={sizeof(pm)};GetProcessMemoryInfo(GetCurrentProcess(),(PROCESS_MEMORY_COUNTERS*)&pm,sizeof(pm));j["workingSetBytes"]=(long long)pm.WorkingSetSize;j["privateBytes"]=(long long)pm.PrivateUsage;dumpDisplay(j);dumpDisplays(j);dumpCustomIcons(j);Json a=Json::Array{};for(auto&i:screen().items){Json x=Json::Object{};x["path"]=utf8(i.path);x["name"]=utf8(i.name);x["windows"]=(int)i.windows.size();x["pinned"]=i.pinned;auto badge=dockBadge(i);x["badge"]=badge.visible;x["unreadCount"]=badge.count;writeDockProgress(x,i);x["hitX"]=(int)((i.hit.left+i.hit.right)/2*screen().dock.scale);x["hitY"]=(int)((i.hit.top+i.hit.bottom)/2*screen().dock.scale);a.items().push_back(x);}j["recycleQueryOk"]=recycleQueryOk;j["recycleItems"]=(long long)recycleItems;j["recycleFull"]=recycleFull;j["recycleBusy"]=recycleBusy;j["recycleHovered"]=screen().recycleHovered;j["recycleHitX"]=(int)((screen().dockRecycleHit.left+screen().dockRecycleHit.right)/2*screen().dock.scale);j["recycleHitY"]=(int)((screen().dockRecycleHit.top+screen().dockRecycleHit.bottom)/2*screen().dock.scale);j["launchpad"]=launchpad;j["appsLoaded"]=appsLoaded;j["appsBusy"]=appsBusy;j["appCount"]=(int)applications.size();j["appFiltered"]=(int)appVisible.size();j["appSection"]=utf8(appSection);j["appPage"]=appPage;j["appPages"]=appPages();j["appPageSize"]=appPageSize;j["appCols"]=appCols;j["appSelected"]=appSelected;j["appScanMs"]=appScanMs;j["appFirstX"]=(int)((appFirstHit.left+appFirstHit.right)/2*panel.scale);j["appFirstY"]=(int)((appFirstHit.top+appFirstHit.bottom)/2*panel.scale);j["appDockHitX"]=(int)((screen().dockLaunchpadHit.left+screen().dockLaunchpadHit.right)/2*screen().dock.scale);j["appDockHitY"]=(int)((screen().dockLaunchpadHit.top+screen().dockLaunchpadHit.bottom)/2*screen().dock.scale);int shellApps=0;for(auto&app:applications)if(lower(app.entry.path).rfind(L"shell:",0)==0)++shellApps;j["appShellCount"]=shellApps;dumpLaunchpad(j);j["dockItems"]=a;dumpOverview(j);try{atomicWrite(data/L"tmp"/(safe?L"native-safe-state.json":L"native-state.json"),j.dump()+"\n");}catch(...){} }
-    void shutdown(bool visibleTaskbar=false){if(quitting.exchange(true))return;updateLaunching(now(),true);hideOverview();if(awakeUntil){if(!safe)SetThreadExecutionState(ES_CONTINUOUS);awakeUntil=0;}for(auto*w:{&controlWorker,&controlWriteWorker,&weatherWorker})if(*w){std::lock_guard<std::mutex> lock((*w)->m);(*w)->q.clear();}if(fastPacing){timeEndPeriod(1);fastPacing=false;}if(sessionRegistered)WTSUnRegisterSessionNotification(primary.dock.h);KillTimer(primary.dock.h,1);KillTimer(primary.dock.h,2);if(foregroundHook)UnhookWinEvent(foregroundHook);if(minimizeHook)UnhookWinEvent(minimizeHook);if(createHook)UnhookWinEvent(createHook);if(taskbarShowHook)UnhookWinEvent(taskbarShowHook);stopSystemToastWatcher();toastWatcherActive=false;if(animation.active)finishAnimation();hidePreview();if(notifications.h){notifications.surface.reset();DestroyWindow(notifications.h);notifications.h=nullptr;}if(notificationCenterWindow.h){notificationCenterWindow.surface.reset();DestroyWindow(notificationCenterWindow.h);notificationCenterWindow.h=nullptr;}if(clipboardListener&&primary.dock.h){RemoveClipboardFormatListener(primary.dock.h);clipboardListener=false;}if(clipboardWindow.h){clipboardWindow.surface.reset();DestroyWindow(clipboardWindow.h);clipboardWindow.h=nullptr;}clipEdit=nullptr;clipThumbs.clear();if(resourcesWindow.h){resourcesWindow.surface.reset();DestroyWindow(resourcesWindow.h);resourcesWindow.h=nullptr;}if(calendarWindow.h){calendarWindow.surface.reset();DestroyWindow(calendarWindow.h);calendarWindow.h=nullptr;}for(Window*w:{&controlWindow,&trayWindow})if(w->h){w->surface.reset();DestroyWindow(w->h);w->h=nullptr;}trayBitmaps.clear();UnregisterHotKey(primary.dock.h,1);UnregisterHotKey(primary.dock.h,2);if(tray.cbSize)Shell_NotifyIconW(NIM_DELETE,&tray);bool restoreIcons=flag("restoreIconsOnQuit",true);{std::lock_guard<std::mutex>lock(worker.m);worker.q.clear();}worker.add([this,restoreIcons,visibleTaskbar]{bool restored=safe;if(!safe){bridge.request(L"notification-monitor stop");if(nativeTraySession()||fs::exists(data/L"tmp"/L"native-tray-state.txt"))bridge.request(L"native-tray close");bridge.request(L"tray-host stop");bridge.request(L"topbar-release");auto command=visibleTaskbar?L"taskbar-restore-visible":L"taskbar-show";auto result=bridge.request(command);restored=result=="SHOWN";if(!restored){Child recovery;if(recovery.start(helperPath(),L"serve",true))restored=recovery.request(command)=="SHOWN";}log(restored?"Explorer taskbar restored":"Explorer taskbar restoration failed");if(restoreIcons)bridge.request(L"show");}bridge.stop();PostMessageW(primary.dock.h,WM_APP+5,restored,0);});for(auto&d:displays)destroyDisplay(*d);log("shutdown requested");}
+    void shutdown(bool visibleTaskbar=false){if(quitting.exchange(true))return;updateLaunching(now(),true);hideOverview();if(awakeUntil){if(!safe)SetThreadExecutionState(ES_CONTINUOUS);awakeUntil=0;}for(auto*w:{&controlWorker,&controlWriteWorker,&weatherWorker})if(*w){std::lock_guard<std::mutex> lock((*w)->m);(*w)->q.clear();}if(fastPacing){timeEndPeriod(1);fastPacing=false;}if(sessionRegistered)WTSUnRegisterSessionNotification(primary.dock.h);KillTimer(primary.dock.h,1);KillTimer(primary.dock.h,2);if(foregroundHook)UnhookWinEvent(foregroundHook);if(minimizeHook)UnhookWinEvent(minimizeHook);if(createHook)UnhookWinEvent(createHook);if(taskbarShowHook)UnhookWinEvent(taskbarShowHook);if(windowShowHook)UnhookWinEvent(windowShowHook);stopSystemToastWatcher();toastWatcherActive=false;if(animation.active)finishAnimation();hidePreview();if(notifications.h){notifications.surface.reset();DestroyWindow(notifications.h);notifications.h=nullptr;}if(notificationCenterWindow.h){notificationCenterWindow.surface.reset();DestroyWindow(notificationCenterWindow.h);notificationCenterWindow.h=nullptr;}if(shelfWindow.h){shelfWindow.surface.reset();DestroyWindow(shelfWindow.h);shelfWindow.h=nullptr;}if(clipboardListener&&primary.dock.h){RemoveClipboardFormatListener(primary.dock.h);clipboardListener=false;}if(clipboardWindow.h){clipboardWindow.surface.reset();DestroyWindow(clipboardWindow.h);clipboardWindow.h=nullptr;}clipEdit=nullptr;clipThumbs.clear();if(resourcesWindow.h){resourcesWindow.surface.reset();DestroyWindow(resourcesWindow.h);resourcesWindow.h=nullptr;}if(calendarWindow.h){calendarWindow.surface.reset();DestroyWindow(calendarWindow.h);calendarWindow.h=nullptr;}for(Window*w:{&controlWindow,&trayWindow})if(w->h){w->surface.reset();DestroyWindow(w->h);w->h=nullptr;}trayBitmaps.clear();UnregisterHotKey(primary.dock.h,1);UnregisterHotKey(primary.dock.h,2);if(tray.cbSize)Shell_NotifyIconW(NIM_DELETE,&tray);bool restoreIcons=flag("restoreIconsOnQuit",true);{std::lock_guard<std::mutex>lock(worker.m);worker.q.clear();}worker.add([this,restoreIcons,visibleTaskbar]{bool restored=safe;if(!safe){bridge.request(L"notification-monitor stop");if(nativeTraySession()||fs::exists(data/L"tmp"/L"native-tray-state.txt"))bridge.request(L"native-tray close");bridge.request(L"tray-host stop");bridge.request(L"topbar-release");auto command=visibleTaskbar?L"taskbar-restore-visible":L"taskbar-show";auto result=bridge.request(command);restored=result=="SHOWN";if(!restored){Child recovery;if(recovery.start(helperPath(),L"serve",true))restored=recovery.request(command)=="SHOWN";}log(restored?"Explorer taskbar restored":"Explorer taskbar restoration failed");if(restoreIcons)bridge.request(L"show");}bridge.stop();PostMessageW(primary.dock.h,WM_APP+5,restored,0);});for(auto&d:displays)destroyDisplay(*d);log("shutdown requested");}
 };
 
 static void CALLBACK taskbarShowEvent(HWINEVENTHOOK,DWORD e,HWND h,LONG object,LONG child,DWORD,DWORD){
-    if(e!=EVENT_OBJECT_SHOW||!instance||object!=OBJID_WINDOW||child!=CHILDID_SELF||!h)return;
-    // React to Explorer showing its taskbar at once; polling alone can miss the slide-in start.
+    if(!instance||object!=OBJID_WINDOW||child!=CHILDID_SELF||!h)return;
+    if(e!=EVENT_OBJECT_SHOW&&e!=EVENT_OBJECT_HIDE&&e!=EVENT_OBJECT_LOCATIONCHANGE)return;
+    // React to Explorer showing/hiding/moving its taskbar at once; polling alone can miss the slide-in start.
     if(!isExplorerTaskbarWindow(h))return;
     PostMessageW(instance->primary.dock.h,WM_TASKBAR_SHOW,(WPARAM)h,0);
 }
@@ -1105,7 +1293,7 @@ static LRESULT CALLBACK procedure(HWND h,UINT m,WPARAM w,LPARAM l){Window*p=(Win
     case WM_TRAY:if(l==WM_LBUTTONUP)a.showPanel();else if(l==WM_RBUTTONUP)a.dockMenu(-1);return 0;
     case WM_POINTERDOWN:case WM_POINTERUPDATE:case WM_POINTERUP:case WM_POINTERCAPTURECHANGED:
         if(a.handleShellTouch(*p,m,w,l))return 0;break;
-    case WM_LBUTTONDOWN: {a.noteInput();
+    case WM_LBUTTONDOWN: {a.noteInput();a.ignoreDoubleRelease=false;
         float x=GET_X_LPARAM(l)/p->scale;
         float y=GET_Y_LPARAM(l)/p->scale;
         if(p->kind==2&&a.launchpad&&a.appDragBegin(x,y))return 0;
@@ -1161,6 +1349,7 @@ static LRESULT CALLBACK procedure(HWND h,UINT m,WPARAM w,LPARAM l){Window*p=(Win
         return 0;
     }
     case WM_LBUTTONUP: {
+        if(a.ignoreDoubleRelease){a.ignoreDoubleRelease=false;return 0;}
         float x=GET_X_LPARAM(l)/p->scale;
         float y=GET_Y_LPARAM(l)/p->scale;
         if((p->kind==2||p->kind==4)&&!a.fileDragPath.empty()){a.fileDragPath.clear();if(GetCapture()==h)ReleaseCapture();}
@@ -1219,7 +1408,14 @@ static LRESULT CALLBACK procedure(HWND h,UINT m,WPARAM w,LPARAM l){Window*p=(Win
         a.click(*p,x,y);
         return 0;
     }
-    case WM_LBUTTONDBLCLK:if(p->kind==2&&a.launchpad){a.appIgnoreRelease=true;return 0;}a.click(*p,GET_X_LPARAM(l)/p->scale,GET_Y_LPARAM(l)/p->scale,true);return 0;
+    case WM_LBUTTONDBLCLK:
+        if(p->kind==2&&a.launchpad){a.appIgnoreRelease=true;return 0;}
+        if(p->kind==2||p->kind==4||p->kind==10){a.click(*p,GET_X_LPARAM(l)/p->scale,GET_Y_LPARAM(l)/p->scale,true);return 0;}
+        // Dock/topbar/popovers: the first WM_LBUTTONUP already handled this gesture. Ignore
+        // the CS_DBLCLKS click and swallow its matching button-up so one double click cannot
+        // toggle a Dock icon 2-3 times (open -> minimize -> open) or dismiss two cards.
+        a.ignoreDoubleRelease=true;return 0;
+
     case WM_MBUTTONUP:a.noteInput();a.middleClick(*p,GET_X_LPARAM(l)/p->scale,GET_Y_LPARAM(l)/p->scale);return 0;
     case WM_RBUTTONUP:a.noteInput();a.context(*p,GET_X_LPARAM(l)/p->scale,GET_Y_LPARAM(l)/p->scale);return 0;
     case WM_MOUSEWHEEL:a.noteInput();a.scroll(*p,GET_WHEEL_DELTA_WPARAM(w));return 0;
@@ -1228,7 +1424,7 @@ static LRESULT CALLBACK procedure(HWND h,UINT m,WPARAM w,LPARAM l){Window*p=(Win
     case WM_CHAR:if(p->kind==13){a.clipboardChar(w);return 0;}if(p->kind==2&&a.launchpad&&w>=32&&!(GetKeyState(VK_CONTROL)&0x8000)){SetFocus(a.search);PostMessageW(a.search,WM_CHAR,w,l);return 0;}break;
     case WM_COMMAND:if(p->kind==2&&LOWORD(w)==100&&HIWORD(w)==EN_CHANGE){wchar_t s[500];GetWindowTextW(a.search,s,500);a.query=s;a.filter();}return 0;
     case WM_CTLCOLOREDIT:SetTextColor((HDC)w,RGB(36,67,93));SetBkColor((HDC)w,RGB(242,250,255));return (LRESULT)a.editBrush;
-    case WM_DROPFILES:a.receiveFiles(*p,(HDROP)w);return 0;
+    case WM_DROPFILES:if(p->kind==15){a.addShelfDrop((HDROP)w);DragFinish((HDROP)w);return 0;}a.receiveFiles(*p,(HDROP)w);return 0;
     case WM_WTSSESSION_CHANGE:if(p==&a.primary.dock){a.lastRemoteCheck=0;a.updateRemoteMode(now());if(w==WTS_SESSION_UNLOCK||w==WTS_REMOTE_CONNECT||w==WTS_REMOTE_DISCONNECT||w==WTS_SESSION_REMOTE_CONTROL)a.scheduleDisplayRecovery(true);}return 0;
     case WM_POWERBROADCAST:if(p==&a.primary.dock){if(w==PBT_APMSUSPEND_VALUE)a.suspendDisplay();else if(w==PBT_APMRESUMESUSPEND_VALUE||w==PBT_APMRESUMECRITICAL_VALUE||w==PBT_APMRESUMEAUTOMATIC_VALUE)a.scheduleDisplayRecovery(true);}return TRUE;
     case WM_DWMCOMPOSITIONCHANGED:if(p==&a.primary.dock)a.scheduleDisplayRecovery(true);return 0;
@@ -1252,7 +1448,7 @@ static LRESULT CALLBACK procedure(HWND h,UINT m,WPARAM w,LPARAM l){Window*p=(Win
     case WM_CAPTURECHANGED:if(p->kind==2||p->kind==4)a.fileDragPath.clear();if(p->kind==2&&!a.appDragKey.empty())a.cancelAppDrag();if(p->kind==9&&a.sliderDrag){a.sliderDrag=0;a.sliderValue=-1;a.paint(*p);}if(p->kind==0&&a.screen().drag>=0){KillTimer(h,5);a.screen().drag=-1;a.screen().dragging=false;a.screen().recycleHovered=false;a.screen().dragPanelHovered=false;a.screen().dragMix=0;a.paint(*p);}return 0;
     case WM_CANCELMODE:if(p->kind==2)a.cancelAppDrag();if(GetCapture()==h)ReleaseCapture();break;
     case WM_SHOWWINDOW:if(p->kind==9&&!w){a.sliderDrag=0;a.sliderValue=-1;if(GetCapture()==h)ReleaseCapture();}if(p->kind==2&&!w)a.cancelAppDrag(false);break;
-    case WM_ACTIVATE:if(p->kind==11&&LOWORD(w)==WA_INACTIVE&&!a.menu){a.hideOverview();return 0;}if(LOWORD(w)==WA_INACTIVE&&(p->kind==8||p->kind==9||p->kind==13||p->kind==10||p->kind==14)&&!(p->kind==10&&a.trayContext)&&!a.menu&&!a.sliderDrag)ShowWindow(h,SW_HIDE);return 0;
+    case WM_ACTIVATE:if(p->kind==11&&LOWORD(w)==WA_INACTIVE&&!a.menu){a.hideOverview();return 0;}if(LOWORD(w)==WA_INACTIVE&&(p->kind==8||p->kind==9||p->kind==13||p->kind==10||p->kind==14||p->kind==15)&&!(p->kind==10&&a.trayContext)&&!a.menu&&!a.sliderDrag)ShowWindow(h,SW_HIDE);return 0;
     case WM_CLOSE:if(p->kind==6){a.hidePreview();return 0;}if(p->kind==11){a.hideOverview();return 0;}if(p->kind==0||p->kind==1)a.shutdown();else if(p->kind==2)a.hidePanel();else if(p->kind!=7)ShowWindow(h,SW_HIDE);return 0;
     case WM_QUERYENDSESSION:return TRUE;
     case WM_ENDSESSION:if(w)a.shutdown();return 0;

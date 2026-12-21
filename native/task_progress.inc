@@ -35,6 +35,7 @@
         if(p.state==1){float segment=width*.28f,x=(width-segment)*(.5f+.5f*std::sin((float)(now()%1800)/1800.f*6.2831853f));s.fill(box(r.left+x,r.top,segment,height),tint,3);}
         else if(p.fraction>0)s.fill(box(r.left,r.top,width*p.fraction,height),tint,3);
     }
+    bool taskProgressAnimating()const{for(auto&kv:taskProgress)if(kv.second.state==1)return true;return false;}
     void taskProgressTick(uint64_t n){
         if(!flag("dockTaskProgress",true)||settings["trayPanel"].str("host")!="host"||!flag("dockReplaceTaskbar")){if(!taskProgress.empty())clearTaskProgress();return;}
         if(!safe&&initialized&&!taskProgressBusy&&n-lastTaskProgress>=750){

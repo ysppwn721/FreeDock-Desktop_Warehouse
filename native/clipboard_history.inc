@@ -81,9 +81,22 @@ void syncClipboardListener(){
     registerHotkey();
 }
 
+bool clipboardSourceIgnored(){
+    HWND fg=GetForegroundWindow();if(!fg)return false;DWORD pid=0;GetWindowThreadProcessId(fg,&pid);if(!pid)return false;
+    HANDLE proc=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);if(!proc)return false;
+    wchar_t image[32768]={};DWORD len=32768;bool ok=QueryFullProcessImageNameW(proc,0,image,&len)!=FALSE;CloseHandle(proc);if(!ok)return false;
+    std::wstring name=lower(fs::path(image).filename().wstring());
+    if(settings["clipboardSkipPasswordManagers"].boolean(true)){
+        static const wchar_t* sensitive[]={L"keepass.exe",L"keepassxc.exe",L"1password.exe",L"bitwarden.exe",L"lastpass.exe",L"dashlane.exe",L"enpass.exe",L"protonpass.exe",L"roboform.exe",L"keeper.exe",L"keepassxc-proxy.exe"};
+        for(auto s:sensitive)if(name==s)return true;
+    }
+    for(auto&item:settings["clipboardExcludedApps"].items())if(name==lower(wide(item.str())))return true;
+    return false;
+}
 void onClipboardUpdate(){
     if(safe||quitting)return;
     if(!flag("clipboardHistoryEnabled"))return;
+    if(clipboardSourceIgnored())return; // sensitive password manager or user-excluded source app
     if(!OpenClipboard(primary.dock.h))return;
     UINT seq=GetClipboardSequenceNumber();
     if(seq==0||seq==clipSuppressSeq||seq==clipLastSeq||clipboardBusy){CloseClipboard();return;}

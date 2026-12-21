@@ -1,4 +1,4 @@
-﻿param([switch]$SkipBuild, [string]$NativeExe = 'app\bin\DesktopVault.exe', [string]$HelperExe='', [switch]$PreviewOnly, [switch]$SequenceOnly)
+param([switch]$SkipBuild, [string]$NativeExe = 'app\bin\DesktopVault.exe', [string]$HelperExe='', [switch]$PreviewOnly, [switch]$SequenceOnly, [switch]$NotificationsOnly)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
@@ -24,6 +24,7 @@ try {
   $integrationArgs = '"{0}" "{1}"' -f $root,$nativePath
   if ($PreviewOnly) { $integrationArgs += ' --preview-only' }
   if ($SequenceOnly) { $integrationArgs += ' --sequence-only' }
+  if ($NotificationsOnly) { $integrationArgs += ' --notifications-only' }
   $integration = Start-Process -FilePath $testExe -ArgumentList $integrationArgs -WindowStyle Hidden -Wait -PassThru
   Get-Content data\tmp\native-regression\checks.txt
   if ($integration.ExitCode) { throw (Get-Content data\tmp\native-regression\error.txt -Raw) }

@@ -88,8 +88,8 @@ void applySystemToasts(bool ok,int access,const std::wstring&error,std::vector<S
         bool dup=false;
         for(auto&old:notices){
             if(old.at+10000<(uint64_t)created||(uint64_t)created+10000<old.at)continue;
-            if(old.fromToast&&old.toastId==n.toastId&&old.title==n.title&&old.body==n.body){dup=true;break;}
-            if(!old.fromToast&&old.app==n.app&&old.title==n.title&&old.body==n.body){dup=true;break;}
+            if(old.fromToast&&!old.cardDismissed&&old.toastId==n.toastId&&old.title==n.title&&old.body==n.body){dup=true;break;}
+            if(!old.fromToast&&!old.cardDismissed&&old.app==n.app&&old.title==n.title&&old.body==n.body){dup=true;break;}
         }
         if(dup)continue;
         n.badgeSeen=false;

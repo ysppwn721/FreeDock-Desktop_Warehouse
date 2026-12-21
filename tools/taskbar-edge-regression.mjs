@@ -14,7 +14,7 @@ if (!stateOnly && (!settings.dockAutoHide || !settings.dockReplaceTaskbar)) thro
 const output = path.join(root, 'data/tmp/TaskbarEdgeProbe.exe');
 fs.mkdirSync(path.dirname(output), { recursive: true });
 const csc = path.join(process.env.WINDIR, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe');
-execFileSync(csc, ['/nologo', '/target:exe', `/out:${output}`, `/win32manifest:${path.join(root, 'app/tools/app.manifest')}`,
+execFileSync(csc, ['/nologo', '/codepage:65001', '/target:exe', `/out:${output}`, `/win32manifest:${path.join(root, 'app/tools/app.manifest')}`,
   path.join(root, 'tools/taskbar-edge-probe.cs')], { windowsHide: true, stdio: 'pipe' });
 try {
   const report = execFileSync(output, stateOnly ? ['--state'] : [], { windowsHide: true, timeout: 20000, encoding: 'utf8' });

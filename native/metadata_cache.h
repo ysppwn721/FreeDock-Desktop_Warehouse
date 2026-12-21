@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 
 namespace vaultmeta {
 
@@ -41,6 +42,17 @@ inline std::string pinyinInitials(const std::wstring&text){
         else if(const char*p=pinyinOf(c))out+=*p;
     }
     return out;
+}
+struct PinyinKeys {std::string full,initials;};
+// Bounded per-thread memoization: typing re-evaluates every candidate on each
+// keystroke; caching the derived keys avoids recomputing pinyin for unchanged
+// names (suggested index for display/lower/pinyin full/initials).
+inline const PinyinKeys& pinyinKeysCached(const std::wstring&name){
+    static thread_local std::unordered_map<std::wstring,PinyinKeys> cache;
+    auto it=cache.find(name);if(it!=cache.end())return it->second;
+    if(cache.size()>=2048)cache.clear();
+    PinyinKeys keys{pinyinFull(name),pinyinInitials(name)};
+    return cache.emplace(name,std::move(keys)).first->second;
 }
 
 // ---------------------------------------------------------------- matching
@@ -78,7 +90,8 @@ inline int matchScore(const std::wstring&name,const std::wstring&rawQuery){
     bool ascii=true;std::string aq;
     for(auto c:q){if(c<128){if(c!=' '&&c!='\t')aq+=(char)c;}else ascii=false;}
     if(ascii&&!aq.empty()){
-        std::string pf=pinyinFull(name),pi=pinyinInitials(name);
+        const auto& keys=pinyinKeysCached(name);
+        const std::string&pf=keys.full,&pi=keys.initials;
         if(!pf.empty()){
             size_t pp=pf.find(aq);
             if(pp!=std::string::npos)return 88-std::min<int>(10,(int)pp);
@@ -97,7 +110,7 @@ inline int matchScore(const std::wstring&name,const std::wstring&rawQuery){
             if(n.find(token)==std::wstring::npos){
                 bool inPy=false;std::string tp;
                 for(auto c:token)if(c<128)tp+=(char)c;
-                if(ascii&&!tp.empty()){std::string pf=pinyinFull(name);if(!pf.empty()&&pf.find(tp)!=std::string::npos)inPy=true;}
+                if(ascii&&!tp.empty()){const auto&pf=pinyinKeysCached(name).full;if(!pf.empty()&&pf.find(tp)!=std::string::npos)inPy=true;}
                 if(!inPy)allFound=false;
             }
         }

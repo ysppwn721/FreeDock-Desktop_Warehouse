@@ -3909,6 +3909,11 @@ public static partial class DesktopIcons
         public uint Version;
         public string Tip;
         public IntPtr Icon;
+        // Original HICON pointer sent by the app (compare before CopyIcon). WeChat 4.x
+        // and similar Qt clients blink/replace the tray icon for unread messages.
+        public IntPtr LastSourceIcon;
+        public bool SourceIconValid;
+        public long LastBlinkSignal;
         public string Icon48;
         public string Icon32;
         public string NotificationExe;
@@ -4398,12 +4403,25 @@ public static partial class DesktopIcons
                 trayHostEntries.Add(entry);
             }
             if (entry.OwnerPid == 0) TrayHostIdentify(entry);
+            // Detect chat-app tray icon updates caused by unread-message blinking.
+            // CopyIcon returns a fresh handle every time, so compare the original
+            // HICON pointer supplied by the application, skipping initial setup.
+            // WeChat 4.x blinks by alternating its real HICON with NULL every ~500ms;
+            // both transitions must be tracked (the old check ignored NULL frames).
+            if (entry.NotificationExe == null) entry.NotificationExe = TrayHostExe(entry.Hwnd);
+            bool sourceIconChanged = false;
+            if ((flags & 2) != 0)
+            {
+                if (entry.SourceIconValid && entry.LastSourceIcon != icon) sourceIconChanged = true;
+                entry.LastSourceIcon = icon; entry.SourceIconValid = true;
+            }
             // MODIFY fields without their NIF_* flag are undefined. Icon blink
             // packets must never replace a working callback with stale memory.
             if ((flags & 1) != 0) { entry.Callback = callback; entry.Restored = false; }
             if (version != 0) entry.Version = version;
             if ((flags & 4) != 0) entry.Tip = tip ?? "";
             NotificationObserveTray(entry, flags);
+            if (sourceIconChanged) NotificationTrayIconChanged(entry);
             if (iconCopy != IntPtr.Zero)
             {
                 IntPtr previous = entry.Icon;

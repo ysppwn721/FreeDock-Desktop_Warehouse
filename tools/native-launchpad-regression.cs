@@ -184,10 +184,16 @@ class NativeLaunchpadRegression {
             focus.size=(uint)Marshal.SizeOf(typeof(GuiInfo));GetGUIThreadInfo(GetWindowThreadProcessId(panel,IntPtr.Zero),ref focus);
             Check((string)state["query"]=="Launchpad Fixture"&&focus.focus==edit,"refresh preserves the search text and keyboard focus");
             SendMessage(dock,0x8028,new IntPtr(26),IntPtr.Zero);Search("Launchpad Fixture");
-            state=State();int x=(int)Num(state,"appFirstX"),y=(int)Num(state,"appFirstY");MoveToPanelPoint(x,y);PostMessage(panel,0x205,IntPtr.Zero,new IntPtr(x|(y<<16)));Pump(250);
+            state=State();int x=(int)Num(state,"appFirstX"),y=(int)Num(state,"appFirstY");MoveToPanelPoint(x,y);PostMessage(panel,0x205,IntPtr.Zero,new IntPtr(x|(y<<16)));
+            // The context menu is built after querying Jump List/recent files; on a
+            // busy desktop that can exceed a fixed 250ms wait. Poll the actual menu.
             IntPtr menu=IntPtr.Zero;
-            while((menu=FindWindowEx(IntPtr.Zero,menu,"#32768",null))!=IntPtr.Zero)
-                if(IsWindowVisible(menu)&&GetWindowThreadProcessId(menu,IntPtr.Zero)==GetWindowThreadProcessId(panel,IntPtr.Zero))break;
+            for(int wait=0;wait<40;wait++){
+                Pump(100);menu=IntPtr.Zero;
+                while((menu=FindWindowEx(IntPtr.Zero,menu,"#32768",null))!=IntPtr.Zero)
+                    if(IsWindowVisible(menu)&&GetWindowThreadProcessId(menu,IntPtr.Zero)==GetWindowThreadProcessId(panel,IntPtr.Zero))break;
+                if(menu!=IntPtr.Zero)break;
+            }
             IntPtr menuHandle=menu==IntPtr.Zero?IntPtr.Zero:SendMessage(menu,0x1E1,IntPtr.Zero,IntPtr.Zero);
             Check(menuHandle!=IntPtr.Zero&&GetMenuItemCount(menuHandle)>=7,"right click offers the application actions");
             Rect menuItem;if(!GetMenuItemRect(panel,menuHandle,2,out menuItem))throw new Exception("Missing pin menu item");

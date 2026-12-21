@@ -9,6 +9,7 @@
         if(x>=areas.cornerRight.left){cornerMenu(false);return;}
         if(areas.desktop.right>areas.desktop.left&&contains(areas.desktop,x,15)){showDesktop();return;}
         if(areas.notices.right>areas.notices.left&&contains(areas.notices,x,15)){toggleNotificationCenter();return;}
+        if(areas.shelf.right>areas.shelf.left&&contains(areas.shelf,x,15)){toggleShelf();return;}
         if(areas.wifi.right>areas.wifi.left&&contains(areas.wifi,x,15)){controlPageFromBar("wifi");return;}
         if(areas.bluetooth.right>areas.bluetooth.left&&contains(areas.bluetooth,x,15)){controlPageFromBar("bluetooth");return;}
         if(contains(areas.clipboard,x,15)){

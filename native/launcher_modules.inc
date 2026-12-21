@@ -77,7 +77,7 @@ void ensureBookmarks(bool force=false){
                         if(!node.object()&&!node.array())return;
                         if(node.object()&&node["type"].str()=="url"){
                             std::wstring title=wide(node["name"].str()),url=wide(node["url"].str());
-                            if(!url.empty()){if(title.empty())title=url;out.push_back({title,url,browser});}
+                            if(!url.empty()){if(title.empty())title=url;SmartBookmark item;item.title=title;item.url=url;item.browser=browser;item.lowTitle=smartlauncher::lowerCopy(title);item.lowUrl=smartlauncher::lowerCopy(url);out.push_back(std::move(item));}
                             return;
                         }
                         if(node.object()&&node.has("children"))for(auto&c:node["children"].items())walk(c);
@@ -88,11 +88,12 @@ void ensureBookmarks(bool force=false){
             }
         }catch(const std::exception&e){error=wide(e.what());}
         std::set<std::pair<std::wstring,std::wstring>> seen;std::vector<SmartBookmark> unique;
-        for(auto&b:out){if(seen.emplace(b.url,b.title).second)unique.push_back(std::move(b));}
+        for(auto&b:out){if(seen.emplace(b.url,b.title).second){b.lowTitle=smartlauncher::lowerCopy(b.title);b.lowUrl=smartlauncher::lowerCopy(b.url);unique.push_back(std::move(b));}}
         out=std::move(unique);
-        post([this,out=std::move(out),error,files]()mutable{
-            bookmarks=std::move(out);bookmarksLoadedAt=now();bookmarksBusy=false;bookmarkError=error;
-            log("bookmarks loaded files="+std::to_string(files)+" items="+std::to_string(bookmarks.size())+(error.empty()?"":" error="+utf8(error)));
+        auto snapshot=std::make_shared<std::vector<SmartBookmark>>(std::move(out));
+        post([this,snapshot,error,files]()mutable{
+            bookmarks=snapshot;++bookmarkVersion;bookmarksLoadedAt=now();bookmarksBusy=false;bookmarkError=error;
+            log("bookmarks loaded files="+std::to_string(files)+" items="+std::to_string(bookmarks->size())+(error.empty()?"":" error="+utf8(error)));
             if(panel.h&&IsWindowVisible(panel.h)&&!launchpad)filter();
             dump();
         });
@@ -145,7 +146,7 @@ void ensureFileIndex(bool force=false){
     if(!force&&indexLoadedAt&&now()-indexLoadedAt<180000)return;
     indexBusy=true;
     worker.add([this]{
-        std::vector<Entry> out;const size_t cap=15000,perRootCap=2600;
+        std::vector<SmartIndexEntry> out;const size_t cap=15000,perRootCap=2600;
         try{
             std::vector<fs::path> roots={fs::path(known(FOLDERID_Desktop)),fs::path(known(FOLDERID_Documents)),fs::path(known(FOLDERID_Downloads)),fs::path(known(FOLDERID_Pictures)),fs::path(known(FOLDERID_Music)),fs::path(known(FOLDERID_Videos))};
             for(auto&rootDir:roots){
@@ -167,16 +168,18 @@ void ensureFileIndex(bool force=false){
                         if(attr==INVALID_FILE_ATTRIBUTES||(attr&(FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM|FILE_ATTRIBUTE_REPARSE_POINT))){it.increment(de);if(de)de.clear();continue;}
                         Entry e;e.path=p.wstring();e.name=name;e.folder=dir;e.category=L"文件索引";
                         if(!dir){std::error_code se;e.size=(uint64_t)fs::file_size(p,se);}
-                        out.push_back(std::move(e));++added;
+                        std::wstring lowName=smartlauncher::lowerCopy(e.name),lowPath=smartlauncher::lowerCopy(e.path);
+                        out.push_back({std::move(e),std::move(lowName),std::move(lowPath)});++added;
                         if(dir&&current.second<7)queue.emplace_back(p,current.second+1);
                         it.increment(de);if(de)de.clear();
                     }
                 }
             }
         }catch(...){}
-        post([this,out=std::move(out)]()mutable{
-            indexFiles=std::move(out);indexLoadedAt=now();indexBusy=false;
-            log("builtin file index ready items="+std::to_string(indexFiles.size()));
+        auto snapshot=std::make_shared<std::vector<SmartIndexEntry>>(std::move(out));
+        post([this,snapshot]()mutable{
+            indexFiles=snapshot;++indexVersion;indexLoadedAt=now();indexBusy=false;
+            log("builtin file index ready items="+std::to_string(indexFiles->size()));
             if(panel.h&&IsWindowVisible(panel.h)&&!launchpad)filter();
             dump();
         });
@@ -281,71 +284,156 @@ std::vector<Entry> collectSmartResults(const std::wstring& raw){
         std::wstring url=q;if(qlow.rfind(L"www.",0)==0)url=L"https://"+q;
         add(L"url:"+url,L"打开链接  "+url,L"网页");
     }
-    // 5) Browser bookmarks: "bm " / "书签 " forces bookmark-only-ish search; otherwise general query also matches titles.
+    // 4b) User-local script plugins and text snippets.
+    reloadLocalExtensions();
+    for(auto&p:localScripts){
+        std::wstring prefixLow=smartlauncher::lowerCopy(p.prefix);
+        if(!prefixLow.empty()&&qlow.rfind(prefixLow,0)==0){
+            auto term=smartlauncher::trim(q.substr(p.prefix.size()));
+            if(!term.empty())add(L"script:"+p.id+L"|"+term,L"[脚本] "+p.title+L" — "+term,L"本地脚本");
+        }
+    }
+    if(qlow.rfind(L"snip ",0)==0||qlow==L"snip"){
+        std::wstring term=smartlauncher::trim(qlow.size()>5?q.substr(5):L"");auto termLow=smartlauncher::lowerCopy(term);int count=0;
+        for(size_t i=0;i<textSnippets.size()&&count<30;++i){
+            auto&sn=textSnippets[i];auto nameLow=smartlauncher::lowerCopy(sn.first);auto textLow=smartlauncher::lowerCopy(sn.second);
+            if(term.empty()||nameLow.find(termLow)!=std::wstring::npos||vaultmeta::matchScore(sn.first,term)>0||textLow.find(termLow)!=std::wstring::npos){
+                add(L"snippet:"+std::to_wstring(i),L"[片段] "+sn.first+L" — "+cliphist::singleLine(sn.second,48),L"文本片段");++count;
+            }
+        }
+        if(textSnippets.empty())add(L"info:snippets",L"尚无文本片段：编辑 data\snippets.json 添加 name/text",L"文本片段");
+    }
+    // 5) Browser bookmarks: ensure lazy loading, then heavy matching runs in
+    // computeSmartLocalMatches() on the existing worker against an immutable snapshot.
+    ensureBookmarks();
+    // 6) File index: Everything CLI first (small synchronous result set); the
+    // built-in filename index is matched asynchronously on the worker.
+    bool fileQuery=false;std::wstring fq=q;
+    if(qlow.rfind(L"f ",0)==0){fileQuery=true;fq=smartlauncher::trim(q.substr(2));}
+    else if(qlow.rfind(L"file ",0)==0){fileQuery=true;fq=smartlauncher::trim(q.substr(5));}
+    else if(q.rfind(L"文件 ",0)==0){fileQuery=true;fq=smartlauncher::trim(q.substr(3));}
+    else if(qlow.rfind(L"every ",0)==0){fileQuery=true;fq=smartlauncher::trim(q.substr(6));}
+    if(fileQuery&&!fq.empty()&&!findEverythingCli().empty()){
+        startIndexSearch(fq);
+        if(indexQuery==fq&&!indexResults.empty()){
+            int count=0;for(auto&e:indexResults){if(count++>=10)break;Entry copy=e;add(copy.path,L"[Everything] "+copy.name,L"文件索引",copy.folder);}
+        }
+        if(indexQuery==fq&&indexQueryBusy&&indexResults.empty())add(L"info:index",L"正在通过 Everything 搜索…",L"文件索引");
+        else if(indexQuery==fq&&indexCompletedQuery==fq&&indexResults.empty())add(L"info:index",indexError.empty()?L"Everything 没有找到匹配的文件":(L"Everything 查询失败："+indexError),L"文件索引");
+    }else if(fileQuery&&!fq.empty()){
+        ensureFileIndex();
+        if(indexBusy&&indexFiles->empty())add(L"info:index",L"正在建立本地文件索引…（Everything 未安装，使用内置文件名索引）",L"文件索引");
+    }
+    scheduleSmartLocalSearch(q);
+    return out;
+}
+
+// ------------------------------ async local smart matching (bookmarks + built-in file index)
+// The function is pure/read-only and runs on the worker. `bookmarks`/`indexFiles`
+// are immutable shared snapshots, so no UI data is touched and PID/vector races are impossible.
+std::vector<Entry> computeSmartLocalMatches(const std::wstring& raw,const std::vector<SmartBookmark>& bm,const std::vector<SmartIndexEntry>& idx,bool esPresent,bool indexKnown) const{
+    std::vector<Entry> out;
+    auto add=[&](std::wstring path,std::wstring name,std::wstring category,bool folder=false){
+        Entry e;e.path=std::move(path);e.name=std::move(name);e.category=std::move(category);e.folder=folder;out.push_back(std::move(e));
+    };
+    std::wstring q=smartlauncher::trim(raw);if(q.empty())return out;
+    std::wstring qlow=smartlauncher::lowerCopy(q);
+    // Browser bookmarks: "bm " / "书签 " forces bookmark-only search; general query also matches titles.
     {
-        ensureBookmarks();
         bool bmOnly=false;std::wstring bq=q;
         if(qlow.rfind(L"bm ",0)==0){bmOnly=true;bq=smartlauncher::trim(q.substr(3));}
         else if(q.rfind(L"书签 ",0)==0){bmOnly=true;bq=smartlauncher::trim(q.substr(3));}
-        if(!bq.empty()&&!bookmarks.empty()){
-            std::vector<std::pair<int,size_t>> ranked;
-            auto lowerQuery=smartlauncher::lowerCopy(bq);
-            for(size_t i=0;i<bookmarks.size();++i){
-                auto&b=bookmarks[i];auto lowTitle=smartlauncher::lowerCopy(b.title),lowUrl=smartlauncher::lowerCopy(b.url);
+        int matches=0;
+        if(!bq.empty()&&!bm.empty()){
+            std::vector<std::pair<int,size_t>> ranked;auto lowerQuery=smartlauncher::lowerCopy(bq);
+            for(size_t i=0;i<bm.size();++i){
+                const auto&b=bm[i];
                 int score=vaultmeta::matchScore(b.title,bq);
-                if(lowUrl.find(lowerQuery)!=std::wstring::npos)score=std::max(score,120);
+                bool urlHit=b.lowUrl.find(lowerQuery)!=std::wstring::npos;
+                if(urlHit)score=std::max(score,120);
                 // Keep pinyin/prefix/word matches (score >= 72); drop noisy arbitrary subsequence hits from long titles.
-                if(score>0&&score<72&&lowUrl.find(lowerQuery)==std::wstring::npos)score=0;
+                if(score>0&&score<72&&!urlHit)score=0;
                 if(score>0)ranked.emplace_back(score,i);
             }
             std::stable_sort(ranked.begin(),ranked.end(),[](auto&a,auto&b){return a.first>b.first;});
-            int count=0;
             for(auto&r:ranked){
-                if(count>=8)break;
-                auto&b=bookmarks[r.second];
+                if(matches>=8)break;
+                const auto&b=bm[r.second];
                 add(L"url:"+b.url,L"[书签] "+b.title+L"  · "+b.browser,L"浏览器书签");
-                ++count;
+                ++matches;
             }
         }
-        if(bmOnly&&out.empty())add(L"info:bookmarks",bookmarks.empty()?L"未找到浏览器书签（支持 Chrome / Edge / Brave / Chromium）":L"没有匹配的书签",L"浏览器书签");
+        if(bmOnly&&matches==0)add(L"info:bookmarks",bm.empty()?L"未找到浏览器书签（支持 Chrome / Edge / Brave / Chromium）":L"没有匹配的书签",L"浏览器书签");
     }
-    // 6) File index: Everything CLI first, built-in bounded filename index as fallback. Prefix "f "/"file "/"文件 ".
-    {
+    // Built-in filename index (only when Everything CLI is absent; Everything results are handled synchronously above).
+    if(!esPresent){
         bool fileQuery=false;std::wstring fq=q;
         if(qlow.rfind(L"f ",0)==0){fileQuery=true;fq=smartlauncher::trim(q.substr(2));}
         else if(qlow.rfind(L"file ",0)==0){fileQuery=true;fq=smartlauncher::trim(q.substr(5));}
         else if(q.rfind(L"文件 ",0)==0){fileQuery=true;fq=smartlauncher::trim(q.substr(3));}
         else if(qlow.rfind(L"every ",0)==0){fileQuery=true;fq=smartlauncher::trim(q.substr(6));}
         if(fileQuery&&!fq.empty()){
-            if(!findEverythingCli().empty()){
-                startIndexSearch(fq);
-                if(indexQuery==fq&&!indexResults.empty()){
-                    int count=0;for(auto&e:indexResults){if(count++>=10)break;Entry copy=e;add(copy.path,L"[Everything] "+copy.name,L"文件索引",copy.folder);}
+            int matches=0;
+            if(!idx.empty()){
+                std::vector<std::pair<int,size_t>> ranked;auto lowFq=smartlauncher::lowerCopy(fq);
+                for(size_t i=0;i<idx.size();++i){
+                    const auto&x=idx[i];int score=vaultmeta::matchScore(x.entry.name,fq);
+                    if(score==0&&x.lowPath.find(lowFq)!=std::wstring::npos)score=70;
+                    if(score>0)ranked.emplace_back(score,i);
                 }
-                if(indexQuery==fq&&indexQueryBusy&&indexResults.empty())add(L"info:index",L"正在通过 Everything 搜索…",L"文件索引");
-                else if(indexQuery==fq&&indexCompletedQuery==fq&&indexResults.empty())add(L"info:index",indexError.empty()?L"Everything 没有找到匹配的文件":(L"Everything 查询失败："+indexError),L"文件索引");
-            }else{
-                ensureFileIndex();
-                if(indexLoadedAt&&!indexFiles.empty()){
-                    std::vector<std::pair<int,size_t>> ranked;auto lowFq=smartlauncher::lowerCopy(fq);
-                    for(size_t i=0;i<indexFiles.size();++i){
-                        auto&e=indexFiles[i];int score=vaultmeta::matchScore(e.name,fq);
-                        if(score==0&&smartlauncher::lowerCopy(e.path).find(lowFq)!=std::wstring::npos)score=70;
-                        if(score>0)ranked.emplace_back(score,i);
-                    }
-                    std::stable_sort(ranked.begin(),ranked.end(),[](auto&a,auto&b){return a.first>b.first;});
-                    int count=0;for(auto&r:ranked){if(count++>=10)break;auto&e=indexFiles[r.second];add(e.path,L"[文件] "+e.name+(e.folder?L"  (文件夹)":L""),L"文件索引",e.folder);}
-                    if(out.empty())add(L"info:index",L"本地索引中没有匹配的文件（Everything 未安装）",L"文件索引");
-                }else if(indexBusy){
-                    add(L"info:index",L"正在建立本地文件索引…（Everything 未安装，使用内置文件名索引）",L"文件索引");
-                }else if(indexLoadedAt){
-                    add(L"info:index",L"本地索引中没有匹配的文件（Everything 未安装）",L"文件索引");
+                std::stable_sort(ranked.begin(),ranked.end(),[](auto&a,auto&b){return a.first>b.first;});
+                for(auto&r:ranked){
+                    if(matches>=10)break;
+                    const auto&e=idx[r.second].entry;
+                    add(e.path,L"[文件] "+e.name+(e.folder?L"  (文件夹)":L""),L"文件索引",e.folder);
+                    ++matches;
                 }
             }
+            if(matches==0&&(indexKnown||!idx.empty()))add(L"info:index",L"本地索引中没有匹配的文件（Everything 未安装）",L"文件索引");
         }
     }
     return out;
 }
+std::wstring smartLocalKey(const std::wstring& raw){
+    std::wstring q=smartlauncher::trim(raw);
+    return q+L"|"+std::to_wstring(bookmarkVersion)+L"|b"+std::to_wstring(indexVersion)+L"|"+(findEverythingCli().empty()?L"builtin":L"everything");
+}
+void scheduleSmartLocalSearch(const std::wstring& raw){
+    std::wstring q=smartlauncher::trim(raw);
+    if(q.empty()){smartLocalPendingKey.clear();smartLocalPendingQuery.clear();smartLocalDue=0;return;}
+    auto key=smartLocalKey(q);
+    if(key==smartLocalPendingKey||key==smartLocalRunningKey||key==smartLocalAppliedKey)return;
+    smartLocalPendingKey=std::move(key);smartLocalPendingQuery=std::move(q);smartLocalDue=now()+35;
+}
+void serviceSmartLocalSearch(uint64_t n){
+    if(quitting||systemSuspended||smartLocalBusy||smartLocalPendingKey.empty()||n<smartLocalDue)return;
+    auto bm=bookmarks;auto idx=indexFiles;if(!bm||!idx)return;
+    auto key=smartLocalPendingKey,q=smartLocalPendingQuery;smartLocalPendingKey.clear();smartLocalPendingQuery.clear();smartLocalDue=0;
+    smartLocalRunningKey=key;smartLocalBusy=true;
+    bool esPresent=!findEverythingCli().empty(),indexKnown=indexLoadedAt!=0;
+    worker.add([this,key,q,bm,idx,esPresent,indexKnown]{
+        auto started=GetTickCount64();
+        auto results=computeSmartLocalMatches(q,*bm,*idx,esPresent,indexKnown);
+        auto elapsed=GetTickCount64()>=started?GetTickCount64()-started:0;
+        post([this,key,q,results=std::move(results),elapsed,esPresent,indexKnown]()mutable{
+            smartLocalBusy=false;
+            if(smartLocalRunningKey==key)smartLocalRunningKey.clear();
+            if(!smartLocalPendingKey.empty()&&smartLocalPendingKey!=key){dump();return;}
+            auto currentKey=smartLocalKey(q);
+            if(currentKey!=key){
+                if(panel.h&&IsWindowVisible(panel.h)&&!launchpad&&smartLocalPendingKey.empty()&&smartLocalRunningKey.empty()){
+                    smartLocalPendingKey=currentKey;smartLocalPendingQuery=q;smartLocalDue=now()+35;
+                }
+                dump();return;
+            }
+            smartLocalAppliedKey=key;smartLocalAppliedQuery=q;smartLocalLastMs=elapsed;smartLocalResults=std::move(results);
+            if(panel.h&&IsWindowVisible(panel.h)&&!launchpad&&smartLocalKey(query)==key)filter();
+            else dump();
+        });
+    });
+}
+
+
 
 // ------------------------------------------------------------------ plugin/model actions
 void toggleGameMode(){
@@ -380,9 +468,9 @@ void executeSystemCommand(const std::wstring& id){
 
 void dumpSmart(Json&j){
     j["smartQuery"]=utf8(query);j["smartPreviewOpen"]=smartPreviewOpen;j["gameMode"]=flag("gameMode");
-    j["bookmarkCount"]=(int)bookmarks.size();j["bookmarksBusy"]=bookmarksBusy;j["bookmarkError"]=utf8(bookmarkError);
-    j["indexCount"]=(int)indexFiles.size();j["indexBusy"]=indexBusy;j["indexQueryBusy"]=indexQueryBusy;j["indexQuery"]=utf8(indexQuery);j["indexCompleted"]=utf8(indexCompletedQuery);j["indexSource"]=utf8(indexSource);j["indexError"]=utf8(indexError);
-    j["esCli"]=utf8(esCli);j["dialogTarget"]=(long long)(intptr_t)dialogTarget;j["dialogTargetValid"]=dialogTarget&&IsWindow(dialogTarget);
+    j["bookmarkCount"]=(int)bookmarks->size();j["bookmarkVersion"]=(long long)bookmarkVersion;j["bookmarksBusy"]=bookmarksBusy;j["bookmarkError"]=utf8(bookmarkError);
+    j["indexCount"]=(int)indexFiles->size();j["indexVersion"]=(long long)indexVersion;j["indexBusy"]=indexBusy;j["indexQueryBusy"]=indexQueryBusy;j["indexQuery"]=utf8(indexQuery);j["indexCompleted"]=utf8(indexCompletedQuery);j["indexSource"]=utf8(indexSource);j["indexError"]=utf8(indexError);
+    j["esCli"]=utf8(esCli);j["smartLocalBusy"]=smartLocalBusy;j["smartLocalResults"]=(int)smartLocalResults.size();j["smartLocalLastMs"]=(long long)smartLocalLastMs;j["smartLocalAppliedQuery"]=utf8(smartLocalAppliedQuery);j["smartLocalPending"]=utf8(smartLocalPendingQuery);j["dialogTarget"]=(long long)(intptr_t)dialogTarget;j["dialogTargetValid"]=dialogTarget&&IsWindow(dialogTarget);
     Json results=Json::Array{},plugins=Json::Array{};
     for(auto&e:visible){if(results.items().size()>=16)break;Json x=Json::Object{};x["name"]=utf8(e.name);x["path"]=utf8(e.path);x["category"]=utf8(e.category);results.items().push_back(std::move(x));}
     for(auto&pl:smartPluginTable()){Json x=Json::Object{};x["id"]=utf8(std::wstring(pl.id));x["enabled"]=pluginEnabled(pl.id);plugins.items().push_back(std::move(x));}

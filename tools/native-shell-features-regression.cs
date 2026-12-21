@@ -90,7 +90,7 @@ class NativeShellFeaturesRegression {
             SetForegroundWindow(panel);Pump(80);Deliver("popup");Check((bool)Item()["badge"],"a later attention episode can show the application badge again");
             Deliver("badge-state",0);Check(!(bool)Item()["badge"],"explicit zero unread clears the badge");
             Inspect(20,IntPtr.Zero);Check(!(bool)Item()["badge"],"replayed notification batches cannot resurrect a cleared badge");
-            Deliver("popup");var s0=State();IntPtr notices=new IntPtr(Num(s0,"notificationWindow"));Rect nr;GetWindowRect(notices,out nr);double ns=GetDpiForWindow(notices)/96.0;SendMessage(notices,0x202,IntPtr.Zero,XY((int)((nr.R-nr.L)-25*ns),(int)(18*ns)));Check(!(bool)Item()["badge"]&&Num(State(),"notificationCount")==0,"clearing notification cards removes the associated badge");
+            Deliver("popup");var s0=State();IntPtr notices=new IntPtr(Num(s0,"notificationWindow"));Rect nr;GetWindowRect(notices,out nr);double ns=GetDpiForWindow(notices)/96.0;SendMessage(notices,0x202,IntPtr.Zero,XY((int)((nr.R-nr.L)-25*ns),(int)(18*ns)));var collapsed=State();Check((bool)Item()["badge"]&&Num(collapsed,"notificationCount")>0&&Num(collapsed,"notificationCards")==0&&(bool)collapsed["notificationUnread"],"corner-card header X collapses the stack but keeps pending notices unread and the Dock badge visible");
             ShowWindow(panel,0);black.TopMost=false;ShowWindow(forms[0].Handle,6);Inspect(3,IntPtr.Zero);Pump(400);
             IntPtr overview=Open(true,forms[1]);var state=State();
             Check(overview!=IntPtr.Zero&&IsWindowVisible(overview),"current-application overview opens as a separate native surface");

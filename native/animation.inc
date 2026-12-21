@@ -197,7 +197,10 @@
             if(pendingRestore!=h||request!=restoreRequest)return;
             pendingRestore=nullptr;
             DWORD current=0;GetWindowThreadProcessId(h,&current);
-            if(current!=pid||!IsWindowVisible(h)||!IsIconic(h))return;
+            if(current!=pid||!IsWindowVisible(h))return;
+            // The window may have been restored by another path while its frame was
+            // being captured. Previously this returned silently, leaving it behind.
+            if(!IsIconic(h)){focus(h);refreshTasks();return;}
             // The user asked for this window (Dock/notification click). A foreground
             // change while the frame was being captured must not downgrade the
             // restore to a non-activated ShowWindow: bring it forward instead.
@@ -322,7 +325,7 @@
             // hand-off below still has to bring it forward. Previously such a
             // change only called ShowWindowAsync(SW_SHOWNOACTIVATE), which left
             // the restored window behind the current page.
-            if(shown&&!a.waiting){finishAnimation();return;}
+            if(shown&&!a.waiting){finishAnimation();focus(h);refreshTasks();return;}
             if(!motion()){
                 bool openPanel=a.ownPanel&&!a.closing;
                 finishAnimation();
@@ -358,16 +361,14 @@
                 while(a.handoffAttempts>0&&a.handoffAttempts<=4&&waited>=retryAt[a.handoffAttempts-1]){
                     ++a.handoffAttempts;
                     if(IsIconic(h))ShowWindowAsync(h,SW_RESTORE);
-                    SetWindowPos(h,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);
-                    SetForegroundWindow(h);
+                    focus(h); // native AttachThreadInput + helper fallback when foreground is denied
                     if(!IsIconic(h)&&IsWindowVisible(h)&&GetForegroundWindow()==h){finishAnimation();refreshTasks();return;}
                 }
                 if(waited>=1800){
                     // The application never confirmed. Reveal it directly (no animation)
                     // and hand it the foreground once more, then log for diagnosis.
                     if(IsIconic(h))ShowWindowAsync(h,SW_SHOWNORMAL);
-                    SetWindowPos(h,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
-                    SetForegroundWindow(h);
+                    focus(h);
                     log(std::string("restore handoff fallback hwnd=")+std::to_string((intptr_t)h)+" waited="+std::to_string(waited)+"ms attempts="+std::to_string(a.handoffAttempts)+" iconic="+(IsIconic(h)?"1":"0")+" foreground="+(GetForegroundWindow()==h?"1":"0"));
                     finishAnimation();refreshTasks();return;
                 }

@@ -31,17 +31,27 @@
         helper(flag("dockReplaceTaskbar")?L"native-tray close":L"native-tray close --keep-taskbar",[this](std::string raw){
             log("native tray close: "+raw);
             nativeTrayPhase=NativeTrayPhase::Idle;nativeTrayMissingAt=0;
-            shellTaskbars=explorerTaskbars();lastTaskbar=now();taskbarRepairAfter=0;dump();
+            shellTaskbars=explorerTaskbars();lastTaskbar=now();taskbarRepairAfter=0;taskbarPresenceKnown=false;taskbarPresenceHwnd=nullptr;dump();
         });
     }
     // Explorer can rebuild or restart its taskbar at any time. Re-read the
     // handles when a cached HWND died, not only on the periodic refresh.
+    static constexpr uint64_t TaskbarPresenceCacheMs=64;
+    // Short cache for the DWM cloak/rect/monitor queries. Event hooks and state
+    // transitions invalidate it immediately; polling without changes does only
+    // one geometry probe per ~64ms instead of on every 16ms heartbeat.
     bool refreshTaskbarPresence(uint64_t n,bool force=false){
+        if(!force&&taskbarPresenceKnown&&n>=taskbarPresenceAt&&n-taskbarPresenceAt<TaskbarPresenceCacheMs)return taskbarPresenceVisible;
         bool alive=!shellTaskbars.empty();
         for(HWND h:shellTaskbars)if(!IsWindow(h)){alive=false;break;}
         if(force||!alive||n-lastTaskbar>1600||shellTaskbars.empty()){lastTaskbar=n;shellTaskbars=explorerTaskbars();}
-        for(HWND h:shellTaskbars)if(shellTaskbarOnscreen(h))return true;
-        return false;
+        bool visible=false,armed=false;HWND visibleHandle=nullptr;
+        for(HWND h:shellTaskbars){
+            if(shellTaskbarOnscreen(h)){visible=true;visibleHandle=h;break;}
+            if(shellTaskbarArmed(h))armed=true;
+        }
+        taskbarPresenceKnown=true;taskbarPresenceVisible=visible;taskbarPresenceArmed=armed;taskbarPresenceAt=n;taskbarPresenceHwnd=visibleHandle;
+        return visible;
     }
     static constexpr uint64_t TaskbarRepairTimeoutMs=12500;
     // After Explorer's taskbar goes away, keep the Dock hidden for a short grace
@@ -60,9 +70,11 @@
     void externalTaskbarShown(){
         if(safe||quitting||systemSuspended||recoveryInProgress||!flag("dockReplaceTaskbar"))return;
         uint64_t n=now();
+        // A Shell show/hide/location event must bypass the short geometry cache.
+        taskbarPresenceKnown=false;taskbarPresenceHwnd=nullptr;
         shellTaskbars=explorerTaskbars();lastTaskbar=n;
-        if(!refreshTaskbarPresence(n))return;
-        dockYieldUntil=std::max(dockYieldUntil,n+TaskbarYieldGraceMs);
+        bool visible=refreshTaskbarPresence(n,true);
+        if(visible)dockYieldUntil=std::max(dockYieldUntil,n+TaskbarYieldGraceMs);
         shellSessionTick(n);
     }
     void shellSessionTick(uint64_t n){
@@ -79,6 +91,11 @@
             if(n-nativeTrayAt>120000)closeNativeTray();
         }
         bool visible=refreshTaskbarPresence(n);
+        // "visible" is an on-screen taskbar (Dock must yield). "armed" is the
+        // offscreen-but-visible auto-hide strip: Dock may own the edge, but the
+        // replacement-mode helper must hide it so Explorer cannot win the next
+        // bottom-edge hover and show the system taskbar instead of the Dock.
+        bool armed=taskbarPresenceArmed&&!visible;
         bool replace=!safe&&!quitting&&flag("dockReplaceTaskbar");
         // Replacement mode owns the screen edge whenever Explorer's taskbar is
         // onscreen, independent of remote-compat, initialization or retries.
@@ -102,8 +119,9 @@
         uint64_t grace=replace?taskbarYieldRemaining(n):0;
         shellDockSuppressed=dockMustYieldToTaskbar(nativeTraySession(),replace,visible)||grace!=0;
         if(shellDockSuppressed)hideDockForShell();
-        if(replace&&initialized&&visible&&!nativeTraySession()&&!taskbarRepairPending&&n>=taskbarRepairAfter&&n-lastTaskbarRepair>800){
+        if(replace&&initialized&&(visible||armed)&&!nativeTraySession()&&!taskbarRepairPending&&n>=taskbarRepairAfter&&n-lastTaskbarRepair>800){
             taskbarRepairPending=true;taskbarRepairAt=n;lastTaskbarRepair=n;auto requestAt=taskbarRepairAt;
+            if(armed&&!visible)log("taskbar auto-hide strip armed; disarming");
             helper(L"taskbar-hide",[this,requestAt](std::string raw){
                 if(!taskbarRepairPending||taskbarRepairAt!=requestAt)return;
                 taskbarRepairPending=false;taskbarRepairAt=0;

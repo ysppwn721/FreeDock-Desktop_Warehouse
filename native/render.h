@@ -14,8 +14,11 @@ struct Graphics {
     ComPtr<ID2D1DeviceContext> context;ComPtr<ID2D1Factory1> d2factory;ComPtr<ID2D1Device> d2;ComPtr<IDCompositionDevice> composition;
     ComPtr<IDWriteFactory> write;ComPtr<IWICImagingFactory> wic;
     std::map<int,ComPtr<IDWriteTextFormat>> fonts;
+    std::map<int,ComPtr<IDWriteTextFormat>> paragraphFonts; // cached word-wrapping formats per size
+    std::map<std::pair<std::wstring,int>,float> measureCache; // bounded measurement cache
     Graphics(){UINT flags=D3D11_CREATE_DEVICE_BGRA_SUPPORT|D3D11_CREATE_DEVICE_SINGLETHREADED;ComPtr<IDXGIFactory6> chooser;ComPtr<IDXGIAdapter1> lowPower;if(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&chooser))))chooser->EnumAdapterByGpuPreference(0,DXGI_GPU_PREFERENCE_MINIMUM_POWER,IID_PPV_ARGS(&lowPower));HRESULT hr=D3D11CreateDevice(lowPower.Get(),lowPower?D3D_DRIVER_TYPE_UNKNOWN:D3D_DRIVER_TYPE_HARDWARE,nullptr,flags,nullptr,0,D3D11_SDK_VERSION,&d3d,nullptr,nullptr);if(FAILED(hr))check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,flags,nullptr,0,D3D11_SDK_VERSION,&d3d,nullptr,nullptr));check(d3d.As(&dxgi));ComPtr<IDXGIAdapter> adapter;check(dxgi->GetAdapter(&adapter));check(adapter->GetParent(IID_PPV_ARGS(&factory)));D2D1_FACTORY_OPTIONS opt={};check(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,__uuidof(ID2D1Factory1),&opt,(void**)&d2factory));check(d2factory->CreateDevice(dxgi.Get(),&d2));d2->SetMaximumTextureMemory(8*1024*1024);check(d2->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,&context));check(DCompositionCreateDevice(dxgi.Get(),IID_PPV_ARGS(&composition)));check(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),(IUnknown**)&write));check(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&wic)));}
     IDWriteTextFormat* font(int size,bool bold=false){int key=size+(bold?1000:0);auto&i=fonts[key];if(!i){check(write->CreateTextFormat(L"Microsoft YaHei UI",nullptr,bold?DWRITE_FONT_WEIGHT_SEMI_BOLD:DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,(FLOAT)size,L"zh-CN",&i));i->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);i->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);DWRITE_TRIMMING tr={DWRITE_TRIMMING_GRANULARITY_CHARACTER,0,0};ComPtr<IDWriteInlineObject> ellipsis;write->CreateEllipsisTrimmingSign(i.Get(),&ellipsis);i->SetTrimming(&tr,ellipsis.Get());}return i.Get();}
+    IDWriteTextFormat* paragraphFont(int size){auto&f=paragraphFonts[size];if(!f){check(write->CreateTextFormat(L"Microsoft YaHei UI",nullptr,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,(FLOAT)size,L"zh-CN",&f));f->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);}return f.Get();}
 };
 inline D2D1_COLOR_F color(float r,float g,float b,float a=1){return D2D1::ColorF(r,g,b,a);}
 inline D2D1_RECT_F box(float x,float y,float w,float h){return D2D1::RectF(x,y,x+w,y+h);}
@@ -56,9 +59,19 @@ struct Surface {
     float width()const{return pw/scale;}float height()const{return ph/scale;}
     void fill(D2D1_RECT_F r,D2D1_COLOR_F c,float radius=0){brush->SetColor(c);if(radius>0)dc->FillRoundedRectangle(D2D1::RoundedRect(r,radius,radius),brush.Get());else dc->FillRectangle(r,brush.Get());}
     void stroke(D2D1_RECT_F r,D2D1_COLOR_F c,float radius=0,float thickness=1){brush->SetColor(c);if(radius>0)dc->DrawRoundedRectangle(D2D1::RoundedRect(r,radius,radius),brush.Get(),thickness);else dc->DrawRectangle(r,brush.Get(),thickness);}
-    float measureText(const std::wstring& s,int size=12,bool bold=false,float maxWidth=4096.f){auto f=g.font(size,bold);ComPtr<IDWriteTextLayout> layout;check(g.write->CreateTextLayout(s.c_str(),(UINT32)s.size(),f,maxWidth,4096.f,&layout));DWRITE_TEXT_METRICS m={};check(layout->GetMetrics(&m));return m.widthIncludingTrailingWhitespace;} 
-    void text(std::wstring s,D2D1_RECT_F r,int size=12,D2D1_COLOR_F c=color(.14f,.26f,.36f),bool bold=false,DWRITE_TEXT_ALIGNMENT align=DWRITE_TEXT_ALIGNMENT_LEADING){auto f=g.font(size,bold);f->SetTextAlignment(align);brush->SetColor(c);dc->DrawTextW(s.c_str(),(UINT32)s.size(),f,r,brush.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);}
-    void paragraph(std::wstring s,D2D1_RECT_F r,int size=12,D2D1_COLOR_F c=color(.14f,.26f,.36f)){if(s.empty())return;ComPtr<IDWriteTextFormat> f;check(g.write->CreateTextFormat(L"Microsoft YaHei UI",nullptr,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,(FLOAT)size,L"zh-CN",&f));f->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);ComPtr<IDWriteTextLayout> layout;check(g.write->CreateTextLayout(s.c_str(),(UINT32)s.size(),f.Get(),r.right-r.left,r.bottom-r.top,&layout));layout->SetTrimming(nullptr,nullptr);brush->SetColor(c);dc->DrawTextLayout(D2D1::Point2F(r.left,r.top),layout.Get(),brush.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);}
+    float measureText(const std::wstring& s,int size=12,bool bold=false,float maxWidth=4096.f){
+        // Bounded memoization: repeated labels/unchanged clipboard queries avoid
+        // recreating an IDWriteTextLayout every paint. Key includes size/bold/maxWidth.
+        int style=(size+(bold?1000:0))*100000+(int)std::lround(maxWidth);
+        auto key=std::make_pair(s,style);
+        auto hit=g.measureCache.find(key);if(hit!=g.measureCache.end())return hit->second;
+        auto f=g.font(size,bold);ComPtr<IDWriteTextLayout> layout;check(g.write->CreateTextLayout(s.c_str(),(UINT32)s.size(),f,maxWidth,4096.f,&layout));DWRITE_TEXT_METRICS m={};check(layout->GetMetrics(&m));float width=m.widthIncludingTrailingWhitespace;
+        if(g.measureCache.size()>=128)g.measureCache.clear();
+        g.measureCache.emplace(std::move(key),width);
+        return width;
+    }
+    void text(const std::wstring& s,D2D1_RECT_F r,int size=12,D2D1_COLOR_F c=color(.14f,.26f,.36f),bool bold=false,DWRITE_TEXT_ALIGNMENT align=DWRITE_TEXT_ALIGNMENT_LEADING){auto f=g.font(size,bold);f->SetTextAlignment(align);brush->SetColor(c);dc->DrawTextW(s.c_str(),(UINT32)s.size(),f,r,brush.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);}
+    void paragraph(const std::wstring& s,D2D1_RECT_F r,int size=12,D2D1_COLOR_F c=color(.14f,.26f,.36f)){if(s.empty())return;auto f=g.paragraphFont(size);ComPtr<IDWriteTextLayout> layout;check(g.write->CreateTextLayout(s.c_str(),(UINT32)s.size(),f,r.right-r.left,r.bottom-r.top,&layout));layout->SetTrimming(nullptr,nullptr);brush->SetColor(c);dc->DrawTextLayout(D2D1::Point2F(r.left,r.top),layout.Get(),brush.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);}
     void line(float x,float y,float x2,float y2,D2D1_COLOR_F c,float thickness=1){brush->SetColor(c);dc->DrawLine(D2D1::Point2F(x,y),D2D1::Point2F(x2,y2),brush.Get(),thickness);}
     void image(ID2D1Bitmap*b,D2D1_RECT_F r,float alpha=1){if(b)dc->DrawBitmap(b,r,alpha,D2D1_INTERPOLATION_MODE_LINEAR);}
     void imageHighQuality(ID2D1Bitmap*b,D2D1_RECT_F r,float alpha=1){if(b)dc->DrawBitmap(b,r,alpha,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);}
@@ -91,9 +104,9 @@ struct Surface {
         if(sidebar)fill(box(2,70,188,h-110),color(.93f,.98f,1,.64f),10);
         fill(box(2,h-38,w-4,36),color(.93f,.98f,1,.68f),12);
     }
-    void caption(std::wstring value,D2D1_RECT_F r,int size=11,DWRITE_TEXT_ALIGNMENT align=DWRITE_TEXT_ALIGNMENT_CENTER){
+    void caption(const std::wstring& value,D2D1_RECT_F r,int size=11,DWRITE_TEXT_ALIGNMENT align=DWRITE_TEXT_ALIGNMENT_CENTER){
         fill(r,color(.94f,.985f,1,.80f),6);
-        text(std::move(value),box(r.left+4,r.top,r.right-r.left-8,r.bottom-r.top),size,color(.12f,.25f,.36f),false,align);
+        text(value,box(r.left+4,r.top,r.right-r.left-8,r.bottom-r.top),size,color(.12f,.25f,.36f),false,align);
     }
     ComPtr<ID2D1Bitmap> icon(HICON h){
         ComPtr<IWICBitmap>w;ComPtr<ID2D1Bitmap>b;if(!h||FAILED(g.wic->CreateBitmapFromHICON(h,&w)))return b;

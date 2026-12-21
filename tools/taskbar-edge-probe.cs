@@ -3,12 +3,24 @@
 // Does not click, change settings, or show/hide any windows.
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 public static class TaskbarEdgeProbe
 {
+    // The native Dock is a transparent, always-visible layered window; its real
+    // revealed state is published in native-state.json (dockVisible = visible
+    // window && reveal > 0.5). Testing IsWindowVisible(dock) here would always be
+    // true on current builds and cannot tell whether the Dock actually appeared.
+    static readonly string StateFile = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "data", "tmp", "native-state.json"));
+    static bool DockRevealed()
+    {
+        try { return Regex.IsMatch(File.ReadAllText(StateFile), "\"dockVisible\":true"); }
+        catch { return false; }
+    }
     [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] struct MonitorInfo { public int Size; public Rect Monitor, Work; public uint Flags; }
@@ -78,7 +90,7 @@ public static class TaskbarEdgeProbe
             Console.WriteLine("{\"taskbars\":[" + string.Join(",", windows) + "]}");
             return 0;
         }
-        IntPtr dock = FindWindow(null, "桌面仓库 Dock");
+        IntPtr dock = FindWindow(null, "桌面仓库 · Dock");
         if (dock == IntPtr.Zero) throw new Exception("Running Dock not found");
         var info = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
         if (!GetMonitorInfo(MonitorFromWindow(dock, 2), ref info)) throw new Exception("Dock monitor not found");
@@ -93,9 +105,9 @@ public static class TaskbarEdgeProbe
                 if (!SetCursorPos(area.Left + (area.Right - area.Left) / 2, area.Top + 180)) throw new Exception("Cannot move pointer away");
                 // Popover dismissal and the Dock hide animation can overlap.
                 // Wait for the actual native hide rather than a fixed delay.
-                for (int waited = 0; waited < 3000 && IsWindowVisible(dock); waited += 40) Thread.Sleep(40);
+                for (int waited = 0; waited < 3000 && DockRevealed(); waited += 40) Thread.Sleep(40);
                 Thread.Sleep(200);
-                if (IsWindowVisible(dock)) throw new Exception("Dock did not auto-hide before edge test; close the application panel/popover first");
+                if (DockRevealed()) throw new Exception("Dock did not auto-hide before edge test; close the application panel/popover first");
                 if (!SetCursorPos(x, area.Bottom - 1)) throw new Exception("Cannot move pointer to edge");
                 int cycleRendered = 0;
                 bool dockAppeared = false;
@@ -108,7 +120,7 @@ public static class TaskbarEdgeProbe
                         if (state != 0) cloaked++;
                         samples++;
                     }
-                    if (IsWindowVisible(dock)) dockAppeared = true;
+                    if (DockRevealed()) dockAppeared = true;
                     Thread.Sleep(16);
                 }
                 if (dockAppeared) revealed++;

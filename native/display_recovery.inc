@@ -73,7 +73,7 @@
             // Build the replacement first so a failed driver allocation leaves
             // the old objects available for the next explicit recovery.
             Graphics replacement;
-            ++iconEpoch;iconPending.clear();iconRetryAt.clear();icons.clear();customIconReady.clear();recycleEmptyIcon.Reset();recycleFullIcon.Reset();wallpaper.Reset();trayBitmaps.clear();dockArtwork=DockArtwork{};genie.reset();
+            ++iconEpoch;iconPending.clear();iconRetryAt.clear();icons.clear();iconLastUsed.clear();customIconReady.clear();recycleEmptyIcon.Reset();recycleFullIcon.Reset();wallpaper.Reset();trayBitmaps.clear();dockArtwork=DockArtwork{};genie.reset();
             for(Window*w:graphicsWindows())w->surface.reset();
             graphics=std::move(replacement);
             for(Window*w:graphicsWindows())if(w->h){w->surface=std::make_unique<Surface>(graphics);w->surface->attach(w->h,w->scale);}
@@ -91,7 +91,7 @@
         try{resetDisplayGraphics();}catch(const std::exception&e){log(std::string("display graphics recovery: ")+e.what());}
         reconcileDisplays();merge();for(auto*d:shellDisplays()){DisplayScope scope(*this,d);chooseMonitor(true);placeTop();}
         for(Window*w:{&panel,&stack,&options,&notifications})clampPanel(*w);
-        shellTaskbars=explorerTaskbars();lastTaskbar=lastTaskbarRepair=taskbarRepairAt=taskbarRepairAfter=dockYieldUntil=0;taskbarRepairPending=false;taskbarRepairDegraded=false;taskbarRepairFailures=0;
+        shellTaskbars=explorerTaskbars();lastTaskbar=lastTaskbarRepair=taskbarRepairAt=taskbarRepairAfter=dockYieldUntil=0;taskbarRepairPending=false;taskbarRepairDegraded=false;taskbarRepairFailures=0;taskbarPresenceKnown=false;taskbarPresenceArmed=false;taskbarPresenceHwnd=nullptr;
         if(safe||!initialized){completeDisplayRecovery(serial);return;}
         // Keep recoveryInProgress while the helper re-registers top-bar AppBars and
         // applies the work area; the syncSystem callback calls completeDisplayRecovery(serial).

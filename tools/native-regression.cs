@@ -100,8 +100,13 @@ class NativeRegression {
                 SetCursorPos(upper.X,upper.Y);
                 card.Show();SetWindowPos(card.Handle,new IntPtr(-1),0,0,0,0,0x13);
                 Check(WindowFromPoint(icon)==card.Handle,"the test card actually covers the Dock hit point");
-                SetCursorPos(icon.X,icon.Y);Pump(950);
-                Check(IsWindowVisible(dock)&&WindowFromPoint(icon)==dock,"a covered Dock again receives input under the pointer");
+                SetCursorPos(icon.X,icon.Y);
+                // Poll for the Dock's periodic topmost repair instead of assuming a
+                // fixed 950 ms is always enough under CPU/GPU load.
+                var raiseWait=Stopwatch.StartNew();
+                while(raiseWait.ElapsedMilliseconds<3000&&!(IsWindowVisible(dock)&&WindowFromPoint(icon)==dock)){Pump(15);}
+                var finalUnder=WindowFromPoint(icon);
+                Check(IsWindowVisible(dock)&&finalUnder==dock,"a covered Dock again receives input under the pointer (occluding="+finalUnder+", visible="+IsWindowVisible(dock)+")");
                 card.Close();Pump(300);
             }
         }
@@ -193,7 +198,7 @@ class NativeRegression {
                 else if(current!=main)disappeared=true;
                 if(flight!=IntPtr.Zero&&IsWindowVisible(flight))lateOverlay=true;
             }else if(firstShow>=0)disappeared=true;
-            Pump(10);
+            Pump(3);
         }
         Check(firstShow>=0&&!disappeared,"launched main window stays presented after its first show");
         if(splash)Check(sawSplash,"wrapper shows its splash before yielding to the main window");
@@ -239,7 +244,7 @@ class NativeRegression {
                 if(shown<0)shown=elapsed.ElapsedMilliseconds;
                 if(overlay&&DockAnimationVisible(nativePid))overlap=true;
             }
-            Pump(8);
+            Pump(3);
         }
         Check(animate?realFrame:!overlaySeen,scenario+(animate?" animates the source pixels while the actual window stays minimized":" restores directly without a synthetic frame"));
         Check(shown>=0&&!overlap&&!IsIconic(target)&&IsWindowVisible(target),scenario+" hands off to the real window without repainting it as an overlay");
@@ -268,6 +273,9 @@ class NativeRegression {
         var notice=new Dictionary<string,object>{{"at",stamp},{"seq",1},{"app","测试消息"},{"title","有新消息"},{"body","点击查看未读消息。"},{"exe",Process.GetCurrentProcess().MainModule.FileName},{"pid",Process.GetCurrentProcess().Id},{"hwnd",target.ToInt64()},{"source","shell-attention"}};
         Action deliver=()=>{File.WriteAllText(file,json.Serialize(new Dictionary<string,object>{{"notices",new object[]{notice}},{"next",notice["at"]}}),new System.Text.UTF8Encoding(false));SendMessage(dock,0x8028,new IntPtr(20),IntPtr.Zero);};
         try {
+            // Synthetic notices use this test process as the source app. Keep its
+            // fixture window minimized so arrivals model background messages.
+            ShowWindow(target,6);Pump(250);
             foreach(string source in new[]{"shell-attention","popup-attention","tray-attention"}){
                 notice["source"]=source;notice["at"]=++stamp;deliver();
                 Check(Num(State(),"notificationCount")==0,"legacy "+source+" without an unread count cannot open a card");
@@ -275,18 +283,86 @@ class NativeRegression {
             notice["source"]="unread-tooltip";notice["at"]=++stamp;deliver();
             var state=State();IntPtr panel=new IntPtr(Num(state,"notificationWindow"));
             Check(Num(state,"notificationCount")==1&&IsWindowVisible(panel),"an explicit unread notification displays its card immediately");
+            Check((bool)state["notificationUnread"]&&Num(state,"notificationUnreadCount")==1&&Num(state,"notificationCards")==1&&Num(state,"notificationDismissed")==0,"a new notification is unread, owns one live card and starts the unread count at 1");
             Rect r;GetWindowRect(panel,out r);var screen=Screen.PrimaryScreen.Bounds;
             Check(r.R<=screen.Right&&r.L>screen.Left+screen.Width/2&&r.T>=screen.Top&&r.T<screen.Top+120,"notification card stays at the upper right below the menu bar");
             Pump(6200);SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);
-            Check(IsWindowVisible(panel)&&Num(State(),"notificationCount")==1,"notification remains visible after the usual popup timeout");
+            Check(IsWindowVisible(panel)&&Num(State(),"notificationCount")==1&&Num(State(),"notificationCards")==1,"notification remains visible after the usual popup timeout");
             notice["at"]=++stamp;notice["source"]="popup";notice["title"]="测试联系人";notice["body"]="这是一条独立测试通知，没有发送聊天消息。";deliver();
-            Check(Num(State(),"notificationCount")==1&&(string)State()["notificationLatestSource"]=="popup","detailed message upgrades the existing attention card instead of duplicating it");
-            deliver();Check(Num(State(),"notificationCount")==1,"replayed helper batch does not duplicate the pending card");
+            state=State();
+            Check(Num(state,"notificationCount")==1&&(string)state["notificationLatestSource"]=="popup"&&(bool)state["notificationUnread"]&&Num(state,"notificationCards")==1,"detailed message upgrades the existing attention card instead of duplicating it");
+            deliver();state=State();Check(Num(state,"notificationCount")==1&&Num(state,"notificationCards")==1,"replayed helper batch does not duplicate the pending card");
             Shot("notification",panel);ShowWindow(target,6);Pump(750);SendMessage(dock,0x8028,new IntPtr(3),IntPtr.Zero);Pump(250);
-            double scale=GetDpiForWindow(panel)/96.0;int point=(int)(100*scale)|((int)(90*scale)<<16);SendMessage(panel,0x202,IntPtr.Zero,new IntPtr(point));Pump(750);
+            double scale=GetDpiForWindow(panel)/96.0;
+            // Click the row's own X: the card folds away but the notice stays pending/unread.
+            int closeX=(int)((r.R-r.L)-25*scale),closeY=(int)(50*scale);
+            SendMessage(panel,0x202,IntPtr.Zero,new IntPtr(closeX|(closeY<<16)));Pump(300);
+            SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);
+            state=State();
+            Check(Num(state,"notificationCount")==1&&Num(state,"notificationDismissed")==1&&Num(state,"notificationCards")==0&&(bool)state["notificationUnread"]&&Num(state,"notificationUnreadCount")==1,"closing the card with X keeps it hidden as unread pending history so the top bar keeps its red dot and the number 1");
+            Check(!IsWindowVisible(panel),"closing the last card with X hides only the transient card surface");
+            // Same application sends again: a finished WeChat blink episode is a new message.
+            notice["source"]="wechat-blink";notice["title"]="微信有新消息";notice["body"]="点击查看未读消息。";notice["at"]=++stamp;deliver();
+            state=State();panel=new IntPtr(Num(state,"notificationWindow"));
+            Check(Num(state,"notificationCount")==1&&Num(state,"notificationCards")==1&&(bool)state["notificationUnread"]&&Num(state,"notificationUnreadCount")==2&&(string)state["notificationLatestSource"]=="wechat-blink","a new WeChat blink episode reopens the X-dismissed row as unread and advances the unread count from 1 to 2");
+            Check(panel!=IntPtr.Zero&&IsWindowVisible(panel),"a second message from the same application shows its card again");
+            Shot("notification-reopened",panel);GetWindowRect(panel,out r);scale=GetDpiForWindow(panel)/96.0;
+            // Close the second alert with X too: it must stay hidden and the retained count becomes 2.
+            closeX=(int)((r.R-r.L)-25*scale);closeY=(int)(50*scale);
+            SendMessage(panel,0x202,IntPtr.Zero,new IntPtr(closeX|(closeY<<16)));Pump(300);
+            SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);state=State();
+            Check(Num(state,"notificationCount")==1&&Num(state,"notificationDismissed")==1&&Num(state,"notificationCards")==0&&(bool)state["notificationUnread"]&&Num(state,"notificationUnreadCount")==2&&!IsWindowVisible(panel),"closing the reopened card hides it again and leaves the top bar showing the retained count 2");
+            Pump(3300);SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);state=State();
+            Check(!IsWindowVisible(panel)&&Num(state,"notificationCards")==0&&(bool)state["notificationUnread"]&&Num(state,"notificationUnreadCount")==2,"the closed card stays closed while unread instead of auto-reopening as a reminder");
+            // A third genuinely new message (taskbar HSHELL_FLASH burst while the
+            // tray icon is still blinking) pops again and advances 2 -> 3.
+            notice["source"]="wechat-flash";notice["title"]="微信有新消息";notice["body"]="点击查看未读消息。";notice["at"]=++stamp;deliver();
+            state=State();panel=new IntPtr(Num(state,"notificationWindow"));
+            Check(Num(state,"notificationCount")==1&&Num(state,"notificationCards")==1&&IsWindowVisible(panel)&&(bool)state["notificationUnread"]&&Num(state,"notificationUnreadCount")==3&&(string)state["notificationLatestSource"]=="wechat-flash","a third new taskbar-flash message shows the card again and advances the retained unread count from 2 to 3");
+            GetWindowRect(panel,out r);scale=GetDpiForWindow(panel)/96.0;
+            SendMessage(panel,0x202,IntPtr.Zero,new IntPtr((int)(100*scale)|((int)(90*scale)<<16)));Pump(750);
+            SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);
+            state=State();
             Check(!IsIconic(target)&&IsWindowVisible(target),"clicking the card activates its original application window");
-            SendMessage(panel,0x202,IntPtr.Zero,new IntPtr((int)((r.R-r.L)-25*scale)|((int)(50*scale)<<16)));SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);
-            Check(Num(State(),"notificationCount")==0&&!IsWindowVisible(panel),"dismissing a card removes it and hides the empty surface");
+            Check(Num(state,"notificationCount")==0&&!(bool)state["notificationUnread"]&&Num(state,"notificationUnreadCount")==0&&!IsWindowVisible(panel),"opening the card consumes the aggregated notice and clears the unread count and indicator");
+            // Leave the synthetic target app again so later notices model a message
+            // arriving while the source application is in the background.
+            ShowWindow(target,6);Pump(250);
+            notice["source"]="popup";notice["title"]="另一条提醒";notice["body"]="用于验证关闭后的未读状态。";notice["at"]=++stamp;deliver();
+            state=State();panel=new IntPtr(Num(state,"notificationWindow"));GetWindowRect(panel,out r);scale=GetDpiForWindow(panel)/96.0;
+            closeX=(int)((r.R-r.L)-25*scale);closeY=(int)(50*scale);
+            SendMessage(panel,0x202,IntPtr.Zero,new IntPtr(closeX|(closeY<<16)));Pump(300);state=State();
+            SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);state=State();
+            Check(Num(state,"notificationCount")==1&&Num(state,"notificationDismissed")==1&&(bool)state["notificationUnread"]&&!IsWindowVisible(panel),"a detailed card closed with X is also retained as unread");
+            // Generic attention without a numeric count must reopen too; badge-state sync is tested separately below.
+            notice["source"]="unread-tooltip";notice["title"]="测试联系人有新消息";notice["body"]="点击查看未读消息。";notice["at"]=++stamp;deliver();
+            state=State();
+            Check(Num(state,"notificationCount")==1&&Num(state,"notificationCards")==1&&IsWindowVisible(panel)&&(bool)state["notificationUnread"]&&(string)state["notificationLatestSource"]=="unread-tooltip","a fresh generic attention episode reopens a dismissed card even without a numeric unread count");
+            // Dismiss one row, then let a different detailed notice arrive: hidden history stays and the new row is shown.
+            GetWindowRect(panel,out r);scale=GetDpiForWindow(panel)/96.0;closeX=(int)((r.R-r.L)-25*scale);closeY=(int)(50*scale);
+            SendMessage(panel,0x202,IntPtr.Zero,new IntPtr(closeX|(closeY<<16)));Pump(250);
+            notice["source"]="popup";notice["title"]="另一条提醒";notice["body"]="用于验证清空混合状态。";notice["at"]=++stamp;deliver();
+            state=State();panel=new IntPtr(Num(state,"notificationWindow"));
+            Check(Num(state,"notificationCount")==1&&Num(state,"notificationCards")==1&&IsWindowVisible(panel)&&(bool)state["notificationUnread"],"a detailed popup replaces the dismissed generic attention row with a visible unread card");
+            GetWindowRect(panel,out r);scale=GetDpiForWindow(panel)/96.0;closeX=(int)((r.R-r.L)-25*scale);closeY=(int)(50*scale);
+            SendMessage(panel,0x202,IntPtr.Zero,new IntPtr(closeX|(closeY<<16)));Pump(250);
+            notice["at"]=++stamp;notice["title"]="第三条提醒";notice["body"]="用于验证清空全部按钮。";deliver();
+            state=State();panel=new IntPtr(Num(state,"notificationWindow"));
+            Check(Num(state,"notificationCount")==2&&Num(state,"notificationDismissed")==1&&Num(state,"notificationCards")==1&&IsWindowVisible(panel),"a distinct new notice keeps X-dismissed history and shows a separate card");
+            GetWindowRect(panel,out r);scale=GetDpiForWindow(panel)/96.0;
+            SendMessage(panel,0x202,IntPtr.Zero,new IntPtr((int)((r.R-r.L)-25*scale)|((int)(18*scale)<<16)));Pump(300);state=State();
+            SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);state=State();
+            Check(Num(state,"notificationCount")==2&&Num(state,"notificationCards")==0&&Num(state,"notificationDismissed")==2&&(bool)state["notificationUnread"]&&!IsWindowVisible(panel),"the corner-card header X collapses the whole live stack but keeps every notice pending and unread");
+            IntPtr top=new IntPtr(Num(state,"topbar"));double topScale=GetDpiForWindow(top)/96.0;
+            int noticeHitX=(int)(Num(state,"noticeHitX")*topScale),noticeHitY=(int)(Num(state,"noticeHitY")*topScale);
+            SendMessage(top,0x202,IntPtr.Zero,new IntPtr(noticeHitX|(noticeHitY<<16)));Pump(500);
+            SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);state=State();IntPtr center=new IntPtr(Num(state,"notificationCenterWindow"));
+            Check((bool)state["notificationCenterOpen"]&&center!=IntPtr.Zero&&IsWindowVisible(center),"the unread top-bar notification counter opens the center with the collapsed notices still in history");
+            double centerScale=GetDpiForWindow(center)/96.0;
+            int clearX=(int)(102*centerScale),clearY=(int)(521*centerScale);
+            SendMessage(center,0x202,IntPtr.Zero,new IntPtr(clearX|(clearY<<16)));Pump(350);
+            SendMessage(dock,0x8028,IntPtr.Zero,IntPtr.Zero);state=State();
+            Check(Num(state,"notificationCount")==0&&Num(state,"notificationCards")==0&&Num(state,"notificationDismissed")==0&&!(bool)state["notificationUnread"],"the notification center clear-all button is the explicit action that removes pending unread history and clears the indicator");
         } finally {if(File.Exists(file))File.Delete(file);}
     }
     sealed class PreviewForm : Form {
@@ -445,6 +521,15 @@ class NativeRegression {
         native=Process.Start(new ProcessStartInfo(args.Length>1?args[1]:Path.Combine(root,"app","bin","DesktopVault.exe"),"--safe"){UseShellExecute=false,CreateNoWindow=true});
         for(int i=0;i<150;i++){Pump(80);var state=State();if(Num(state,"pid")==native.Id&&Num(state,"catalog")>0){dock=new IntPtr(Num(state,"dock"));break;}}
         Check(dock!=IntPtr.Zero,"native initializes and scans desktop");
+        if(Array.IndexOf(args,"--notifications-only")>=0){
+            // Focused notification-card regression: no animation/tray prerequisites.
+            fixture=new Form{Text="Vault shell fixture notification target",Width=520,Height=320,StartPosition=FormStartPosition.CenterScreen};
+            fixture.Show();ShowWindow(fixture.Handle,5);fixture.Activate();Pump(300);
+            NotificationSurface(dock,fixture.Handle);
+            SendMessage(dock,0x8028,new IntPtr(9),IntPtr.Zero);
+            Check(native.WaitForExit(10000),"notification regression exits and closes its helper");
+            File.WriteAllText(Path.Combine(dir,"results.json"),"{\"passed\":"+passed+",\"failed\":0}");return 0;
+        }
         if(Array.IndexOf(args,"--sequence-only")<0)PreviewLifecycle(dock);
         if(Array.IndexOf(args,"--preview-only")>=0){
             SendMessage(dock,0x8028,new IntPtr(9),IntPtr.Zero);

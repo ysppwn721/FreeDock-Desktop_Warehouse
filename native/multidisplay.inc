@@ -115,4 +115,4 @@
             Json apps=Json::Array{};for(auto&i:d->items){Json a=Json::Object{};a["path"]=utf8(i.path);a["windows"]=(int)i.windows.size();a["pinned"]=i.pinned;writeDockProgress(a,i);a["hitX"]=(int)((i.hit.left+i.hit.right)*d->dock.scale/2);a["hitY"]=(int)((i.hit.top+i.hit.bottom)*d->dock.scale/2);apps.items().push_back(a);}x["items"]=apps;list.items().push_back(x);
         }j["displays"]=list;
     }
-    std::vector<Window*> graphicsWindows(){std::vector<Window*> out{&panel,&stack,&options,&notifications,&calendarWindow,&controlWindow,&trayWindow,&resourcesWindow,&clipboardWindow,&notificationCenterWindow};for(auto*d:shellDisplays()){out.push_back(&d->dock);out.push_back(&d->top);}return out;}
+    std::vector<Window*> graphicsWindows(){std::vector<Window*> out{&panel,&stack,&options,&notifications,&calendarWindow,&controlWindow,&trayWindow,&resourcesWindow,&clipboardWindow,&notificationCenterWindow,&shelfWindow};for(auto*d:shellDisplays()){out.push_back(&d->dock);out.push_back(&d->top);}return out;}

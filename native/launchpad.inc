@@ -1,7 +1,21 @@
+static uint64_t launchpadShortcutStamp(){
+    uint64_t stamp=0;
+    std::vector<std::wstring> roots={known(FOLDERID_StartMenu),known(FOLDERID_CommonStartMenu),known(FOLDERID_Desktop),known(FOLDERID_PublicDesktop)};
+    auto fold=[&](const fs::path&dir){
+        std::error_code ec;auto t=fs::last_write_time(dir,ec);if(ec)return;
+        uint64_t v=(uint64_t)t.time_since_epoch().count();
+        stamp^=v+0x9e3779b97f4a7c15ULL+(stamp<<6)+(stamp>>2);
+    };
+    for(auto&base:roots){
+        if(base.empty())continue;
+        fold(fs::path(base));fold(fs::path(base)/L"Programs");
+    }
+    return stamp;
+}
     void scanApps(){
         if(appsBusy||quitting)return;cancelAppDrag();appsBusy=true;paint(panel);
-        worker.add([this]{auto at=now();std::vector<InstalledApp> result;try{result=scanInstalledApps();}catch(const std::exception&e){auto error=wide(e.what());post([this,error]{appsBusy=false;message(L"读取应用列表失败："+error);});return;}int elapsed=(int)(now()-at);post([this,result=std::move(result),elapsed]()mutable{
-            cancelAppDrag();applications=std::move(result);appsBusy=false;appsLoaded=true;appsScannedAt=now();appScanMs=elapsed;filterApps();merge();dump();
+        worker.add([this]{auto at=now();std::vector<InstalledApp> result;try{result=scanInstalledApps();}catch(const std::exception&e){auto error=wide(e.what());post([this,error]{appsBusy=false;message(L"读取应用列表失败："+error);});return;}auto signature=launchpadShortcutStamp();int elapsed=(int)(now()-at);post([this,result=std::move(result),elapsed,signature]()mutable{
+            cancelAppDrag();applications=std::move(result);appsBusy=false;appsLoaded=true;appsScannedAt=now();appScanMs=elapsed;appScanStamp=signature;filterApps();merge();dump();
         });});
     }
     const InstalledApp* installedApp(const std::wstring&path)const{auto key=pathKey(path);for(auto&a:applications){if(pathKey(a.entry.path)==key)return &a;for(auto&alias:a.aliases)if(pathKey(alias)==key)return &a;}return nullptr;}
@@ -49,7 +63,7 @@
     void appSectionSelect(const std::wstring&id){appFolder.clear();appSection=id;filterApps();}
     void setPanelMode(bool apps){
         cancelAppDrag();launchpad=apps;appFolder.clear();query.clear();if(search){SetWindowTextW(search,L"");SendMessageW(search,EM_SETCUEBANNER,TRUE,(LPARAM)(apps?L"搜索应用名称、分类…":L"搜索桌面、书签；> 系统命令 · f 文件索引 · = 计算"));if(IsWindowVisible(panel.h))SetFocus(search);}
-        if(apps){filterApps();if(!appsLoaded||now()-appsScannedAt>60000)scanApps();}else{ensureBookmarks();filter();}paint(panel);
+        if(apps){filterApps();if(!appsLoaded||now()-appsScannedAt>600000||appScanStamp!=launchpadShortcutStamp())scanApps();}else{ensureBookmarks();filter();}paint(panel);
     }
     void showLaunchpad(){togglePanel(true);}
     int appPages()const{return std::max(1,((int)appVisible.size()+appPageSize-1)/appPageSize);}

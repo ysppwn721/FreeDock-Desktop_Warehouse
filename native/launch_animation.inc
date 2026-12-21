@@ -166,8 +166,8 @@
             }
         }
     }
-    bool updateGridHover(){bool changed=false;gridAnimating=false;HWND under=GetAncestor(WindowFromPoint(cursor),GA_ROOT);
+    bool updateGridHover(float frameDtSeconds){bool changed=false;gridAnimating=false;HWND under=GetAncestor(WindowFromPoint(cursor),GA_ROOT);float gridBlend=1.f-std::exp(-frameDtSeconds/0.0449f);
         for(Window*w:{&panel,&stack}){int target=-1;if(w->h&&IsWindowVisible(w->h)&&under==w->h&&!(w==&panel&&appDragging)&&flag("dockMagnify")){POINT p=cursor;ScreenToClient(w->h,&p);for(auto&hit:gridHits[w->kind])if(contains(hit.rect,p.x/w->scale,p.y/w->scale)){target=hit.index;break;}}
-            if(target>=0)gridZoom.try_emplace({w->kind,target},0.f);bool repaint=false;for(auto it=gridZoom.begin();it!=gridZoom.end();){if(it->first.first!=w->kind){++it;continue;}float desired=it->first.second==target?1.f:0.f;float&value=it->second;float before=value;value+=(desired-value)*.30f;if(std::abs(desired-value)<.006f)value=desired;if(value!=before){gridAnimating=true;repaint=true;}if(value==0)it=gridZoom.erase(it);else ++it;}if(repaint){paint(*w);changed=true;}
+            if(target>=0)gridZoom.try_emplace({w->kind,target},0.f);bool repaint=false;for(auto it=gridZoom.begin();it!=gridZoom.end();){if(it->first.first!=w->kind){++it;continue;}float desired=it->first.second==target?1.f:0.f;float&value=it->second;float before=value;value+=(desired-value)*gridBlend;if(std::abs(desired-value)<.006f)value=desired;if(value!=before){gridAnimating=true;repaint=true;}if(value==0)it=gridZoom.erase(it);else ++it;}if(repaint){paint(*w);changed=true;}
         }return changed;
     }

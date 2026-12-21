@@ -1,5 +1,5 @@
     uint64_t trayHideAt=0,trayClickCount=0;bool trayIgnoreRelease=false;std::string trayLastButton;
-    void closePopovers(HWND except=nullptr){trayContext=false;trayContextLowered=false;trayHideAt=0;for(Window*w:{&calendarWindow,&controlWindow,&trayWindow,&resourcesWindow,&clipboardWindow,&notificationCenterWindow})if(w->h&&w->h!=except)ShowWindow(w->h,SW_HIDE);}
+    void closePopovers(HWND except=nullptr){trayContext=false;trayContextLowered=false;trayHideAt=0;for(Window*w:{&calendarWindow,&controlWindow,&trayWindow,&resourcesWindow,&clipboardWindow,&notificationCenterWindow,&shelfWindow})if(w->h&&w->h!=except)ShowWindow(w->h,SW_HIDE);}
     static constexpr int ControlWidth=404,ControlHeight=650;
     float controlScale(float dpiScale,const RECT& work)const{
         return std::min({dpiScale,(work.right-work.left-16.f)/ControlWidth,(work.bottom-work.top-16.f)/ControlHeight});

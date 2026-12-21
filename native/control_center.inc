@@ -147,7 +147,13 @@
         if(controlFixture)return;if(quickBusy||quickWrite){quickRefreshPending=true;quickScanPending=quickScanPending||scan;return;}quickRefreshPending=false;scan=scan||quickScanPending;quickScanPending=false;quickBusy=true;lastQuick=now();auto epoch=quickEpoch;auto page=controlViewName();if(scan)wifiScanRefreshAt=now()+2200;
         auto monitorName=displayName(MonitorFromWindow(controlWindow.h,MONITOR_DEFAULTTOPRIMARY));
         controlTasks(controlWorker).add([this,scan,page,epoch,monitorName]{Json state=Json::Object{},networks;
-            try{state["output"]=audioState();state["brightness"]=displayBrightness(monitorName);post([this,epoch,output=state["output"],brightness=state["brightness"]]{
+            try{state["output"]=audioState();
+                // Hardware-only brightness (WMI for internal panels, DDC/CI for external
+                // monitors). The previous software dim overlay was removed because it only
+                // darkens the composited frame, does not reduce LCD backlight power, and
+                // could mask the real hardware brightness level from the slider.
+                state["brightness"]=displayBrightness(monitorName);
+                post([this,epoch,output=state["output"],brightness=state["brightness"]]{
                 if(epoch!=quickEpoch||controlFixture)return;
                 quick["output"]=output;quick["brightness"]=brightness;
                 quick["audio"]=output["available"];quick["volume"]=output["level"];quick["muted"]=output["muted"];

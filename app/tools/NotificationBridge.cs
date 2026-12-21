@@ -11,6 +11,11 @@ using System.Windows.Automation;
 public static partial class DesktopIcons
 {
     private static IntPtr notificationHwnd, notificationShowHook;
+    [DllImport("user32.dll")] private static extern bool RegisterShellHookWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool DeregisterShellHookWindow(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern uint RegisterWindowMessage(string name);
+    private static uint notificationShellMessage;
+    private static bool notificationShellHooked;
     private static Thread notificationThread;
     private static ThWndProcDelegate notificationProc;
     private static WindowEventCallback notificationEvent;
@@ -20,6 +25,7 @@ public static partial class DesktopIcons
     private sealed class AttentionState { public long Seen; }
     private static readonly Dictionary<string, AttentionState> notificationAttention = new Dictionary<string, AttentionState>();
     private static readonly Dictionary<long, long> notificationPopupSeen = new Dictionary<long, long>();
+    private static long notificationLastFlash, notificationLastWechatAlert;
     private static long NotificationNow() { return (DateTime.UtcNow.Ticks - 621355968000000000L) / 10000; }
     private static bool NotificationAllowed(string exe)
     {
@@ -68,7 +74,7 @@ public static partial class DesktopIcons
         lock (trayHostLock) {
             long stamp = Math.Max(NotificationNow(), trayHostLastNoticeTime + 1);
             foreach (TrayNotice old in trayHostNotices)
-                if (old.Pid == pid && old.Exe == exe && old.Title == title && old.Body == body && stamp - old.Time < 3000) return true;
+                if (source != "wechat-blink" && source != "wechat-flash" && old.Pid == pid && old.Exe == exe && old.Title == title && old.Body == body && stamp - old.Time < 3000) return true;
             trayHostLastNoticeTime = stamp;
             trayHostNotices.Add(new TrayNotice { Sequence = ++trayHostNoticeSequence, Time = stamp, Owner = owner, Uid = uid,
                 Pid = pid, App = app, Exe = exe, Title = title, Body = body, Source = source, Key = NotificationTrayKey(owner, uid), UnreadCount = unreadCount });
@@ -143,10 +149,81 @@ public static partial class DesktopIcons
         if (!NotificationAllowed(entry.NotificationExe)) return;
         string tip = (entry.Tip ?? "").ToLowerInvariant();
         int unread=NotificationUnreadCount(tip);
+        if (unread < 0) {
+            string n = Path.GetFileNameWithoutExtension(entry.NotificationExe ?? "").ToLowerInvariant();
+            if (n == "weixin" || n == "wechat") {
+                var nm = Regex.Match(tip, @"^[^（(]*[（(]\s*(\d{1,6})\s*[)）]");
+                if (nm.Success) int.TryParse(nm.Groups[1].Value, out unread);
+            }
+        }
         NotificationBadgeState(entry,unread);
         bool hasUnread = unread > 0 || (unread < 0 && NotificationUnreadLabel(tip, entry.NotificationExe));
         if (hasUnread && !entry.HasUnreadTip) NotificationAttention(entry, unread);
         entry.HasUnreadTip = hasUnread;
+    }
+    private static void NotificationTrayIconChanged(TrayHostEntry entry)
+    {
+        if (entry.NotificationExe == null) entry.NotificationExe = TrayHostExe(entry.Hwnd);
+        string exe = entry.NotificationExe ?? "";
+        string name = Path.GetFileNameWithoutExtension(exe).ToLowerInvariant();
+        bool chat = name == "weixin" || name == "wechat";
+        if (!chat) return;
+        string tipLower = (entry.Tip ?? "").ToLowerInvariant();
+        if (tipLower.Contains("登录") || tipLower.Contains("login") || tipLower.Contains("sign in")) return;
+        // WeChat's tray icon alternates HICON/NULL every ~500ms for as long as
+        // anything is unread, and a follow-up message does not disturb that
+        // cadence. The icon is therefore only a fallback for the first/unseen
+        // unread state. Individual new messages while the icon is already
+        // blinking are carried by HSHELL_FLASH (see NotificationShellFlash).
+        uint pid = entry.OwnerPid, foreground = 0; GetWindowThreadProcessId(GetForegroundWindow(), out foreground);
+        long now = NotificationNow();
+        long gap = entry.LastBlinkSignal == 0 ? -1 : now - entry.LastBlinkSignal;
+        bool newEpisode = entry.LastBlinkSignal == 0 || gap >= 1200;
+        entry.LastBlinkSignal = now;
+        if (!newEpisode) return;
+        if (pid != 0 && pid == foreground) return; // user is looking at the chat window
+        // The shell flash and first tray frame usually arrive within half a
+        // second for the same message. Emit one alert, not two.
+        if (notificationLastWechatAlert != 0 && now - notificationLastWechatAlert < 2000) return;
+        notificationLastWechatAlert = now;
+        ++notificationSignals;
+        string app = NotificationApp(exe);
+        NotificationRecord(entry.Hwnd, entry.Uid, app + "有新消息", "点击查看未读消息。", "wechat-blink", exe, app, -1);
+    }
+    private static void NotificationShellFlash(IntPtr hwnd)
+    {
+        if (notificationHwnd == IntPtr.Zero || hwnd == IntPtr.Zero) return;
+        string exe = TrayHostExe(hwnd);
+        if (!NotificationAllowed(exe)) return;
+        string name = Path.GetFileNameWithoutExtension(exe ?? "").ToLowerInvariant();
+        if (name != "weixin" && name != "wechat") return;
+        uint pid = ThPid(hwnd), foreground = 0; GetWindowThreadProcessId(GetForegroundWindow(), out foreground);
+        long now = NotificationNow();
+        lock (trayHostLock) {
+            string tip = "";
+            IntPtr owner = hwnd; uint uid = 0;
+            foreach (TrayHostEntry entry in trayHostEntries) {
+                string entryExe = entry.NotificationExe;
+                if (string.IsNullOrEmpty(entryExe)) continue;
+                if (!string.Equals(Path.GetFileName(entryExe), Path.GetFileName(exe), StringComparison.OrdinalIgnoreCase)) continue;
+                tip = entry.Tip ?? ""; owner = entry.Hwnd; uid = entry.Uid; break;
+            }
+            string tipLower = tip.ToLowerInvariant();
+            if (tipLower.Contains("登录") || tipLower.Contains("login") || tipLower.Contains("sign in")) return;
+            // One WeChat message calls FlashWindowEx with a four-pulse burst;
+            // the shell reports each pulse as HSHELL_FLASH about 0.62s apart.
+            // A later message starts a fresh burst after the previous pulse
+            // (>=1.12s in the captured trace). Collapse pulses of one burst and
+            // always refresh the watermark so a long burst cannot drift into
+            // repeated alerts. HSHELL_REDRAW packets are ignored by the caller.
+            if (notificationLastFlash != 0 && now - notificationLastFlash < 900) { notificationLastFlash = now; return; }
+            notificationLastFlash = now;
+            if (pid != 0 && pid == foreground) return; // already looking at the chat
+            notificationLastWechatAlert = now;
+            ++notificationSignals;
+            string app = NotificationApp(exe);
+            NotificationRecord(owner, uid, app + "有新消息", "点击查看未读消息。", "wechat-flash", exe, app, -1);
+        }
     }
     private static string TrayHostNotifications(string[] args)
     {
@@ -169,13 +246,14 @@ public static partial class DesktopIcons
     }
     private static string NotificationStatus()
     {
-        return "{\"running\":" + (notificationHwnd != IntPtr.Zero ? "true" : "false") + ",\"shell\":false"
+        return "{\"running\":" + (notificationHwnd != IntPtr.Zero ? "true" : "false") + ",\"shell\":" + (notificationShellHooked ? "true" : "false")
             + ",\"popupHook\":" + (notificationShowHook != IntPtr.Zero ? "true" : "false") + ",\"attentionSignals\":" + Interlocked.Read(ref notificationSignals)
             + ",\"popupSignals\":" + Interlocked.Read(ref notificationPopups) + ",\"popupError\":\"" + JsonEscape(notificationPopupError) + "\"}";
     }
     private static void NotificationShowEvent(IntPtr hook, uint e, IntPtr hwnd, int objectId, int child, uint thread, uint time)
     {
-        if (notificationHwnd == IntPtr.Zero || objectId != 0 || child != 0 || !NotificationPopupCandidate(hwnd)) return;
+        if (notificationHwnd == IntPtr.Zero || objectId != 0 || child != 0) return;
+        if (!NotificationPopupCandidate(hwnd)) return;
         lock (notificationPopupSeen) {
             long stamp = NotificationNow(), previous;
             if (notificationPopupSeen.TryGetValue(hwnd.ToInt64(), out previous) && stamp - previous < 1500) return;
@@ -194,14 +272,20 @@ public static partial class DesktopIcons
         var cls = new StringBuilder(128); GetClassName(hwnd, cls, cls.Capacity); string name = cls.ToString().ToLowerInvariant();
         bool named = name.Contains("notification") || name.Contains("toast");
         bool shell = name == "windows.ui.core.corewindow" || name.Contains("xamlexplorerhostislandwindow");
-        if (!named && !shell) return false;
+        // WeChat 4.x renders its message card with Qt tool windows whose class
+        // name contains neither "notification" nor "toast". Allow small Qt tool
+        // windows in a screen corner for Weixin/WeChat; UIA text when present is
+        // used as the card title/body, otherwise a generic message notice is made.
+        bool chatQt = name.StartsWith("qt") && (GetWindowLong(hwnd, -20) & 0x80) != 0;
+        if (!named && !shell && !chatQt) return false;
         if ((GetWindowLong(hwnd, -16) & 0x40000000) != 0) return false;
         string exe = TrayHostExe(hwnd);
+        string file = Path.GetFileNameWithoutExtension(exe).ToLowerInvariant();
+        if (chatQt && !(file == "weixin" || file == "wechat")) return false;
         var screen = System.Windows.Forms.Screen.FromHandle(hwnd).WorkingArea;
         bool corner = rect.Right >= screen.Right - 120 && (rect.Bottom >= screen.Bottom - 160 || rect.Top <= screen.Top + 160);
         if (!named && !corner) return false;
-        if (NotificationAllowed(exe)) return named;
-        string file = Path.GetFileNameWithoutExtension(exe).ToLowerInvariant();
+        if (NotificationAllowed(exe)) return named || chatQt;
         return shell && (file == "shellexperiencehost" || file == "sihost" || file == "explorer");
     }
     private static void NotificationReadPopup(IntPtr hwnd)
@@ -231,13 +315,28 @@ public static partial class DesktopIcons
             }
         }
         text.RemoveAll(delegate(string value) { return string.Equals(value, app, StringComparison.OrdinalIgnoreCase); });
-        if (text.Count == 0 || notificationHwnd == IntPtr.Zero) return;
+        if (notificationHwnd == IntPtr.Zero) return;
+        if (text.Count == 0) {
+            string fname = Path.GetFileNameWithoutExtension(exe ?? "").ToLowerInvariant();
+            if (app.Length > 0 && (fname == "weixin" || fname == "wechat")) {
+                // Qt message cards may not expose any UIA text; still surface a
+                // generic attention card instead of silently dropping the event.
+                ++notificationPopups;
+                NotificationRecord(owner, uid, app + "有新消息", "点击查看未读消息。", "popup", exe, app, -1);
+            }
+            return;
+        }
         ++notificationPopups; string title = text[0]; text.RemoveAt(0);
         NotificationRecord(owner, uid, title, string.Join("\n", text.ToArray()), "popup", exe, app);
     }
     private static IntPtr NotificationWndProc(IntPtr hwnd, uint msg, IntPtr w, IntPtr l)
     {
         try {
+            if (notificationShellMessage != 0 && msg == notificationShellMessage) {
+                uint code = (uint)w.ToInt64();
+                if (code == 0x8006) NotificationShellFlash(l); // HSHELL_FLASH: taskbar button requests attention
+                return IntPtr.Zero;
+            }
             if (msg == ThWmClose) { DestroyWindow(hwnd); return IntPtr.Zero; }
             if (msg == ThWmDestroy) { PostQuitMessage(0); return IntPtr.Zero; }
         } catch { }
@@ -264,9 +363,12 @@ public static partial class DesktopIcons
                     notificationHwnd = hwnd;
                     notificationEvent = new WindowEventCallback(NotificationShowEvent);
                     notificationShowHook = SetWinEventHook(0x8002, 0x8002, IntPtr.Zero, notificationEvent, 0, 0, 2);
+                    notificationShellMessage = RegisterWindowMessage("SHELLHOOK");
+                    if (notificationShellMessage != 0) notificationShellHooked = RegisterShellHookWindow(hwnd);
                     ready.Set(); ThMsg message; while (GetMessageW(out message, IntPtr.Zero, 0, 0) > 0) { TranslateMessage(ref message); DispatchMessageW(ref message); }
                 } catch { } finally {
                     if (notificationShowHook != IntPtr.Zero) UnhookWinEvent(notificationShowHook); notificationShowHook = IntPtr.Zero;
+                    if (notificationShellHooked && IsWindow(hwnd)) DeregisterShellHookWindow(hwnd); notificationShellHooked = false;
                     if (IsWindow(hwnd)) DestroyWindow(hwnd);
                     notificationHwnd = IntPtr.Zero; ready.Set(); UnregisterClassW(cls, GetModuleHandleW(null));
                 }

@@ -68,6 +68,19 @@ inline bool shellTaskbarOnscreen(HWND h){
     bool horizontal=(r.right-r.left)>=(r.bottom-r.top);
     return (horizontal?visibleH:visibleW)>=minThickness;
 }
+// An auto-hide taskbar can be IsWindowVisible()==true while only its 2-DIP
+// activation strip intersects the monitor. shellTaskbarOnscreen() correctly
+// calls that state "not on screen" for side-by-side exclusion, but Explorer
+// will still slide that armed strip up when the pointer reaches the bottom
+// edge. Replacement mode must actively disarm it (helper taskbar-hide), not
+// leave it waiting to steal the user's first hover from our Dock.
+inline bool shellTaskbarArmed(HWND h){
+    if(!h||!IsWindow(h)||!IsWindowVisible(h))return false;
+    DWORD cloaked=0;if(SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloaked,sizeof(cloaked)))&&cloaked)return false;
+    RECT r={},intersection={};if(!GetWindowRect(h,&r))return false;
+    MONITORINFO mi={sizeof(mi)};if(!GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&mi))return false;
+    return IntersectRect(&intersection,&r,&mi.rcMonitor)&&intersection.right>intersection.left&&intersection.bottom>intersection.top;
+}
 inline bool nativeTrayFlyoutVisible(){
     DWORD pid=explorerShellPid();
     for(auto name:{L"TopLevelWindowForOverflowXamlIsland",L"NotifyIconOverflowWindow"})
