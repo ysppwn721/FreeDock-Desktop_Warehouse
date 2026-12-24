@@ -38,26 +38,26 @@ struct DockArtwork {
     void draw(Surface&s,D2D1_RECT_F r,DockGlyph glyph){
         prepare(s);D2D1::Matrix3x2F previous;s.dc->GetTransform(&previous);
         s.dc->SetTransform(D2D1::Matrix3x2F::Scale((r.right-r.left)/32,(r.bottom-r.top)/32)*D2D1::Matrix3x2F::Translation(r.left,r.top)*previous);
-        s.fill(box(1,2,30,29),color(.12f,.35f,.56f,.15f),7.5f);
+        s.fillRaw(box(1,2,30,29),color(.12f,.35f,.56f,.15f),7.5f);
         s.dc->FillRoundedRectangle(D2D1::RoundedRect(box(1,.5f,30,30),7.5f,7.5f),blue.Get());
-        s.stroke(box(1.4f,.9f,29.2f,29.2f),color(1,1,1,.55f),7.1f,.7f);
-        s.stroke(box(2.1f,1.6f,27.8f,27.8f),color(1,1,1,.12f),6.5f,.6f);
+        s.strokeRaw(box(1.4f,.9f,29.2f,29.2f),color(1,1,1,.55f),7.1f,.7f);
+        s.strokeRaw(box(2.1f,1.6f,27.8f,27.8f),color(1,1,1,.12f),6.5f,.6f);
         if(glyph==DockGlyph::Warehouse){
             s.brush->SetColor(color(.98f,1,1));s.dc->FillGeometry(whale.Get(),s.brush.Get());
             s.brush->SetColor(color(.63f,.85f,.98f));s.dc->FillGeometry(fin.Get(),s.brush.Get());
             s.brush->SetColor(color(.16f,.37f,.55f));s.dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(9.0f,17.9f),.8f,.8f),s.brush.Get());
-            s.line(5.3f,20.4f,8.0f,20.4f,color(.34f,.63f,.79f,.6f),.7f);
-            s.line(11.6f,12.0f,11.6f,9.2f,color(1,1,1,.88f),1.2f);
-            s.line(11.6f,9.2f,9.6f,7.7f,color(1,1,1,.88f),1.2f);
-            s.line(11.6f,9.2f,13.5f,7.7f,color(1,1,1,.88f),1.2f);
+            s.lineRaw(5.3f,20.4f,8.0f,20.4f,color(.34f,.63f,.79f,.6f),.7f);
+            s.lineRaw(11.6f,12.0f,11.6f,9.2f,color(1,1,1,.88f),1.2f);
+            s.lineRaw(11.6f,9.2f,9.6f,7.7f,color(1,1,1,.88f),1.2f);
+            s.lineRaw(11.6f,9.2f,13.5f,7.7f,color(1,1,1,.88f),1.2f);
             s.brush->SetColor(color(1,1,1,.8f));s.dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(7.4f,10.3f),.65f,.65f),s.brush.Get());
         }else if(glyph==DockGlyph::Launchpad){
             for(int row=0;row<3;++row)for(int col=0;col<3;++col){
                 auto tile=box(7.3f+col*6.1f,6.8f+row*6.1f,5.2f,5.2f);
-                s.fill(tile,color(.98f,1,1,1-row*.035f),1.25f);
+                s.fillRaw(tile,color(.98f,1,1,1-row*.035f),1.25f);
             }
         }else{
-            for(int row=0;row<2;++row)for(int col=0;col<2;++col){auto pane=box(7.0f+col*9.7f,6.5f+row*9.7f,8.2f,8.2f);s.fill(pane,color(.98f,1,1,row?.95f:1),.55f);}
+            for(int row=0;row<2;++row)for(int col=0;col<2;++col){auto pane=box(7.0f+col*9.7f,6.5f+row*9.7f,8.2f,8.2f);s.fillRaw(pane,color(.98f,1,1,row?.95f:1),.55f);}
         }
         s.dc->SetTransform(previous);
     }

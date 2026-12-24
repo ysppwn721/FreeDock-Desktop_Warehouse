@@ -1,7 +1,7 @@
 {
   "name": "desktop-vault",
   "productName": "桌面仓库",
-  "version": "2.2.1",
+  "version": "2.3.0",
   "description": "原生 Win32 / DirectComposition 桌面仓库与 Dock",
   "private": true,
   "license": "MIT",

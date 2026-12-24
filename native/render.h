@@ -8,6 +8,7 @@
 #include <dwmapi.h>
 #include <wincodec.h>
 #include <wincrypt.h>
+#include "theme.h"
 inline void check(HRESULT h){if(FAILED(h))throw std::runtime_error("Graphics HRESULT "+std::to_string((unsigned)h));}
 struct Graphics {
     ComPtr<ID3D11Device> d3d;ComPtr<IDXGIDevice> dxgi;ComPtr<IDXGIFactory2> factory;
@@ -57,8 +58,66 @@ struct Surface {
     void begin(){RECT r;GetClientRect(hwnd,&r);resize(r.right,r.bottom);dc->SetTarget(back.Get());dc->SetDpi(96*scale,96*scale);dc->BeginDraw();dc->SetTransform(D2D1::Matrix3x2F::Identity());dc->Clear(color(0,0,0,0));}
     void end(){HRESULT hr=dc->EndDraw();if(FAILED(hr)){failed=true;invalidate();check(hr);}hr=swap->Present(0,0);if(FAILED(hr))failed=true;check(hr);hr=g.composition->Commit();if(FAILED(hr))failed=true;check(hr);}
     float width()const{return pw/scale;}float height()const{return ph/scale;}
-    void fill(D2D1_RECT_F r,D2D1_COLOR_F c,float radius=0){brush->SetColor(c);if(radius>0)dc->FillRoundedRectangle(D2D1::RoundedRect(r,radius,radius),brush.Get());else dc->FillRectangle(r,brush.Get());}
-    void stroke(D2D1_RECT_F r,D2D1_COLOR_F c,float radius=0,float thickness=1){brush->SetColor(c);if(radius>0)dc->DrawRoundedRectangle(D2D1::RoundedRect(r,radius,radius),brush.Get(),thickness);else dc->DrawRectangle(r,brush.Get(),thickness);}
+    // ---- Theme-aware drawing layer ----------------------------------------
+    // The original UI was authored against a light aqua palette. Themes keep
+    // explicit calls working: in dark themes legacy cool ink colours are mapped
+    // onto the theme's text ramp, light control fills onto elevated surfaces,
+    // while accent(), white-on-accent glyphs and colourful status colours pass
+    // through unchanged. Light themes leave ink/fills untouched and only swap
+    // the accent, glass tint and radius scale.
+    static float lumaOf(const D2D1_COLOR_F&c){return dvtheme::luma(dvtheme::Rgba{c.r,c.g,c.b,1.f});}
+    static bool nearRgb(const D2D1_COLOR_F&c,const dvtheme::Rgba&t,float eps=0.012f){return std::abs(c.r-t.r)<=eps&&std::abs(c.g-t.g)<=eps&&std::abs(c.b-t.b)<=eps;}
+    D2D1_COLOR_F mapInk(const D2D1_COLOR_F&c)const{
+        const auto&t=dvtheme::active();
+        if(!t.dark||c.a<=0.f||nearRgb(c,t.accent))return c;
+        float l=lumaOf(c),mn=std::min({c.r,c.g,c.b});
+        if(l>=0.72f||mn>=0.78f)return c;
+        if(!(c.b>=c.g-0.015f&&c.g>=c.r-0.015f))return c;
+        float u=std::clamp((l-0.20f)/0.42f,0.f,1.f);
+        dvtheme::Rgba o=dvtheme::mix(dvtheme::opaque(t.text),dvtheme::opaque(t.textMuted),u);
+        if(l>0.58f){float k=std::clamp((l-0.58f)/0.14f,0.f,1.f)*0.28f;o=dvtheme::mix(o,t.surface,k);}
+        return color(o.r,o.g,o.b,c.a);
+    }
+    D2D1_COLOR_F mapFill(const D2D1_COLOR_F&c)const{
+        const auto&t=dvtheme::active();
+        if(!t.dark||c.a<=0.f||nearRgb(c,t.accent))return c;
+        float l=lumaOf(c);if(l<0.52f)return c;
+        float mx=std::max({c.r,c.g,c.b}),mn=std::min({c.r,c.g,c.b}),chroma=mx-mn;
+        bool blueish=c.b>=c.g-0.01f&&c.b>=c.r;
+        if(!blueish&&chroma>0.16f)return c;
+        float k=0.035f+0.17f*std::clamp((l-0.52f)/0.48f,0.f,1.f);
+        dvtheme::Rgba o=dvtheme::mix(dvtheme::opaque(t.surface),dvtheme::opaque(t.text),k);
+        return color(o.r,o.g,o.b,c.a);
+    }
+    D2D1_COLOR_F mapStroke(const D2D1_COLOR_F&c)const{
+        const auto&t=dvtheme::active();
+        if(!t.dark||c.a<=0.f||nearRgb(c,t.accent))return c;
+        float l=lumaOf(c);float mx=std::max({c.r,c.g,c.b}),mn=std::min({c.r,c.g,c.b}),chroma=mx-mn;
+        bool blueish=c.b>=c.g-0.01f&&c.b>=c.r;
+        if(!blueish&&chroma>0.12f)return c;
+        if(l<0.52f)return mapInk(c);
+        dvtheme::Rgba o=dvtheme::mix(dvtheme::opaque(t.surface),dvtheme::opaque(t.text),0.50f);
+        return color(o.r,o.g,o.b,c.a*0.62f);
+    }
+    D2D1_COLOR_F mapLine(const D2D1_COLOR_F&c)const{
+        const auto&t=dvtheme::active();
+        if(!t.dark||c.a<=0.f||nearRgb(c,t.accent))return c;
+        float l=lumaOf(c);float mx=std::max({c.r,c.g,c.b}),mn=std::min({c.r,c.g,c.b}),chroma=mx-mn;
+        bool blueish=c.b>=c.g-0.01f&&c.b>=c.r;
+        if(!blueish&&chroma>0.12f)return c;
+        if(l<0.55f){
+            if(chroma>0.22f){dvtheme::Rgba o=dvtheme::mix(dvtheme::opaque(t.textMuted),dvtheme::opaque(t.accent),0.55f);return color(o.r,o.g,o.b,c.a);}
+            return mapInk(c);
+        }
+        dvtheme::Rgba o=dvtheme::mix(dvtheme::opaque(t.surface),dvtheme::opaque(t.text),0.45f);
+        return color(o.r,o.g,o.b,c.a*0.60f);
+    }
+    static float clampRadius(const D2D1_RECT_F&r,float radius){return std::clamp(radius,0.f,std::max(0.f,std::min(r.right-r.left,r.bottom-r.top)*0.5f));}
+    float themedRadius(const D2D1_RECT_F&r,float radius)const{return radius>0.f?clampRadius(r,radius*std::max(0.f,dvtheme::active().radiusScale)):0.f;}
+    void fillRaw(D2D1_RECT_F r,D2D1_COLOR_F c,float radius=0){brush->SetColor(c);if(radius>0)dc->FillRoundedRectangle(D2D1::RoundedRect(r,radius,radius),brush.Get());else dc->FillRectangle(r,brush.Get());}
+    void fill(D2D1_RECT_F r,D2D1_COLOR_F c,float radius=0){fillRaw(r,mapFill(c),themedRadius(r,radius));}
+    void strokeRaw(D2D1_RECT_F r,D2D1_COLOR_F c,float radius=0,float thickness=1){brush->SetColor(c);if(radius>0)dc->DrawRoundedRectangle(D2D1::RoundedRect(r,radius,radius),brush.Get(),thickness);else dc->DrawRectangle(r,brush.Get(),thickness);}
+    void stroke(D2D1_RECT_F r,D2D1_COLOR_F c,float radius=0,float thickness=1){strokeRaw(r,mapStroke(c),themedRadius(r,radius),thickness);}
     float measureText(const std::wstring& s,int size=12,bool bold=false,float maxWidth=4096.f){
         // Bounded memoization: repeated labels/unchanged clipboard queries avoid
         // recreating an IDWriteTextLayout every paint. Key includes size/bold/maxWidth.
@@ -70,12 +129,14 @@ struct Surface {
         g.measureCache.emplace(std::move(key),width);
         return width;
     }
-    void text(const std::wstring& s,D2D1_RECT_F r,int size=12,D2D1_COLOR_F c=color(.14f,.26f,.36f),bool bold=false,DWRITE_TEXT_ALIGNMENT align=DWRITE_TEXT_ALIGNMENT_LEADING){auto f=g.font(size,bold);f->SetTextAlignment(align);brush->SetColor(c);dc->DrawTextW(s.c_str(),(UINT32)s.size(),f,r,brush.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);}
-    void paragraph(const std::wstring& s,D2D1_RECT_F r,int size=12,D2D1_COLOR_F c=color(.14f,.26f,.36f)){if(s.empty())return;auto f=g.paragraphFont(size);ComPtr<IDWriteTextLayout> layout;check(g.write->CreateTextLayout(s.c_str(),(UINT32)s.size(),f,r.right-r.left,r.bottom-r.top,&layout));layout->SetTrimming(nullptr,nullptr);brush->SetColor(c);dc->DrawTextLayout(D2D1::Point2F(r.left,r.top),layout.Get(),brush.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);}
-    void line(float x,float y,float x2,float y2,D2D1_COLOR_F c,float thickness=1){brush->SetColor(c);dc->DrawLine(D2D1::Point2F(x,y),D2D1::Point2F(x2,y2),brush.Get(),thickness);}
+    void textRaw(const std::wstring& s,D2D1_RECT_F r,int size=12,D2D1_COLOR_F c=color(.14f,.26f,.36f),bool bold=false,DWRITE_TEXT_ALIGNMENT align=DWRITE_TEXT_ALIGNMENT_LEADING){auto f=g.font(size,bold);f->SetTextAlignment(align);brush->SetColor(c);dc->DrawTextW(s.c_str(),(UINT32)s.size(),f,r,brush.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);}
+    void text(const std::wstring& s,D2D1_RECT_F r,int size=12,D2D1_COLOR_F c=color(.14f,.26f,.36f),bool bold=false,DWRITE_TEXT_ALIGNMENT align=DWRITE_TEXT_ALIGNMENT_LEADING){textRaw(s,r,size,mapInk(c),bold,align);}
+    void paragraph(const std::wstring& s,D2D1_RECT_F r,int size=12,D2D1_COLOR_F c=color(.14f,.26f,.36f)){if(s.empty())return;auto f=g.paragraphFont(size);ComPtr<IDWriteTextLayout> layout;check(g.write->CreateTextLayout(s.c_str(),(UINT32)s.size(),f,r.right-r.left,r.bottom-r.top,&layout));layout->SetTrimming(nullptr,nullptr);brush->SetColor(mapInk(c));dc->DrawTextLayout(D2D1::Point2F(r.left,r.top),layout.Get(),brush.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);}
+    void lineRaw(float x,float y,float x2,float y2,D2D1_COLOR_F c,float thickness=1){brush->SetColor(c);dc->DrawLine(D2D1::Point2F(x,y),D2D1::Point2F(x2,y2),brush.Get(),thickness);}
+    void line(float x,float y,float x2,float y2,D2D1_COLOR_F c,float thickness=1){lineRaw(x,y,x2,y2,mapLine(c),thickness);}
     void image(ID2D1Bitmap*b,D2D1_RECT_F r,float alpha=1){if(b)dc->DrawBitmap(b,r,alpha,D2D1_INTERPOLATION_MODE_LINEAR);}
     void imageHighQuality(ID2D1Bitmap*b,D2D1_RECT_F r,float alpha=1){if(b)dc->DrawBitmap(b,r,alpha,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);}
-    void symbol(wchar_t glyph,D2D1_RECT_F r,int size=20,D2D1_COLOR_F c=color(.23f,.46f,.65f)){auto&f=g.fonts[2000+size];if(!f){check(g.write->CreateTextFormat(L"Segoe Fluent Icons",nullptr,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,(FLOAT)size,L"en-US",&f));f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);}brush->SetColor(c);dc->DrawTextW(&glyph,1,f.Get(),r,brush.Get());}
+    void symbol(wchar_t glyph,D2D1_RECT_F r,int size=20,D2D1_COLOR_F c=color(.23f,.46f,.65f)){auto&f=g.fonts[2000+size];if(!f){check(g.write->CreateTextFormat(L"Segoe Fluent Icons",nullptr,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,(FLOAT)size,L"en-US",&f));f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);}brush->SetColor(mapInk(c));dc->DrawTextW(&glyph,1,f.Get(),r,brush.Get());}
     ComPtr<ID2D1Bitmap> dataImage(const std::string&uri){
         ComPtr<ID2D1Bitmap>b;auto comma=uri.find(',');if(comma==std::string::npos||uri.size()>256000)return b;
         auto encoded=uri.substr(comma+1);DWORD count=0;
@@ -91,10 +152,25 @@ struct Surface {
         if(visible)dc->CreateBitmapFromWicBitmap(converter.Get(),nullptr,&b);return b;
     }
     void glass(D2D1_RECT_F r,float radius=18,float opacity=.40f){
-        fill(r,color(.80f,.92f,.985f,opacity),radius);
+        const auto&t=dvtheme::active();
+        float rr=clampRadius(r,radius*std::max(0.f,t.radiusScale));
+        float a=std::clamp(opacity,0.f,1.f),effective=a;
+        // Dark glass uses the same call-site opacities as the light UI; a
+        // nonlinear density keeps the dock translucent while popovers stay
+        // legible over busy or very bright wallpapers.
+        if(t.dark){float d=std::clamp(t.glassDensity,0.5f,6.f);effective=1.f-std::pow(1.f-a,d);}
+        fillRaw(r,color(t.surface.r,t.surface.g,t.surface.b,effective),rr);
         if(!glassLight){D2D1_GRADIENT_STOP stops[]={{0,color(1,1,1,.18f)},{.48f,color(1,1,1,.035f)},{1,color(.78f,.91f,1,.07f)}};ComPtr<ID2D1GradientStopCollection>collection;check(dc->CreateGradientStopCollection(stops,3,&collection));check(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0,0),D2D1::Point2F(0,1)),collection.Get(),&glassLight));}
-        glassLight->SetStartPoint(D2D1::Point2F(r.left,r.top));glassLight->SetEndPoint(D2D1::Point2F(r.right,r.bottom));dc->FillRoundedRectangle(D2D1::RoundedRect(r,radius,radius),glassLight.Get());
-        stroke(r,color(1,1,1,.58f),radius);auto inner=D2D1::RectF(r.left+1,r.top+1,r.right-1,r.bottom-1);stroke(inner,color(.55f,.76f,.91f,.13f),std::max(0.f,radius-1));
+        glassLight->SetStartPoint(D2D1::Point2F(r.left,r.top));glassLight->SetEndPoint(D2D1::Point2F(r.right,r.bottom));dc->FillRoundedRectangle(D2D1::RoundedRect(r,rr,rr),glassLight.Get());
+        auto inner=D2D1::RectF(r.left+1,r.top+1,r.right-1,r.bottom-1);
+        if(t.dark){
+            strokeRaw(r,color(1,1,1,.20f),rr);
+            dvtheme::Rgba border=dvtheme::mix(dvtheme::opaque(t.surface),dvtheme::opaque(t.text),0.55f);
+            strokeRaw(inner,color(border.r,border.g,border.b,.16f),std::max(0.f,rr-1));
+        }else{
+            strokeRaw(r,color(1,1,1,.58f),rr);
+            strokeRaw(inner,color(.55f,.76f,.91f,.13f),std::max(0.f,rr-1));
+        }
     }
     void contentGlass(float opacity,bool sidebar=true){
         float w=width(),h=height();glass(box(1,1,w-2,h-2),18,.50f+.15f*std::clamp(opacity,.2f,1.f));

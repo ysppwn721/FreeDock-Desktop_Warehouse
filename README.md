@@ -18,7 +18,7 @@
 
 界面运行在 **Win32 + Direct2D + DirectComposition** 上，不依赖 Electron、Node 或浏览器运行时；系统托盘、AppBar、任务栏与音频操作由项目自带的 C# 助手完成。配置文件、图标、剪贴板历史与备份全部保存在本地，移动时只需保留整个 `data`（以及可选的 `backups`）。
 
-> 当前源码版本号：`2.2.1`（`app/package.json`）。本文描述仓库当前源码的完整功能；Release 页安装包可能滞后于最新提交，尝鲜新功能请从源码构建，或等待下一次 Release。
+> 当前源码版本号：`2.3.0`（`app/package.json`）。本文描述仓库当前源码的完整功能；本机已通过 `tools/package-installer.ps1` 生成 v2.3.0 安装包、便携 ZIP 与 SHA256SUMS（位于 `dist/`），GitHub Release 页是否已上传以仓库 Release 为准。
 
 ---
 
@@ -27,6 +27,9 @@
 - [功能总览](#功能总览)
 - [快速开始](#快速开始)
 - [界面与功能说明](#界面与功能说明)
+  - [主题与外观（主题引擎 2.0）](#主题与外观主题引擎-20)
+  - [插件引擎 2.0（本地插件、动作与管理页）](#插件引擎-20本地插件动作与管理页)
+  - [整理方案（规则整理 · 预览 · 撤销）](#整理方案规则整理--预览--撤销)
   - [Dock](#1-dock)
   - [顶部栏与资源监控](#2-顶部栏与资源监控)
   - [桌面仓库与文件夹堆栈](#3-桌面仓库与文件夹堆栈)
@@ -57,13 +60,15 @@
 | **桌面仓库** | 分类、搜索、收藏、最近、自定义分组、排序、自定义图标、备份与回档；WinShun 全盘搜索联动；文件夹堆栈网格/列表浏览 |
 | **应用启动台** | 扫描开始菜单/桌面/AppsFolder 安装项；分类、搜索、已固定/最近/常用、分页、拖拽排序、应用文件夹、自定义图标、Jump List「最近文件」 |
 | **统一搜索** | 拼音全拼/首字母/模糊匹配；内联计算器、单位换算、开发小工具、系统命令、网页搜索、浏览器书签、Everything/本地文件索引、F1 预览、Alt+G 对话框跳转、游戏模式、离线插件商店 |
+| **插件引擎 2.0** | 本机插件包 `data/packages/<id>/manifest.json`（schema 2）：查询返回带分数/预览/动作的结果列表，Enter 执行默认动作、右键选择其它动作；支持 `powershell`/`pwsh`/`cmd`/`exe` 子进程 JSON 协议；设置页「插件 ›」管理页启停/重载/查看错误，`tools/new-plugin.ps1` 一键生成模板；官方示例 `hash`、`jsonfmt`、`b64`；旧版 v1 脚本继续兼容 |
+| **整理方案** | 规则 JSON（`data/rules/*.json`）驱动文件整理：范围/递归、扩展名/正则/通配符/大小/时间匹配，`move` 移动到目录模板、`rename` 文件名模板，冲突 `skip` 或 `rename` 自动后缀；先只读预览每条“源路径 → 目标路径”，确认后 worker 执行并写撤销日志 `data/organize/ops/*.jsonl`，结果页或整理首页可一键逆序撤销；不删除、不覆盖，首页「整理 ›」或搜索 `整理` / `organize` / `rules` 进入 |
 | **剪贴板** | 自动记录文本、图片、文件列表；搜索、分页、固定片段、删除、清空未固定、点击回写并粘贴；`Ctrl+Alt+V` 呼出；容量与条目上限保护 |
 | **控制中心** | Wi‑Fi 状态与已保存网络、蓝牙开关与已配对设备、亮度、音量/静音、输出设备、**应用音量混合器**、媒体控件（标题/艺人/专辑/专辑封面/上一首/播放暂停/下一首）、电池与电源设置、天气、保持唤醒 |
 | **通知** | QQ/微信/钉钉/飞书等新消息卡片；系统通知中心标准 Toast 读取；独立通知中心历史列表（翻页、单条移除、清空、设置） |
 | **日历/时钟** | 月历、回到今天、日期与时间设置；**世界时钟**多时区（今天/明天/昨天、自定义城市、最多 4 个并持久化） |
 | **系统托盘** | 独立宿主玻璃托盘（真实图标单击/右键、翻页、键盘导航）、系统实际托盘弹层入口、原生任务栏区域互斥与看门狗恢复 |
 | **多屏与恢复** | 每屏独立 Dock/顶栏与窗口归属；睡眠/休眠/显示器或 DPI 变化后等待 AppBar 重挂再恢复；显卡设备失效重建；异常退出恢复系统任务栏 |
-| **个性化** | 浅水蓝/强调色、玻璃/圆角、Dock 图标大小与放大、顶部栏资源/剪贴板/模式选项、启动台布局与图标、角落动作、自动启动、远程兼容模式 |
+| **个性化** | **主题引擎 2.0**：6 套内置主题（浅水蓝、深海夜色、琥珀夜、晨光、星云、高对比），主题画廊实时预览，壁纸取色生成，主题导入/导出/重载；深色主题自适应玻璃浓度、文字与控件，浅色主题可调圆角与玻璃着色；Dock 图标大小与放大、顶部栏资源/剪贴板/模式选项、启动台布局与图标、角落动作、自动启动、远程兼容模式 |
 
 ---
 
@@ -92,6 +97,40 @@
 ---
 
 ## 界面与功能说明
+
+### 主题与外观（主题引擎 2.0）
+
+- **入口**：设置窗口右上角 **「主题与外观 ›」** 打开主题画廊（设置列表里「主题与外观」一行同样可进入）。
+- **画廊**：每张主题卡片带实时预览缩略图，点击即应用到 Dock、顶栏、桌面仓库、启动台、设置、控制中心、通知、剪贴板等自绘界面并立即保存；重启保持。完整说明见 [主题与外观](docs/themes.md)。
+- **内置主题**：`aqua` 浅水蓝（默认，保持原观感）、`midnight` 深海夜色、`amber` 琥珀夜、`dawn` 晨光（暖纸色浅色）、`nebula` 星云、`contrast` 高对比。首次升级若旧版设置了自定义 `dockAccent`，会生成 `data/themes/personal.theme.json`（「我的浅水蓝」）保留原强调色。
+- **从壁纸取色生成**：点击按钮时读取当前桌面壁纸（读取失败时回退 `TranscodedWallpaper` 与 `Themes\CachedFiles`），缩小到最长边 64 像素后按平均亮度选明/暗、按占比与色彩丰富度选强调色，写入 `data/themes/wallpaper.theme.json` 并立即应用。一次性计算，不常驻分析壁纸。
+- **导入 / 导出 / 重载**：导入 `*.theme.json` 校验字段后写入主题目录，id 冲突自动加后缀；导出当前主题为单文件；「打开主题目录」「重新加载主题」方便手工编辑 `data/themes/*.theme.json`（颜色、`glassDensity`、`radiusScale` 等，非法文件在画廊底部与日志给出原因，其余照常加载）。
+- **适配边界**：主题为纯数据、全局单一激活、只影响本程序自绘界面；不修改 Windows 主题/壁纸或其他应用。深色主题对既有浅色绘制层做统一墨色与表面色映射，状态色点、应用图标、文件夹图标、Dock 品牌图形与实时窗口缩略图保持原样；暂不做逐显示器主题或按时间自动切换。导入只解析 JSON 字段，不执行主题内容。
+
+### 插件引擎 2.0（本地插件、动作与管理页）
+
+- **第一批能力（P0）**：命令/结果型本地插件。输入触发词后由独立子进程读取 stdin 的 JSON 请求，向 stdout 返回一个 JSON 响应；宿主显示结果列表（标题、副标题、分数、F1 预览正文），Enter 执行 `default` 动作或右键选择其它动作，插件以声明式 `effect` 请求宿主执行复制、打开链接/路径、通知、改写查询或调用内置动作，不直接操作主窗口。小部件、声明式面板、后台守护、在线商店为后续阶段，见[设计备忘](docs/plugins-roadmap-2026-12-21.md)。
+- **入口与管理**：设置窗口右上角 **「插件 ›」**，或搜索 `plugins` / `pm` / `插件` 选「打开插件管理…」。管理页分「内置扩展 / 本地插件（协议 2.0）/ 旧版脚本插件（兼容模式）」三段：开关写回对应清单并立即生效；底部提供「重新加载插件」「打开插件目录」「打开开发文档」。无效清单标红显示原因，前缀冲突的包标红并被跳过，修复后重载即可。
+- **官方示例**（首次在没有本地包的 `data/packages` 时自动生成，均 `enabled: true`）：
+  - `hash hello world` → MD5 / SHA-256 / SHA-1 三行结果，Enter 复制默认哈希，右键可选「复制 SHA-256」；`data/plugin-data/hash/settings.json` 写 `{"uppercase": true}` 可切换大写输出。
+  - `json {"a":1,"b":[2,3]}` → 美化与压缩两行结果，Enter 复制对应 JSON；非法 JSON 在结果区与预览里给出可读错误。
+  - `b64 你好` 或 `b64 aGVsbG8=` → 给出 Base64 编码；输入本身是可解码 UTF-8 Base64 时额外给出解码结果。
+- **运行方式与限额**：`entry.runtime` 支持 `powershell`（系统自带 Windows PowerShell 5.1）、`pwsh`（需 PATH 中有 `pwsh.exe`）、`cmd`（`.cmd/.bat`）、`exe`（插件目录内可执行文件，经 stdin/stdout 协议）。宿主用参数数组直接创建进程、隐藏窗口、工作目录为插件目录；查询默认 3000 ms（可声明 500–10000），动作上限 10000 ms；stdout 上限 128 KB、最多 50 条结果，stderr 保留 4 KB；超时终止进程并显示错误。过期查询的结果不会上屏，同一时间只跑一个插件交互，不阻塞 Dock/主题/图标。
+- **新建插件**：`.\tools\new-plugin.ps1 -Id demo -Name "我的插件" -Prefix "demo "` 在 `data/packages/demo` 生成 `manifest.json` 与可运行骨架（默认停用，到管理页打开开关后输入 `demo 你好` 即可看到结果）；模板自带 `uppercase` 布尔设置示例。手写时清单至少需要 `schema:2`、`id`、`name`、`apiVersion:2`、`entry`；完整字段、协议请求/响应、动作效果、冲突规则、编码注意（PowerShell 含中文请存为 UTF-8 with BOM）与未实现边界见 [docs/plugins.md](docs/plugins.md)。
+- **旧版 v1 兼容**：`data/plugins/*.json`（如默认的 `upper` 转大写）仍在旧路径执行，stdout 文本照旧写入剪贴板；管理页可见并可启停，标为「旧版脚本插件 · 兼容模式」。v2 与 v1 目录独立，互不影响。
+- **信任边界**：本地插件是以当前用户权限运行的受信任脚本/程序；宿主提供进程隔离、参数数组启动、超时与输出限额、显式启停和可读错误，不是安全沙箱。当前没有在线下载/自动安装，把可信的插件文件夹放进 `data/packages` 后重载即可。
+
+### 整理方案（规则整理 · 预览 · 撤销）
+
+- **入口**：设置窗口右上角 **「整理 ›」**，或搜索 `整理` / `整理方案` / `organize` / `rules` 后 Enter 打开。完整字段说明、安全约定与示例见 [docs/organize.md](docs/organize.md)。
+- **规则与模板**：`data/rules/*.json`（schema 1）。首次启动且目录内没有规则文件时自动生成两份**手动**模板：`screenshots-monthly`（桌面上的屏幕截图按修改时间移到 `图片\Screenshots\{yyyy}-{MM}`）与 `downloads-docs`（下载目录常见文档移到 `文档\下载归档`），默认 `onConflict:"skip"`，都不会自动运行。规则卡片显示范围、匹配条件、动作与说明，点「预览整理」进入预览；`enabled:false` 的规则显示但停用。底部「重新加载规则」在编辑规则文件后生效。
+- **匹配**：`scope` 目录列表（支持 `%USERPROFILE%` 等环境变量）与 `recursive`（默认仅当前层；递归上限 24 层并跳过隐藏/系统/重解析点目录）；`match` 至少一个条件——`ext` 扩展名数组、`nameRegex` 正则搜索、`glob` 整串通配、`minSize`/`maxSize` 字节、`olderThanDays`（年龄 ≥ N 天）/`newerThanDays`（年龄 ≤ N 天，同时给出时 older ≤ newer）。规则不会列出不匹配的文件。
+- **动作**：`move` 用 `action.target` 目标目录模板（展开环境变量后需为绝对路径）；`rename` 用 `action.nameTemplate` 新文件名模板。占位符 `{name}` 去扩展名、`{ext}` 含点扩展名、`{yyyy}/{MM}/{dd}/{HH}/{mm}/{ss}` 取文件修改时间的本地时间。未知占位符、非法/保留新文件名、目标已在原位置等对应文件在预览里标为跳过并给出原因。顶层 `onConflict` 仅支持 `skip`（默认）或 `rename`（自动追加 ` (2)`、` (3)`…），没有覆盖模式。
+- **预览**：独立 worker 只读扫描并生成计划，界面显示「计划 N 项 · 跳过 M 项 · 预览阶段未改动任何文件」，逐条列出源路径、`→ 目标路径` 或红色跳过原因，列表可滚动；不创建目标目录、不改文件不写日志。超过 500 条匹配项时本次不生成可执行计划并提示缩小范围。预览页底部：**返回规则列表**、**重新扫描预览**、**确认执行（N 项）**。
+- **执行**：只有点击确认后，worker 才按计划处理状态为「待执行」的项；执行前再次检查源文件与目标占用，期间文件变化导致的新冲突按规则处理（`skip` 跳过，`rename` 重新选后缀），目标父目录此时才创建。使用 `MoveFileExW(MOVEFILE_COPY_ALLOWED)` 且从不带 REPLACE_EXISTING；只处理普通文件，跳过隐藏/系统文件与重解析点。结果页显示「已移动 x 项 · 跳过 y 项 · 失败 z 项」及逐条状态。
+- **撤销日志与撤销**：日志位于 `data/organize/ops/<opId>.jsonl`（`op-YYYYMMDD-HHMMSS-序号`）。执行前日志打不开则本次取消且文件不动；每项移动先写 `intent`，成功写带 `recordId` 的 `ok`，失败写 `error`。结果页「撤销本次整理（N 项）」或首页「撤销最近一次（N 项）」按逆序把所有仍待撤销的成功项移回原位置：文件不在整理后位置、当前位置是重解析点、原位置已有同名文件、无法重建原目录的项会被跳过并列出原因；成功的追加 `kind:"undo", status:"undone"`，重复撤销只处理剩余项。撤销仅恢复本工具成功移动的文件，不删除整理时新建的空目录，不触碰被跳过的文件。
+- **宿主动作**：`organize.list`、`organize.preview`（`args.ruleId`）、`organize.undo`（可选 `args.opId`）已注册进 `pluginInvokeHostAction`，可由插件 `invokeAction` 效果调用。
+- **当前边界**：手动运行，没有后台监视/定时自动整理；动作只有 move/rename（没有 copy/delete 或覆盖）；没有规则图形化编辑器、预览中途取消按钮与外部 CLI；一次最多 500 条计划项。当前宿主动作注册表是内置动作分发表，尚未扩成独立可贡献动作的通用注册系统。
 
 ### 1. Dock
 
@@ -168,7 +207,7 @@
 | **F1 预览** | 面板内按 `F1` | 右侧预览栏显示本地项目图标、大小、类型、完整路径、文本文件开头内容；书签显示 URL，系统命令显示用途，计算/换算/插件显示说明；再次 F1 关闭 |
 | **Alt+G 对话框跳转** | 选中本地文件结果 → `Alt+G` | 若打开面板前的前台窗口是标准 Windows 打开/保存对话框（`#32770` 且含输入框/ComboBox），把完整路径写入其文件名输入框、隐藏面板并把焦点还给对话框；UWP/自绘文件选择器不支持 |
 | **游戏模式** | 搜索 `游戏模式` 回车，或面板内 `Ctrl+F12` | 开启后暂停全局主搜索热键并保存设置（主面板不会被热键唤起）；面板内 `Ctrl+F12` 在游戏模式可再次切换；剪贴板/总览热键不受影响；设置键 `gameMode` |
-| **插件商店** | `插件商店`、`插件`、`plugin`、`pm` | 离线内置商店，列出可启停的 3 个插件：`网页搜索`、`单位换算`、`开发小工具`；Enter 安装/启用或停用，状态保存于 `settings.plugins` |
+| **插件商店** | `插件商店`、`插件`、`plugin`、`pm` | 第一项「打开插件管理…」进入设置的插件管理页（本地 v2 包、旧版脚本与内置扩展统一查看）；下方仍列出可启停的 3 个内置扩展：`网页搜索`、`单位换算`、`开发小工具`，Enter 切换状态并保存于 `settings.plugins` |
 
 #### 常用 / 最近算法
 
@@ -287,6 +326,11 @@
 | 路径 | 内容 |
 |---|---|
 | `data/settings.json` | 全部设置、Dock 固定项、收藏/分组/排序、启动台布局、自定义图标路径、`worldClocks`、`plugins`、`clipboardHotkey`、角落动作等 |
+| `data/packages/<id>/` | 插件 2.0 本地包：`manifest.json` 与入口脚本/程序；首次启动且目录中没有本地包时自动生成官方示例 `hash`、`jsonfmt`、`b64`；可放入自建或 `new-plugin.ps1` 生成的包 |
+| `data/plugin-data/<id>/settings.json` | 可选：覆盖该插件 `contributes.settings` 默认值（键与类型需匹配；当前手工编辑，自动设置表单属后续阶段） |
+| `data/rules/<id>.json` | 整理规则（schema 1）：首次启动且目录内没有规则文件时生成 `screenshots-monthly` 与 `downloads-docs` 两份手动模板；可增删改与重新加载 |
+| `data/organize/ops/<opId>.jsonl` | 整理撤销日志：每次确认执行的 op 一个文件，记录 `intent`/`ok`/`skip`/`error` 及追加的撤销 `undone`/`undo_skip` 行；保留历史供最近操作摘要与重复撤销使用 |
+| `data/themes/<id>.theme.json` | 主题 token 文件：内置 6 套（`aqua`、`midnight`、`amber`、`dawn`、`nebula`、`contrast`）首次启动自动生成；可放自定义主题、迁移生成的 `personal` 与壁纸取色的 `wallpaper` |
 | `data/clipboard/history.json` | 剪贴板历史元数据与文本（明文）；图片为同目录 `<id>.bmp`（注意隐私） |
 | `data/custom-icons/` | 自定义应用图标（规范化后的 256×256 PNG） |
 | `data/tmp/clipboard-fixture.json`（仅测试） | 安全模式/回归夹具，用于测试剪贴板界面 |
@@ -311,6 +355,7 @@
 | `showAllVirtualDesktops` | `false`：默认只显示当前虚拟桌面的运行窗口；`true` 显示全部 |
 | `gameMode` | `false`：开启后暂停全局主搜索热键（`Ctrl+F12` 可在面板内切换） |
 | `plugins` | 插件启用表：`web-search`、`unit-convert`、`dev-tools`（缺省视为启用） |
+| `activeTheme` | 当前主题 id（如 `aqua`、`midnight`、`personal`、`wallpaper`、导入的自定义 id）；与 `dockAccent` 同步，首次升级自动迁移旧强调色 |
 | `worldClocks` | 世界时钟城市 ID 数组（默认 `Asia/Tokyo`、`Europe/London`、`America/New_York`） |
 | `cornerLeftAction` / `cornerRightAction` | 左上/右上角落动作：`launcher`（默认左）、`desktop`（默认右）、`overview`、`controls`、`wifi`、`bluetooth`、`settings`、`none` |
 | `multiDisplayShell` / `dockLocalWindows` | 多屏独立 Dock/顶栏 / 运行窗口只在所属屏幕显示 |
@@ -324,9 +369,9 @@
 
 完整说明与手动迁移步骤见 [docs/install.md](docs/install.md)。要点：
 
-- **安装包**（GitHub Release）：`DesktopVault-v2.2.1-Setup-win-x64.exe`，Inno Setup，当前用户安装到 `%LOCALAPPDATA%\Programs\DesktopVault`，创建开始菜单入口，可选桌面快捷方式；支持静默升级与卸载回归脚本。
-- **免安装版**：解压 `DesktopVault-v2.2.1-native-win-x64.zip`，双击 `启动.vbs` 或 `app/bin/DesktopVault.exe`；仅需程序自带文件。
-- **校验**：下载与 Release 同页的 `SHA256SUMS`，PowerShell 执行 `Get-FileHash <文件路径> -Algorithm SHA256` 比对。项目未购买/提供代码签名证书，请以哈希和来源为准。
+- **安装包**：`DesktopVault-v2.3.0-Setup-win-x64.exe`（本机已生成于 `dist/`，上传后可从 GitHub Release 获取），Inno Setup，当前用户安装到 `%LOCALAPPDATA%\Programs\DesktopVault`，创建开始菜单入口，可选桌面快捷方式；支持静默升级与卸载回归脚本。
+- **免安装版**：解压 `DesktopVault-v2.3.0-native-win-x64.zip`，双击 `启动.vbs` 或 `app/bin/DesktopVault.exe`；仅需程序自带文件。包内 `docs/` 随附主题、插件与整理方案说明，`tools/new-plugin.ps1` 可直接新建本地插件。
+- **校验**：查看同目录 `DesktopVault-v2.3.0-SHA256SUMS.txt`（GitHub Release 页提供对应校验文件），PowerShell 执行 `Get-FileHash <文件路径> -Algorithm SHA256` 比对。项目未购买/提供代码签名证书，请以哈希和来源为准。
 - **升级**：再次运行安装包覆盖升级，只退出当前安装目录中的桌面仓库与助手，不会结束从 Dock 打开的其它应用（如微信、浏览器、IDE 等）；采用只平滑关闭本副本进程的方式，避免误杀子进程。文件替换前等待退出与系统恢复完成，失败则中止更新。
 - **卸载**：Windows「已安装的应用」中卸载；停止本副本并恢复任务栏、移除程序文件/快捷方式/本副本的开机启动项；保留 `data`、自定义图标与 `backups`，重新安装可继续使用。
 - **便携版切换安装版**：先退出旧便携版，再复制整个 `data`（及 `backups`）到新安装目录；安装版与便携版不会自动合并配置。原快捷方式中的绝对路径需保持有效。
@@ -447,7 +492,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/package-installer.ps1 
 ## 已知边界与注意事项
 
 - **平台范围**：当前发布与测试目标为 Windows 11 x64；不同 Windows 版本/非标准 Shell 替换工具可能影响系统托盘、任务栏与虚拟桌面 API 行为。
-- **源码版本与 Release**：当前分支已包含 2026-12-18 之后的多项增强（资源 Disk Meter、剪贴板、统一搜索、专辑封面、世界时钟、通知中心、顶栏快捷入口等），而 Release 页上的安装包版本可能仍为更早的 2.2.1 构建；请以实际 Release Notes 为准，或从源码构建尝鲜。
+- **源码版本与 Release**：当前源码版本为 2.3.0，包含主题引擎 2.0（主题画廊 / 壁纸取色）、插件引擎 2.0（本地命令插件、动作与管理页）与整理方案（规则整理 / 预览 / 撤销），以及此前的资源 Disk Meter、剪贴板、统一搜索、专辑封面、世界时钟、通知中心、顶栏快捷入口等增强；对应安装包、便携 ZIP 与 SHA256SUMS 已生成在 `dist/`。GitHub Release 页上的版本以实际上传的 Release Notes 为准；未上传前可先使用本机构建产物或从源码构建。
 - **Everything / Windows 索引**：`f/文件` 搜索优先使用本机 `es.exe`（若存在）并对不可用情况回退内置六目录文件名索引；未接入 Windows Search 服务 OLE DB 索引；索引不读取全文。Everything CLI 分支需实际安装 `es.exe` 验证；本机测试覆盖为内置回退路径。
 - **专辑封面**：依赖 SMTC 媒体会话提供缩略图；部分浏览器标签页/播放器不提供封面时显示 `♪` 图标（已在控制中心验证布局与回退；不同播放器封面兼容性可能不同）。
 - **通知读取**：仅能读取应用主动发布到 Windows 通知中心的 Toast 或托盘/气泡信号；应用关闭系统通知、使用自绘无文本窗口或完全不发信号时无法获取消息正文。通知中心「清空全部」只清本应用历史，不会删除源应用在 Windows 中的通知。
@@ -469,7 +514,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/package-installer.ps1 
 | 文档 | 内容 |
 |---|---|
 | [docs/install.md](docs/install.md) | 安装、升级、卸载、便携迁移、安装包构建 |
+| [docs/releases/v2.3.0.md](docs/releases/v2.3.0.md) | v2.3.0 发布说明：主题引擎 2.0、插件引擎 2.0、整理方案与安装包校验 |
 | [docs/smart-search.md](docs/smart-search.md) | 统一智能搜索、快捷前缀、文件索引、插件、验证与边界 |
+| [docs/themes.md](docs/themes.md) | 主题引擎 2.0：画廊、内置主题、主题文件 token 格式、壁纸取色、导入导出与适配边界 |
+| [docs/plugins-roadmap-2026-12-21.md](docs/plugins-roadmap-2026-12-21.md) | 插件生态设计备忘：统一清单、多种形态、协议、宿主边界与分阶段路线（P0 命令/结果插件已落地，P1+ 为后续设计） |
+| [docs/plugins.md](docs/plugins.md) | 插件引擎 2.0 使用与开发指南：管理页、清单字段、官方示例、stdin/stdout 协议、动作效果、限额、冲突与编码边界、新插件模板（P0 已实现） |
+| [docs/organize.md](docs/organize.md) | 整理方案：入口、官方手动模板、预览/执行/撤销流程、规则字段与占位符、安全约定、动作注册表联动、验证记录 |
 | [docs/jump-list-disk-meter.md](docs/jump-list-disk-meter.md) | Jump List「最近文件」与 Disk Meter 详细实现、验证 |
 | [docs/media-clock-notifications-topbar.md](docs/media-clock-notifications-topbar.md) | 媒体封面、应用音量、世界时钟、通知中心、顶栏快捷模块与角落动作 |
 | [docs/defects-resolved-2026-12-19.md](docs/defects-resolved-2026-12-19.md) | 缺陷清单逐项修复报告与验证边界 |

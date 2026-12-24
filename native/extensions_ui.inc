@@ -72,6 +72,7 @@ void applyProfile(const Json& wrapper,const std::wstring& label){
         if(kv.first=="lastOpened"||kv.first=="appLaunchCounts"||kv.first=="updatedAt"||kv.first=="hotkey")continue;
         settings[kv.first]=kv.second;
     }
+    themeSyncFromSettings();
     save();loadPins();loadWorldClocks();syncClipboardListener();registerHotkey();syncSystem();refreshTasks();scan();filterApps();
     if(panel.h&&IsWindowVisible(panel.h))filter();paintShells();paint(options);
     message(L"已应用配置："+label);log("profile applied "+utf8(label));
@@ -132,4 +133,259 @@ void showDiagnostics(){
         std::wstring msg=std::wstring(L"诊断报告已写入 data\\diagnostics-report.txt")+(copied?L"\n已同时复制到剪贴板。":L"。")+L"\n\n提交 GitHub Issue 时请附上该报告（可先检查并移除不希望公开的信息）。";
         MessageBoxW(options.h?options.h:primary.dock.h,msg.c_str(),L"桌面仓库 · 诊断",MB_OK|MB_ICONINFORMATION);
     }catch(const std::exception&e){messageBox(L"生成诊断报告失败："+wide(e.what()),L"诊断错误");}
+}
+
+// ---------------------------------------------------------------------------
+// Theme Engine 2.0: local data-only themes, live gallery, import/export and
+// wallpaper palette extraction. Theme files live in data/themes/*.theme.json.
+// ---------------------------------------------------------------------------
+const dvtheme::Theme* themeFind(const std::string&id)const{
+    for(auto&t:themeCatalog)if(t.id==id)return &t;
+    return nullptr;
+}
+void themesReload(){
+    themeCatalog.clear();themeLoadErrors.clear();
+    try{
+        fs::path dir=data/L"themes";
+        dvtheme::ensureBuiltinThemeFiles(dir);
+        auto loaded=dvtheme::loadThemes(dir);
+        themeCatalog=std::move(loaded.themes);
+        for(auto&e:loaded.errors){log("theme load: "+e);if(!themeLoadErrors.empty())themeLoadErrors+="; ";themeLoadErrors+=e;}
+        log("themes loaded count="+std::to_string(themeCatalog.size())+" errors="+std::to_string(loaded.errors.size()));
+    }catch(const std::exception&e){log(std::string("theme reload: ")+e.what());themeLoadErrors=e.what();}
+    if(themeCatalog.empty())themeCatalog=dvtheme::builtinThemes();
+}
+void themeInit(){
+    std::string legacy=settings["dockAccent"].str("#4aa3ff");
+    std::transform(legacy.begin(),legacy.end(),legacy.begin(),[](unsigned char c){return (char)std::tolower(c);});
+    if(!settings.has("activeTheme")){
+        dvtheme::Rgba oldColor;bool migrated=false;
+        if(dvtheme::parseColorHex(legacy,oldColor)&&dvtheme::hex(oldColor)!="#4aa3ff"){
+            dvtheme::Theme t=dvtheme::makeAqua();t.id="personal";t.name="我的浅水蓝";t.description="沿用旧版自定义强调色的浅水蓝主题";t.builtin=false;t.accent=oldColor;
+            try{
+                fs::path dir=data/L"themes";fs::create_directories(dir);fs::path file=dir/L"personal.theme.json";
+                if(!fs::exists(file))atomicWrite(file,dvtheme::themeToJson(t).dump()+"\n");
+                migrated=true;
+            }catch(const std::exception&e){log(std::string("theme migration: ")+e.what());}
+        }
+        settings["activeTheme"]=migrated?"personal":"aqua";
+        save(); // remember the migration once; safe mode is a no-op
+    }
+    themesReload();
+    std::string wanted=settings["activeTheme"].str("aqua");
+    const dvtheme::Theme*found=themeFind(wanted);
+    if(!found){
+        log("theme missing or invalid, falling back to aqua: "+wanted);
+        settings["activeTheme"]="aqua";found=themeFind("aqua");save();
+    }
+    if(found){
+        dvtheme::setActive(*found);settings["dockAccent"]=dvtheme::hex(found->accent);
+    }else{
+        dvtheme::setActive(dvtheme::makeAqua());settings["dockAccent"]="#4aa3ff";
+    }
+    log("theme initialized id="+dvtheme::active().id+" dark="+(dvtheme::active().dark?"1":"0"));
+}
+void themeRepaintAll(){
+    paint(overview);paint(preview);
+    for(Window*w:graphicsWindows())paint(*w);
+}
+void themeSyncFromSettings(){
+    std::string wanted=settings["activeTheme"].str("aqua");
+    const dvtheme::Theme*found=themeFind(wanted);
+    if(!found){found=themeFind("aqua");settings["activeTheme"]="aqua";}
+    if(found){dvtheme::setActive(*found);settings["dockAccent"]=dvtheme::hex(found->accent);}
+    else{dvtheme::setActive(dvtheme::makeAqua());settings["activeTheme"]="aqua";settings["dockAccent"]="#4aa3ff";}
+}
+bool themeApply(const std::string&id,bool persist=true){
+    const dvtheme::Theme*found=themeFind(id);
+    if(!found){messageBox(L"未找到主题："+wide(id),L"主题");return false;}
+    dvtheme::setActive(*found);
+    settings["activeTheme"]=found->id;
+    settings["dockAccent"]=dvtheme::hex(found->accent);
+    if(persist&&!safe)save();
+    themeRepaintAll();
+    log("theme applied id="+found->id+" dark="+(found->dark?"1":"0"));
+    dump();
+    return true;
+}
+void themeReloadAction(){
+    themesReload();
+    std::string current=settings["activeTheme"].str("aqua");
+    if(!themeFind(current))current="aqua";
+    themeApply(current,true);
+    if(!themeLoadErrors.empty())messageBox(L"部分主题未能加载：\n"+wide(themeLoadErrors),L"主题");
+}
+void themeImportDialog(){
+    wchar_t file[MAX_PATH]={};
+    OPENFILENAMEW ofn={sizeof(ofn)};ofn.hwndOwner=options.h?options.h:primary.dock.h;
+    ofn.lpstrFilter=L"DesktopVault Theme (*.theme.json)\0*.theme.json\0JSON (*.json)\0*.json\0All files\0*.*\0";ofn.lpstrFile=file;ofn.nMaxFile=MAX_PATH;
+    ofn.lpstrTitle=L"导入主题";ofn.Flags=OFN_EXPLORER|OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+    std::wstring documents=known(FOLDERID_Documents);if(!documents.empty())ofn.lpstrInitialDir=documents.c_str();
+    if(!GetOpenFileNameW(&ofn))return;
+    try{
+        Json j=Json::parse(readFile(fs::path(file)));dvtheme::Theme t;std::string err;
+        if(!dvtheme::parseThemeJson(j,t,err))throw std::runtime_error(err);
+        if(themeFind(t.id)||dvtheme::isBuiltinId(t.id)){
+            std::string stem=t.id.substr(0,40);int n=2;
+            do{t.id=stem+"-"+std::to_string(n++);}while(themeFind(t.id)||dvtheme::isBuiltinId(t.id));
+        }
+        t.builtin=false;t.source.clear();
+        fs::create_directories(data/L"themes");
+        atomicWrite(data/L"themes"/(wide(t.id)+L".theme.json"),dvtheme::themeToJson(t).dump()+"\n");
+        themesReload();themeApply(t.id,true);
+        message(L"已导入并应用主题："+wide(t.name));
+        if(options.h)paint(options);
+    }catch(const std::exception&e){messageBox(L"导入主题失败："+wide(e.what()),L"主题导入");}
+}
+void themeExportDialog(){
+    std::wstring suggested=wide(dvtheme::active().id)+L".theme.json";if(suggested.size()>=MAX_PATH)suggested=L"theme.theme.json";
+    wchar_t file[MAX_PATH]={};wcsncpy_s(file,_countof(file),suggested.c_str(),_TRUNCATE);
+    OPENFILENAMEW ofn={sizeof(ofn)};ofn.hwndOwner=options.h?options.h:primary.dock.h;
+    ofn.lpstrFilter=L"DesktopVault Theme (*.theme.json)\0*.theme.json\0All files\0*.*\0";ofn.lpstrFile=file;ofn.nMaxFile=MAX_PATH;
+    ofn.lpstrTitle=L"导出当前主题";ofn.Flags=OFN_EXPLORER|OFN_OVERWRITEPROMPT|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+    std::wstring documents=known(FOLDERID_Documents);if(!documents.empty())ofn.lpstrInitialDir=documents.c_str();
+    if(!GetSaveFileNameW(&ofn))return;
+    try{
+        atomicWrite(fs::path(file),dvtheme::themeToJson(dvtheme::active()).dump()+"\n");
+        message(L"主题已导出："+fs::path(file).filename().wstring());
+    }catch(const std::exception&e){messageBox(L"导出主题失败："+wide(e.what()),L"主题导出");}
+}
+bool themeWallpaperPixels(std::vector<unsigned char>&pixels,int&pw,int&ph,std::wstring&err){
+    wchar_t wall[32768]={};
+    SystemParametersInfoW(SPI_GETDESKWALLPAPER,(UINT)(sizeof(wall)/sizeof(wall[0])-1),wall,0);
+    std::vector<fs::path> candidates;
+    if(wall[0])candidates.emplace_back(wall);
+    std::wstring roaming=known(FOLDERID_RoamingAppData);
+    if(!roaming.empty()){
+        fs::path themes=fs::path(roaming)/L"Microsoft"/L"Windows"/L"Themes";
+        candidates.push_back(themes/L"TranscodedWallpaper");
+        candidates.push_back(themes/L"TranscodedWallpaper.jpg");
+        std::error_code ec;
+        for(fs::directory_iterator it(themes/L"CachedFiles",ec),end;it!=end;it.increment(ec)){
+            std::error_code fe;if(!it->is_regular_file(fe))continue;
+            auto ext=lower(it->path().extension().wstring());
+            if(ext==L".jpg"||ext==L".jpeg"||ext==L".png"||ext==L".bmp")candidates.push_back(it->path());
+        }
+    }
+    for(auto&path:candidates){
+        std::error_code fe;if(!fs::exists(path,fe)||fs::is_directory(path,fe))continue;
+        ComPtr<IWICBitmapDecoder> decoder;
+        if(FAILED(graphics.wic->CreateDecoderFromFilename(path.c_str(),nullptr,GENERIC_READ,WICDecodeMetadataCacheOnLoad,&decoder)))continue;
+        ComPtr<IWICBitmapFrameDecode> frame;if(FAILED(decoder->GetFrame(0,&frame)))continue;
+        UINT fw=0,fh=0;if(FAILED(frame->GetSize(&fw,&fh))||!fw||!fh)continue;
+        UINT outW=0,outH=0;
+        if(fw>=fh){outW=64;outH=(UINT)std::max(1L,std::lround(64.0*(double)fh/(double)fw));}
+        else{outH=64;outW=(UINT)std::max(1L,std::lround(64.0*(double)fw/(double)fh));}
+        ComPtr<IWICBitmapScaler> scaler;
+        if(FAILED(graphics.wic->CreateBitmapScaler(&scaler))||FAILED(scaler->Initialize(frame.Get(),outW,outH,WICBitmapInterpolationModeFant)))continue;
+        ComPtr<IWICFormatConverter> converter;
+        if(FAILED(graphics.wic->CreateFormatConverter(&converter))||FAILED(converter->Initialize(scaler.Get(),GUID_WICPixelFormat32bppBGRA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom)))continue;
+        std::vector<unsigned char> sample((size_t)outW*outH*4);
+        if(FAILED(converter->CopyPixels(nullptr,outW*4,(UINT)sample.size(),sample.data())))continue;
+        pixels.swap(sample);pw=(int)outW;ph=(int)outH;return true;
+    }
+    err=L"未找到可读取的桌面壁纸（纯色背景或幻灯片模式下可能没有壁纸文件）。可先设置一张图片壁纸，或通过「导入主题…」载入主题文件。";
+    return false;
+}
+void themeFromWallpaper(){
+    if(themeBusy)return;themeBusy=true;
+    std::vector<unsigned char> pixels;int pw=0,ph=0;std::wstring err;
+    try{
+        if(!themeWallpaperPixels(pixels,pw,ph,err)){themeBusy=false;messageBox(err,L"壁纸取色");return;}
+        bool ok=false;dvtheme::Theme t=dvtheme::makeWallpaperTheme(pixels,pw,ph,&ok);
+        if(!ok){themeBusy=false;messageBox(L"这张壁纸的像素信息不足，未能生成主题。",L"壁纸取色");return;}
+        fs::create_directories(data/L"themes");
+        atomicWrite(data/L"themes"/L"wallpaper.theme.json",dvtheme::themeToJson(t).dump()+"\n");
+    }catch(const std::exception&e){themeBusy=false;messageBox(L"壁纸取色失败："+wide(e.what()),L"壁纸取色");return;}
+    themeBusy=false;
+    themesReload();themeApply("wallpaper",true);
+    message(L"已从壁纸生成并应用主题：壁纸取色");
+    if(options.h)paint(options);
+}
+void themeDrawPreview(Surface&s,const dvtheme::Theme&t,D2D1_RECT_F r){
+    auto c=[](const dvtheme::Rgba&v,float a=1.f){return color(v.r,v.g,v.b,a);};
+    dvtheme::Rgba white{1.f,1.f,1.f,1.f};dvtheme::Rgba bg=dvtheme::opaque(t.surface);
+    if(!t.dark)bg=dvtheme::mix(bg,white,0.55f);
+    dvtheme::Rgba bar=dvtheme::mix(bg,dvtheme::opaque(t.accent),t.dark?0.20f:0.14f);
+    dvtheme::Rgba edge=dvtheme::mix(bg,dvtheme::opaque(t.text),0.28f);
+    float w=r.right-r.left,h=r.bottom-r.top;
+    s.fillRaw(r,c(bg),9.f);s.strokeRaw(r,c(edge,.55f),9.f,1.f);
+    s.fillRaw(box(r.left+10,r.top+10,std::max(18.f,w*0.36f),5),c(t.text),2.5f);
+    s.fillRaw(box(r.left+10,r.top+19,std::max(12.f,w*0.24f),3.5f),c(t.textMuted),1.75f);
+    s.fillRaw(box(r.right-34,r.top+10,24,8),c(t.accent),4.f);
+    auto dock=box(r.left+7,r.top+h-35,w-14,27);
+    s.fillRaw(dock,c(bar,.92f),7.f);s.strokeRaw(dock,c(t.text,.13f),7.f,.8f);
+    dvtheme::Rgba tile=dvtheme::mix(bg,dvtheme::opaque(t.accent),t.dark?0.55f:0.40f);
+    for(int i=0;i<4;++i){
+        auto q=box(r.left+15+i*16,r.top+h-29,10,10);
+        dvtheme::Rgba tc=i==0?dvtheme::opaque(t.accent):i==1?tile:dvtheme::mix(bar,dvtheme::opaque(t.textMuted),.45f);
+        s.fillRaw(q,c(tc),3.f);
+    }
+    s.fillRaw(box(r.left+76,r.top+h-8,10,2.5f),c(t.accent,.9f),1.25f);
+}
+void drawThemeGallery(Surface&s){
+    float w=s.width(),h=s.height();
+    s.glass(box(1,1,w-2,h-2),17,.99f);optionHits.clear();
+    const auto&current=dvtheme::active();
+    s.text(L"主题与外观",box(26,14,w-260,38),20,color(.14f,.28f,.41f),true);
+    s.text(L"当前主题："+wide(current.name)+L"  ·  点击任意主题立即应用并保存",box(26,50,w-260,24),11,color(.42f,.55f,.66f));
+    auto back=box(w-148,18,112,30);s.fill(back,color(.85f,.94f,1,.70f),7);
+    s.text(L"‹ 返回设置",back,11,color(.2f,.37f,.52f),false,DWRITE_TEXT_ALIGNMENT_CENTER);
+    optionHits.emplace_back(back,[this]{optionsThemePage=false;optionsScroll=0;paint(options);});
+    auto closeBtn=box(w-42,12,34,36);s.text(L"×",closeBtn,20,color(.14f,.28f,.41f),false,DWRITE_TEXT_ALIGNMENT_CENTER);
+    optionHits.emplace_back(closeBtn,[this]{ShowWindow(options.h,SW_HIDE);});
+
+    const float contentTop=80.f,contentBottom=h-178.f;
+    s.dc->PushAxisAlignedClip(box(12,74,w-24,contentBottom-74),D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    s.dc->SetTransform(D2D1::Matrix3x2F::Translation(0,(float)-optionsScroll));
+    size_t contentStart=optionHits.size();
+    float y=contentTop;
+    s.text(L"选择主题（点击立即应用并保存）",box(28,y,w-56,20),11,color(.42f,.55f,.66f));y+=24;
+    const float left=22.f,gap=10.f;float cw=(w-left*2-gap)/2.f,ch=122.f;
+    for(size_t i=0;i<themeCatalog.size();++i){
+        const auto&t=themeCatalog[i];bool active=t.id==current.id;
+        float x=left+(float)(i%2)*(cw+gap),yy=y+(float)(i/2)*(ch+gap);
+        auto card=box(x,yy,cw,ch);
+        s.fill(card,active?accent(.16f):color(.88f,.96f,1,.62f),11);
+        s.stroke(card,active?accent(.70f):color(.6f,.76f,.87f,.35f),11,active?1.6f:1.0f);
+        themeDrawPreview(s,t,box(x+10,yy+10,116,76));
+        s.text(wide(t.name),box(x+134,yy+11,cw-144,24),13,color(.14f,.28f,.41f),true);
+        std::wstring meta=(t.dark?L"深色":L"浅色");meta+=(t.builtin?L" · 内置":L" · 自定义");
+        if(active)meta+=L" · 使用中";
+        s.text(meta,box(x+134,yy+36,cw-144,20),10,active?accent():color(.42f,.55f,.66f),active);
+        s.text(wide(t.description),box(x+12,yy+92,cw-24,24),10,color(.42f,.55f,.66f));
+        std::string id=t.id;
+        optionHits.emplace_back(card,[this,id]{themeApply(id,true);});
+    }
+    int rows=((int)themeCatalog.size()+1)/2;
+    float contentEnd=y+(float)rows*(ch+gap)+4.f;
+    optionsMaxScroll=std::max(0,(int)std::ceil(contentEnd-contentBottom));
+    for(size_t i=contentStart;i<optionHits.size();++i){
+        auto&hit=optionHits[i].first;hit.top-=optionsScroll;hit.bottom-=optionsScroll;
+        if(hit.bottom<=78.f||hit.top>=contentBottom)hit={};
+    }
+    s.dc->SetTransform(D2D1::Matrix3x2F::Identity());s.dc->PopAxisAlignedClip();
+
+    float fy=h-172.f;
+    s.line(22,fy,w-22,fy,color(.6f,.76f,.87f,.3f));
+    float bw=(w-44-16)/3.f;
+    auto footerButton=[&](int index,const std::wstring&label,std::function<void()>fn){
+        auto r=box(22+index*(bw+8),fy+12,bw,31);
+        s.fill(r,color(.88f,.96f,1,.74f),7);s.stroke(r,color(.6f,.76f,.87f,.32f),7);
+        s.text(label,r,11,color(.2f,.37f,.52f),false,DWRITE_TEXT_ALIGNMENT_CENTER);
+        optionHits.emplace_back(r,std::move(fn));
+    };
+    footerButton(0,L"从壁纸取色生成",[this]{themeFromWallpaper();});
+    footerButton(1,L"导入主题…",[this]{themeImportDialog();});
+    footerButton(2,L"导出当前主题…",[this]{themeExportDialog();});
+    float half=(w-44-8)/2.f;
+    auto openDir=box(22,fy+52,half,29);s.fill(openDir,color(.88f,.96f,1,.74f),7);s.stroke(openDir,color(.6f,.76f,.87f,.32f),7);
+    s.text(L"打开主题目录",openDir,11,color(.2f,.37f,.52f),false,DWRITE_TEXT_ALIGNMENT_CENTER);
+    optionHits.emplace_back(openDir,[this]{fs::create_directories(data/L"themes");launch((data/L"themes").wstring());});
+    auto reloadBtn=box(22+half+8,fy+52,half,29);s.fill(reloadBtn,color(.88f,.96f,1,.74f),7);s.stroke(reloadBtn,color(.6f,.76f,.87f,.32f),7);
+    s.text(L"重新加载主题",reloadBtn,11,color(.2f,.37f,.52f),false,DWRITE_TEXT_ALIGNMENT_CENTER);
+    optionHits.emplace_back(reloadBtn,[this]{themeReloadAction();});
+    s.text(L"主题文件位于 data/themes/*.theme.json；复制内置主题即可改色、圆角与玻璃浓度。",box(24,fy+93,w-48,18),9,color(.42f,.56f,.66f));
+    if(!themeLoadErrors.empty())s.text(L"未加载："+wide(themeLoadErrors),box(24,fy+115,w-48,18),9,color(.88f,.42f,.38f));
+    else s.text(L"导入与导出只包含外观 token，不改动 Dock 布局、固定项、剪贴板与使用统计。",box(24,fy+115,w-48,18),9,color(.42f,.56f,.66f));
 }

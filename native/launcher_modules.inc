@@ -261,7 +261,9 @@ std::vector<Entry> collectSmartResults(const std::wstring& raw){
             add(std::wstring(L"cmd:")+c.id,label,L"系统命令");
         }
     }
+    if(qlow==L"整理"||qlow==L"整理方案"||qlow==L"organize"||qlow==L"rules")add(L"uiaction:organize",L"打开整理方案（规则整理 · 先预览 · 可撤销）",L"整理");
     if(qlow==L"plugins"||qlow==L"plugin"||qlow==L"pm"||qlow==L"插件"||qlow==L"插件商店"||qlow==L"商店"||qlow.rfind(L"pm ",0)==0||qlow.rfind(L"plugin ",0)==0||qlow.rfind(L"插件 ",0)==0){
+        add(L"uiaction:plugins",L"打开插件管理…（本地插件、启停、重载与旧版脚本）",L"插件商店");
         for(auto&p:smartPluginTable()){
             bool on=pluginEnabled(p.id);
             std::wstring label=std::wstring(on?L"已启用  ":L"已停用  ")+p.name+L" v"+p.version+L" — "+p.desc;
@@ -323,6 +325,23 @@ std::vector<Entry> collectSmartResults(const std::wstring& raw){
     }else if(fileQuery&&!fq.empty()){
         ensureFileIndex();
         if(indexBusy&&indexFiles->empty())add(L"info:index",L"正在建立本地文件索引…（Everything 未安装，使用内置文件名索引）",L"文件索引");
+    }
+    // 4c) Plugin Engine 2.0: enabled packages under data/packages that own this
+    // query prefix run off-thread; the results below belong to the last applied
+    // key only, so a stale process can never leak results into a newer query.
+    pluginEnsureFresh();
+    schedulePluginQuery(q);
+    std::wstring pkey=pluginKeyFor(q);
+    if(!pkey.empty()){
+        std::wstring ppre,pterm;const auto*ap=pluginResolve(q,ppre,pterm);
+        std::wstring pname=ap?wide(ap->name):wide(pluginOutcome.pluginId);
+        if(pkey==pluginAppliedKey){
+            if(!pluginOutcome.ok)add(L"info:pluginerr",L"[插件] "+pname+L"："+dvplugin::clipWide(wide(pluginOutcome.error),100),L"插件错误");
+            else if(pluginOutcome.items.empty())add(L"info:pluginempty",L"[插件] "+pname+L" 运行完成，没有返回结果",L"插件");
+            else for(size_t i=0;i<pluginOutcome.items.size();++i){auto&ri=pluginOutcome.items[i];add(L"pitem:"+wide(pluginOutcome.pluginId)+L"/"+std::to_wstring(i),ri.title,L"插件 · "+pname);}
+        }else if(pkey==pluginPendingKey||pkey==pluginRunningKey)add(L"info:pluginpending",L"正在运行插件 "+pname+L"…",L"插件");
+    }else if(const auto*hint=pluginHintFor(q)){
+        add(L"info:pluginhint:"+wide(hint->id),L"输入 "+wide(hint->prefixes.front())+L"<内容> 使用 "+wide(hint->name)+L" — "+wide(hint->description),L"插件用法");
     }
     scheduleSmartLocalSearch(q);
     return out;
@@ -508,6 +527,25 @@ void drawSmartPreview(Surface&s,const Entry* item,float x,float y,float w,float 
         s.text(L"插件商店 · v"+ver+(pluginEnabled(id)?L" · 已启用":L" · 已停用"),box(x+14,y+76,w-28,22),11,accent());
         s.paragraph(desc,box(x+14,y+108,w-28,100),12,color(.25f,.39f,.50f));
         s.text(L"Enter 安装/启用 或 停用",box(x+14,y+h-44,w-28,24),10,color(.42f,.55f,.66f));
+    }else if(path==L"uiaction:organize"){
+        s.text(L"整理方案",box(x+14,y+40,w-28,30),14,color(.15f,.30f,.43f),true);
+        s.paragraph(L"规则整理：预览每条“源路径 → 目标路径”后确认执行；移动/重命名不覆盖已有文件，并写入可撤销日志。",box(x+14,y+84,w-28,h-140),12,color(.25f,.39f,.50f));
+        s.text(L"Enter 打开整理方案",box(x+14,y+h-44,w-28,24),10,color(.42f,.55f,.66f));
+    }else if(path.rfind(L"pitem:",0)==0){
+        const dvplugin::ResultItem* pr=nullptr;const dvplugin::PluginInfo* pp=nullptr;int pi=-1;
+        if(pluginResultByPath(path,pr,pi,pp)&&pr){
+            s.text(pr->title,box(x+14,y+40,w-28,34),15,color(.12f,.24f,.35f),true);
+            s.text(L"[插件] "+wide(pp->name)+L" · "+pr->subtitle,box(x+14,y+78,w-28,24),11,accent());
+            std::wstring actionLabel=L"复制标题";
+            if(!pr->actions.empty()){auto it=std::find_if(pr->actions.begin(),pr->actions.end(),[](const dvplugin::ResultAction&a){return a.id==L"default";});actionLabel=it!=pr->actions.end()?it->label:pr->actions.front().label;}
+            s.paragraph(L"Enter："+actionLabel+L" · 右键选择全部动作",box(x+14,y+106,w-28,24),11,color(.20f,.34f,.46f));
+            s.paragraph(pr->preview.empty()?pr->subtitle:pr->preview,box(x+14,y+140,w-28,std::max(40.f,h-190)),12,color(.14f,.26f,.36f));
+            s.text(L"F1 关闭 · 插件动作由本地插件声明，宿主负责执行",box(x+14,y+h-44,w-28,24),10,color(.36f,.50f,.62f));
+        }else s.paragraph(L"插件结果已更新，请重新查询。",box(x+14,y+44,w-28,h-70),12,color(.20f,.34f,.46f));
+    }else if(path.rfind(L"uiaction:",0)==0){
+        s.text(L"插件管理",box(x+14,y+40,w-28,30),14,color(.15f,.30f,.43f),true);
+        s.paragraph(L"打开设置中的插件管理页：查看内置扩展、新版本地插件与旧版脚本插件，启用、停用、重载或打开插件目录。",box(x+14,y+84,w-28,h-140),12,color(.25f,.39f,.50f));
+        s.text(L"Enter 打开插件管理",box(x+14,y+h-44,w-28,24),10,color(.42f,.55f,.66f));
     }else if(path.rfind(L"url:",0)==0){
         auto url=path.substr(4);
         s.text(item->name,box(x+14,y+40,w-28,46),13,color(.15f,.30f,.43f),true);
@@ -574,7 +612,7 @@ void dialogJump(){
     if(!panel.h||!IsWindowVisible(panel.h)||launchpad)return;
     if(selected<0||selected>=(int)visible.size()){message(L"先选中一个本地文件或文件夹结果");paint(panel);return;}
     auto&e=visible[selected];std::wstring path=e.path;
-    if(path.rfind(L"url:",0)==0||path.rfind(L"cmd:",0)==0||path.rfind(L"calc:",0)==0||path.rfind(L"plugin:",0)==0||path.rfind(L"info:",0)==0){message(L"当前结果不是本地路径，Alt+G 只能填入文件/文件夹");paint(panel);return;}
+    if(path.rfind(L"url:",0)==0||path.rfind(L"cmd:",0)==0||path.rfind(L"calc:",0)==0||path.rfind(L"plugin:",0)==0||path.rfind(L"info:",0)==0||path.rfind(L"pitem:",0)==0||path.rfind(L"uiaction:",0)==0){message(L"当前结果不是本地路径，Alt+G 只能填入文件/文件夹");paint(panel);return;}
     std::error_code ec;bool isPath=fs::exists(fs::path(path),ec)||(path.size()>2&&path[1]==L':');
     if(!isPath){message(L"当前结果不是本地路径");paint(panel);return;}
     HWND dlg=nullptr;
