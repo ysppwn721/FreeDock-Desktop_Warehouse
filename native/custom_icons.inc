@@ -1,7 +1,7 @@
     std::map<std::wstring,std::wstring> iconKeys;std::set<std::wstring> customIconReady;uint64_t iconEpoch=0;bool customIconBusy=false;std::wstring customIconError;
     std::wstring customIconKey(const std::wstring&path){auto i=iconKeys.find(pathKey(path));return i==iconKeys.end()?applicationIconKey(path,resolve(path)):i->second;}
     bool hasCustomIcon(const std::wstring&path){auto key=customIconKey(path);return settings["customAppIcons"].has(utf8(key));}
-    void refreshCustomIcons(){++iconEpoch;icons.clear();iconLastUsed.clear();customIconReady.clear();iconPending.clear();iconRetryAt.clear();paintShells();paint(panel);paint(stack);paint(overview);paint(notifications);paint(trayWindow);}
+    void refreshCustomIcons(){++iconEpoch;clearIconBitmaps();customIconReady.clear();iconPending.clear();iconRetryAt.clear();paintShells();paint(panel);paint(stack);paint(overview);paint(notifications);paint(trayWindow);}
     void setCustomIcon(const std::wstring&path,const fs::path&source){
         if(customIconBusy)return;customIconBusy=true;customIconError.clear();auto key=customIconKey(path);
         worker.add([this,key,source]{

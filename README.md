@@ -520,6 +520,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/package-installer.ps1 
 | [docs/plugins-roadmap-2026-12-21.md](docs/plugins-roadmap-2026-12-21.md) | 插件生态设计备忘：统一清单、多种形态、协议、宿主边界与分阶段路线（P0 命令/结果插件已落地，P1+ 为后续设计） |
 | [docs/plugins.md](docs/plugins.md) | 插件引擎 2.0 使用与开发指南：管理页、清单字段、官方示例、stdin/stdout 协议、动作效果、限额、冲突与编码边界、新插件模板（P0 已实现） |
 | [docs/organize.md](docs/organize.md) | 整理方案：入口、官方手动模板、预览/执行/撤销流程、规则字段与占位符、安全约定、动作注册表联动、验证记录 |
+| [docs/performance-optimization-2026-12-26.md](docs/performance-optimization-2026-12-26.md) | 性能与内存优化第一批：图标像素按身份共享、图标重绘合批、生产周期诊断静默、顶栏重复绘制/磁盘枚举降频；前后实测、边界与验证（尚未重新打包） |
 | [docs/jump-list-disk-meter.md](docs/jump-list-disk-meter.md) | Jump List「最近文件」与 Disk Meter 详细实现、验证 |
 | [docs/media-clock-notifications-topbar.md](docs/media-clock-notifications-topbar.md) | 媒体封面、应用音量、世界时钟、通知中心、顶栏快捷模块与角落动作 |
 | [docs/defects-resolved-2026-12-19.md](docs/defects-resolved-2026-12-19.md) | 缺陷清单逐项修复报告与验证边界 |

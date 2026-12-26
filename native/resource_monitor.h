@@ -105,7 +105,7 @@ struct ResourceState {
     struct DiskInfo {wchar_t letter=0;wchar_t label[32]={};uint64_t total=0,available=0;int percent=-1;};
     DiskInfo drives[MaxDiskDrives];int driveCount=0;
     bool netValid=false;
-    uint64_t lastSampleAt=0;
+    uint64_t lastSampleAt=0,lastDiskSampleAt=0,sampleCount=0,diskSampleCount=0;
     int rxHistory[HistorySize]={}; // KiB/s, oldest first
     int txHistory[HistorySize]={};
     int rxCount=0,txCount=0;

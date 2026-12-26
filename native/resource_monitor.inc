@@ -152,19 +152,28 @@ void sampleResources(uint64_t n,bool force=false){
         int used=(int)std::lround(100.0*(double)(mem.ullTotalPhys-mem.ullAvailPhys)/(double)mem.ullTotalPhys);
         resourceState.memPercent=vaultres::clampPercent(used);
     }
-    sampleDiskDrives(resourceState);
-    wchar_t sys[MAX_PATH]={};GetSystemDirectoryW(sys,MAX_PATH);
-    resourceState.diskTotal=resourceState.diskFree=0;resourceState.diskPercent=-1;
-    for(int i=0;i<resourceState.driveCount;++i){
-        const auto&d=resourceState.drives[i];
-        if(sys[0]&&towlower(d.letter)==towlower(sys[0])){resourceState.diskTotal=d.total;resourceState.diskFree=d.available;resourceState.diskPercent=d.percent;break;}
-    }
-    if(resourceState.diskPercent<0){
-        ULARGE_INTEGER avail={},total={},freeBytes={};
-        if(GetDiskFreeSpaceExW(sys,&avail,&total,&freeBytes)&&total.QuadPart>0){
-            resourceState.diskTotal=total.QuadPart;resourceState.diskFree=avail.QuadPart;
-            resourceState.diskPercent=vaultres::usedPercent(resourceState.diskTotal,resourceState.diskFree);
+    // Disk enumeration only updates data that is visible in the resource
+    // detail popover (the top-bar capsule shows CPU/memory). Refresh it every
+    // second while that popover is open (preserving its live meter), and on a
+    // light 15-second cadence otherwise so opening the popover starts warm.
+    bool detailVisible=resourcesWindow.h&&IsWindowVisible(resourcesWindow.h);
+    if(force||detailVisible||!resourceState.lastDiskSampleAt||n<resourceState.lastDiskSampleAt||n-resourceState.lastDiskSampleAt>=15000){
+        ++resourceState.diskSampleCount;
+        sampleDiskDrives(resourceState);
+        wchar_t sys[MAX_PATH]={};GetSystemDirectoryW(sys,MAX_PATH);
+        resourceState.diskTotal=resourceState.diskFree=0;resourceState.diskPercent=-1;
+        for(int i=0;i<resourceState.driveCount;++i){
+            const auto&d=resourceState.drives[i];
+            if(sys[0]&&towlower(d.letter)==towlower(sys[0])){resourceState.diskTotal=d.total;resourceState.diskFree=d.available;resourceState.diskPercent=d.percent;break;}
         }
+        if(resourceState.diskPercent<0){
+            ULARGE_INTEGER avail={},total={},freeBytes={};
+            if(GetDiskFreeSpaceExW(sys,&avail,&total,&freeBytes)&&total.QuadPart>0){
+                resourceState.diskTotal=total.QuadPart;resourceState.diskFree=avail.QuadPart;
+                resourceState.diskPercent=vaultres::usedPercent(resourceState.diskTotal,resourceState.diskFree);
+            }
+        }
+        resourceState.lastDiskSampleAt=n;
     }
     double nowSec=(double)GetTickCount64()/1000.0;
     auto net=readNetCounters();
@@ -180,9 +189,10 @@ void sampleResources(uint64_t n,bool force=false){
         }
         resourceState.prevNet=net;resourceState.prevNetAtSeconds=nowSec;
     }
-    resourceState.lastSampleAt=n;
-    if(resourcesWindow.h&&IsWindowVisible(resourcesWindow.h))paint(resourcesWindow);
-    for(auto*d:shellDisplays())if(d->top.h&&IsWindowVisible(d->top.h))paint(d->top);
+    resourceState.lastSampleAt=n;++resourceState.sampleCount;
+    // The top bar is painted once by sampleCpu() in the same tick; painting it
+    // here as well duplicated a full Direct2D frame every second.
+    if(detailVisible)paint(resourcesWindow);
 }
 
 void drawResourceCapsule(Surface&s,D2D1_RECT_F area){
